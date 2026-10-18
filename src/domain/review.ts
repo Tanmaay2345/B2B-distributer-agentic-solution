@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { emptyField, numberField, textField, unitField } from "./fields";
-import { PRESENCE_STATES, type Presence, type ProductRow, type ReviewState } from "./types";
+import { emptyField, numberField, snapshot, textField, unitField, withOriginal } from "./fields";
+import { PRESENCE_STATES, type EditLogEntry, type Field, type Presence, type ProductRow, type ReviewState } from "./types";
 
 /**
  * Corrections the accountant (and, later, a voice/chat agent) can make during
@@ -47,12 +47,12 @@ function describeValue(status: Presence, value: string | null): string {
   return status.replace("_", " ");
 }
 
-/** Applies one correction. Pure: returns a new state and a human-readable summary for the audit log. */
+/** Applies one correction. Pure: returns a new state plus a summary and structured change for the audit log. */
 export function applyReviewOp(
   state: ReviewState,
   op: ReviewOp,
   newId: () => string,
-): { state: ReviewState; summary: string } {
+): { state: ReviewState; summary: string; change?: EditLogEntry["change"] } {
   switch (op.op) {
     case "set_group_field": {
       const group = state.groups.find((g) => g.id === op.groupId);
@@ -60,10 +60,12 @@ export function applyReviewOp(
       if (op.status === "present" && !op.value?.trim()) {
         throw new ReviewOpError("Enter a value, or mark the field as missing / not applicable.");
       }
-      const next = textField(op.status, op.value, op.status === "present" ? op.value : group[op.field].raw, "manual");
+      const previous = group[op.field];
+      const next = withOriginal(previous, textField(op.status, op.value, op.status === "present" ? op.value : previous.raw, "manual"));
       return {
         state: { ...state, groups: state.groups.map((g) => (g.id === group.id ? { ...g, [op.field]: next } : g)) },
         summary: `Set ${FIELD_LABELS[op.field]} to ${describeValue(op.status, next.value)}`,
+        change: { targetId: group.id, field: op.field, before: snapshot(previous), after: snapshot(next) },
       };
     }
     case "set_row_field": {
@@ -72,7 +74,8 @@ export function applyReviewOp(
       if (op.status === "present" && !op.value?.trim()) {
         throw new ReviewOpError("Enter a value, or mark the field as missing / not applicable.");
       }
-      const keepRaw = op.status === "present" ? op.value : row[op.field].raw;
+      const previous = row[op.field] as Field<string | number>;
+      const keepRaw = op.status === "present" ? op.value : previous.raw;
       let next;
       if (op.field === "quantity" || op.field === "rate") {
         next = numberField(op.status, op.value, keepRaw, "manual");
@@ -84,9 +87,11 @@ export function applyReviewOp(
       } else {
         next = textField(op.status, op.value, keepRaw, "manual");
       }
+      const traced = withOriginal<string | number>(previous, next);
       return {
-        state: { ...state, rows: state.rows.map((r) => (r.id === row.id ? { ...r, [op.field]: next } : r)) },
+        state: { ...state, rows: state.rows.map((r) => (r.id === row.id ? { ...r, [op.field]: traced } : r)) },
         summary: `Set ${FIELD_LABELS[op.field]} to ${describeValue(op.status, next.value === null ? null : String(next.value))}`,
+        change: { targetId: row.id, field: op.field, before: snapshot(previous), after: snapshot(traced) },
       };
     }
     case "move_row": {

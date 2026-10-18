@@ -68,7 +68,8 @@ main { padding: 16px; max-width: 1600px; margin: 0 auto; }
 
 .workspace { display: grid; grid-template-columns: minmax(320px, 2fr) minmax(0, 3fr); gap: 12px; align-items: start; }
 @media (max-width: 1000px) { .workspace { grid-template-columns: 1fr; } }
-.doc-viewer { position: sticky; top: 12px; }
+/* Sticky only beside the review column; in the single-column layout it would cover the form (P-008). */
+@media (min-width: 1001px) { .doc-viewer { position: sticky; top: 12px; } }
 .doc-viewer img, .doc-viewer iframe { width: 100%; max-height: 80vh; object-fit: contain; border: 1px solid var(--border); background: #fafafa; }
 .doc-viewer iframe { height: 80vh; }
 

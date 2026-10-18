@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import {
   BatchError,
   applyEdit,
+  batchMetrics,
   cancelBatch,
   completeExtraction,
   confirmPopulation,
   failExtraction,
   newBatch,
   reviewSummary,
+  canRetryExtraction,
   startExtraction,
   startManualReview,
 } from "@/domain/batch";
@@ -59,6 +61,9 @@ export interface BatchView {
   issues: Issue[];
   proposed: ProposedAction | null;
   orders: OrderDraft[];
+  metrics: ReturnType<typeof batchMetrics>;
+  /** True when "Retry extraction" is allowed (failed, or stuck longer than EXTRACTION_STALE_MS). */
+  canRetryExtraction: boolean;
 }
 
 export interface ServiceDeps {
@@ -177,7 +182,7 @@ export class BatchService {
     const batch = await this.require(batchId);
     const { issues, proposed } = reviewSummary(batch);
     const orders = batch.population ? await this.deps.repo.getOrders(batch.population.orderIds) : [];
-    return { batch, issues, proposed, orders };
+    return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()) };
   }
 
   list() {

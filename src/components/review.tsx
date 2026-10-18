@@ -3,7 +3,7 @@
 import { useState } from "react";
 import type { ProposedAction } from "@/domain/orders";
 import type { ReviewOp } from "@/domain/review";
-import type { Field, Issue, OrderDraft, Presence, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "@/domain/types";
+import type { Field, FieldSnapshot, Issue, OrderDraft, Presence, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "@/domain/types";
 import { formatDate } from "./api";
 
 export type RunOp = (op: ReviewOp) => Promise<void>;
@@ -43,7 +43,8 @@ function FieldCell({
   function open() {
     // Opening a missing/unclear field means the user wants to enter a value (P-002).
     setStatus(field.status === "not_applicable" ? "not_applicable" : "present");
-    setValue(field.value !== null ? String(field.value) : field.raw?.replace(/\?/g, "") ?? "");
+    // Never pre-fill a partial reading: typing would append to it and silently create a wrong value (P-009).
+    setValue(field.value !== null ? String(field.value) : "");
     setError(null);
     setEditing(true);
   }
@@ -74,6 +75,8 @@ function FieldCell({
             aria-label={label}
             autoFocus
             value={value}
+            placeholder={field.status === "unclear" && field.raw ? `AI read: ${field.raw}` : undefined}
+            onFocus={(e) => e.target.select()}
             onChange={(e) => setValue(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && save()}
           />
@@ -334,6 +337,13 @@ export function AgentPanel({
 
 const fmtNum = (n: number | null) => (n === null ? "" : n.toFixed(2));
 
+/** "AI read: …" note shown next to a corrected value (traceability). */
+function WasNote({ original }: { original?: FieldSnapshot }) {
+  if (!original) return null;
+  const text = original.status === "present" ? original.value : original.status === "unclear" ? `unclear "${original.raw ?? "?"}"` : original.status.replace("_", " ");
+  return <div className="small muted" title="Originally extracted by AI, corrected during review">AI read: {text}</div>;
+}
+
 /**
  * Populated order-entry forms laid out like Diamond's Sale/Purchase screen
  * (header · item grid · footer). Labels are Diamond's as photographed (D-010);
@@ -351,15 +361,27 @@ export function OrderForms({ orders }: { orders: OrderDraft[] }) {
         <article key={o.id} className="order-form" aria-label={`Order for ${o.header.partyName}`}>
           <div className="title">
             <span>Order entry (Diamond bill layout) — draft {idx + 1} of {orders.length}</span>
-            <span><span className="badge populated">Draft</span> <span className="badge">Not entered in Diamond</span></span>
+            <span>
+              {o.source?.demo && <span className="badge demo">DEMO DATA</span>} <span className="badge populated">Draft</span>{" "}
+              <span className="badge">Not entered in Diamond</span>
+            </span>
           </div>
+          {o.source && (
+            <div className="zone small muted" aria-label="Source of this draft">
+              Source: <strong>{o.source.documentName}</strong> (SHA-256 {o.source.documentSha256.slice(0, 12)}…) · reviewed revision{" "}
+              {o.source.batchRevision} · approved {new Date(o.source.approvedAt).toLocaleString("en-IN")} · extraction:{" "}
+              {o.source.extractionProvider ?? "manual"}
+              {o.source.extractionModel ? ` (${o.source.extractionModel})` : ""} · {o.source.correctionCount} correction
+              {o.source.correctionCount === 1 ? "" : "s"} during review
+            </div>
+          )}
           <div className="zone hdr-grid">
             <span className="lbl">Voucher Date</span><span className="val">{formatDate(o.header.voucherDate)}</span>
             <span className="lbl">Bill Date</span><span className="val empty">—</span>
             <span className="lbl">Voucher No.</span><span className="val empty">assigned by Diamond</span>
             <span className="lbl">Bill No.</span><span className="val empty">{o.header.billNo ?? "—"}</span>
             <span className="lbl">ID Code</span><span className="val empty">{o.header.idCode ?? "not matched"}</span>
-            <span className="lbl">Party</span><span className="val">{o.header.partyName}</span>
+            <span className="lbl">Party</span><span className="val">{o.header.partyName}<WasNote original={o.headerCorrections?.partyName} /></span>
           </div>
           <div className="zone">
             <table className="grid">
@@ -376,13 +398,13 @@ export function OrderForms({ orders }: { orders: OrderDraft[] }) {
                     <tr key={l.sNo}>
                       <td>{l.sNo}</td>
                       <td className="muted small">{l.iCode ?? "not matched"}</td>
-                      <td>{l.itemName}</td>
-                      <td className="num">{l.qnty}</td>
-                      <td>{l.unit}</td>
-                      <td className="num">{fmtNum(l.rate)}</td>
+                      <td>{l.itemName}<WasNote original={l.corrections?.productName} /></td>
+                      <td className="num">{l.qnty}<WasNote original={l.corrections?.quantity} /></td>
+                      <td>{l.unit}<WasNote original={l.corrections?.unit} /></td>
+                      <td className="num">{fmtNum(l.rate)}<WasNote original={l.corrections?.rate} /></td>
                       <td className="num">{fmtNum(l.scPct)}</td>
                       <td className="num">{fmtNum(l.dscPct)}</td>
-                      <td>{l.slipDiscountText ?? ""}</td>
+                      <td>{l.slipDiscountText ?? ""}<WasNote original={l.corrections?.discountOrScheme} /></td>
                       <td><span className={`tag ${edited ? "manual" : "ai"}`}>{edited ? "AI + EDITED" : "AI"}</span></td>
                     </tr>
                   );
@@ -392,6 +414,7 @@ export function OrderForms({ orders }: { orders: OrderDraft[] }) {
           </div>
           <div className="zone">
             <span className="lbl">More Narration</span> <span>{o.header.narration ?? "—"}</span>
+            <WasNote original={o.headerCorrections?.narration} />
           </div>
         </article>
       ))}

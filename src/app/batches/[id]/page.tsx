@@ -60,7 +60,7 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
     return error ? <div className="banner error" role="alert">{error}</div> : <p className="muted">Loading…</p>;
   }
 
-  const { batch, issues, proposed, orders } = view;
+  const { batch, issues, proposed, orders, metrics } = view;
   const isPdf = batch.document.mimeType === "application/pdf";
 
   return (
@@ -75,8 +75,10 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
       {error && <div className="banner error" role="alert">{error}</div>}
       {batch.extraction?.demo && (
         <div className="banner warning" role="note">
-          Demo mode: the values below are built-in sample data, not read from your file. Configure an Anthropic API key and set
-          EXTRACTION_PROVIDER=claude for real extraction.
+          {batch.extraction.provider === "synthetic"
+            ? "Synthetic test mode: the values below are this test slip's answer key, not an AI reading of the image."
+            : "Demo mode: the values below are built-in sample data, not read from your file."}{" "}
+          No AI provider is enabled (see DESIGN.md D-014).
         </div>
       )}
 
@@ -95,14 +97,16 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
         </section>
 
         <div>
-          {POLL_STATUSES.has(batch.status) && (
+          {POLL_STATUSES.has(batch.status) && !view.canRetryExtraction && (
             <div className="banner info" role="status">Reading the document… this usually takes under a minute.</div>
           )}
 
-          {batch.status === "extraction_failed" && (
+          {view.canRetryExtraction && (
             <div className="panel">
               <div className="banner error" role="alert">
-                Extraction failed: {batch.extraction?.error ?? "unknown error"}
+                {batch.status === "extracting"
+                  ? "Extraction did not finish (the server may have restarted). You can retry it or enter the order manually."
+                  : `Extraction failed: ${batch.extraction?.error ?? "unknown error"}`}
               </div>
               <div className="agent actions" style={{ display: "flex", gap: 8 }}>
                 <button className="btn primary" disabled={busy} onClick={() => act(async () => { await postJson(`${base}/extract`, {}); return api<BatchView>(base); })}>
@@ -159,6 +163,13 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
               <div className="banner ok" role="status">
                 Approved {batch.population && new Date(batch.population.populatedAt).toLocaleString("en-IN")}: populated{" "}
                 {orders.length} order-entry form{orders.length === 1 ? "" : "s"}, one per retailer.
+                {metrics && (
+                  <span className="small">
+                    {" "}
+                    {metrics.corrections} correction{metrics.corrections === 1 ? "" : "s"} during review
+                    {metrics.reviewSeconds !== null && ` · review took ${Math.max(1, Math.round(metrics.reviewSeconds / 60))} min`}
+                  </span>
+                )}
               </div>
               <OrderForms orders={orders} />
             </>

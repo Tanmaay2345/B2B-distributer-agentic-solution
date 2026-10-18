@@ -1,4 +1,4 @@
-import type { Field, FieldSource, Presence } from "./types";
+import type { Field, FieldSnapshot, FieldSource, Presence } from "./types";
 
 const DEVANAGARI_DIGITS = "०१२३४५६७८९";
 
@@ -106,6 +106,19 @@ export function unitField(
   const base = textField(status, value, raw, source);
   if (base.status !== "present" || base.value === null) return base;
   return { ...base, value: normaliseUnit(base.value) ?? base.value };
+}
+
+export function snapshot(field: Field<string | number>): FieldSnapshot {
+  return { status: field.status, value: field.value === null ? null : String(field.value), raw: field.raw };
+}
+
+/**
+ * Carries the originally extracted content forward when a field is corrected,
+ * so the first AI reading is never lost (traceability, G3).
+ */
+export function withOriginal<T>(previous: Field<T>, next: Field<T>): Field<T> {
+  const original = previous.original ?? (previous.source === "extracted" ? snapshot(previous as Field<string | number>) : null);
+  return { ...next, original };
 }
 
 export function displayValue(field: Field<string | number>): string {

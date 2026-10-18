@@ -8,6 +8,13 @@ export type Presence = (typeof PRESENCE_STATES)[number];
 /** Who last set a value. */
 export type FieldSource = "extracted" | "manual";
 
+/** Serialisable copy of a field's content, used for audit trails. */
+export interface FieldSnapshot {
+  status: Presence;
+  value: string | null;
+  raw: string | null;
+}
+
 export interface Field<T> {
   status: Presence;
   /** Normalised value. Non-null only when status is "present". */
@@ -15,6 +22,8 @@ export interface Field<T> {
   /** What was literally read from the paper (kept for unclear values and audit). */
   raw: string | null;
   source: FieldSource;
+  /** What extraction originally produced, kept once the field is corrected (traceability, G3). */
+  original?: FieldSnapshot | null;
 }
 
 /** The seven provisional reference fields (DESIGN.md §B.0.2), split by level. */
@@ -109,6 +118,10 @@ export interface EditLogEntry {
   at: string;
   revision: number;
   summary: string;
+  /** "correction" = a change made during review; "system" = lifecycle events. Absent on entries written before v0.6. */
+  kind?: "system" | "correction";
+  /** Structured before/after for field corrections (G3). */
+  change?: { targetId: string; field: string; before: FieldSnapshot; after: FieldSnapshot };
 }
 
 export interface Population {
@@ -147,6 +160,22 @@ export interface OrderLine {
   dscPct: number | null;
   slipDiscountText: string | null;
   provenance: Record<RowFieldKey, FieldSource>;
+  /** Originally extracted content of fields the employee corrected (traceability, G3). */
+  corrections: Partial<Record<RowFieldKey, FieldSnapshot>>;
+}
+
+/** Where a draft came from (traceability principle, G2). */
+export interface DraftSource {
+  batchId: string;
+  batchRevision: number;
+  documentName: string;
+  documentSha256: string;
+  extractionProvider: string | null;
+  extractionModel: string | null;
+  /** True when the reviewed data started from canned demo/synthetic data, not a reading of a real document. */
+  demo: boolean;
+  approvedAt: string;
+  correctionCount: number;
 }
 
 export interface OrderDraft {
@@ -155,6 +184,7 @@ export interface OrderDraft {
   batchRevision: number;
   retailerGroupId: string;
   createdAt: string;
+  source: DraftSource;
   /** Our application's state. "draft" only — nothing has been sent to Diamond. */
   status: "draft";
   /** Diamond hand-off is not implemented (D-004). */
@@ -167,5 +197,7 @@ export interface OrderDraft {
     billNo: string | null;
     narration: string | null;
   };
+  /** Originally extracted content of corrected header fields (party name, narration). */
+  headerCorrections: Partial<Record<"partyName" | "narration", FieldSnapshot>>;
   lines: OrderLine[];
 }

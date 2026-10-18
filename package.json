@@ -8,7 +8,9 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "eval": "tsx --tsconfig tsconfig.json scripts/eval.ts",
+    "synthetic:render": "python3 scripts/render_synthetic.py"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.135.0",
@@ -21,6 +23,7 @@
     "@types/node": "^24.19.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vitest": "^5.0.5"
   }

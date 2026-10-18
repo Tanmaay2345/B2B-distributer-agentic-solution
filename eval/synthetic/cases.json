@@ -1,0 +1,119 @@
+{
+  "_note": "Synthetic salesperson slips. ALL store, product and person names are fictional. Cell values: a string = clearly written; null = nothing written; {\"unclear\": \"raw\"} = written but deliberately illegible (overwritten digits); {\"na\": \"raw\"} = explicitly not applicable (e.g. a dash).",
+  "cases": [
+    {
+      "id": "s01-single-store-clean",
+      "description": "One store, four clearly written rows with units; no rates or schemes.",
+      "font": "noteworthy",
+      "retailers": [
+        {
+          "name": "Shree Ganesh Kirana",
+          "instructions": null,
+          "rows": [
+            { "product": "Parle-G 70g", "qty": "10", "unit": "cs", "rate": null, "discount": null },
+            { "product": "Maggi Masala 70g", "qty": "6", "unit": "box", "rate": null, "discount": null },
+            { "product": "Tata Salt 1kg", "qty": "20", "unit": "pkt", "rate": null, "discount": null },
+            { "product": "Vim Bar 150g", "qty": "12", "unit": "pcs", "rate": null, "discount": null }
+          ]
+        }
+      ],
+      "unassigned": []
+    },
+    {
+      "id": "s02-three-stores",
+      "description": "Three stores on one page, each with its own heading and rows. Grouping must keep three separate retailers.",
+      "font": "bradley",
+      "retailers": [
+        {
+          "name": "Annapurna Stores",
+          "instructions": "Deliver before 10 am",
+          "rows": [
+            { "product": "Surf Excel 1kg", "qty": "4", "unit": "pkt", "rate": "135", "discount": null },
+            { "product": "Good Day 100g", "qty": "2", "unit": "cs", "rate": null, "discount": "1+1 free" }
+          ]
+        },
+        {
+          "name": "Raju General Store",
+          "instructions": null,
+          "rows": [
+            { "product": "Colgate 100g", "qty": "24", "unit": "pcs", "rate": "48", "discount": null },
+            { "product": "Dettol Soap 75g", "qty": "1", "unit": "box", "rate": null, "discount": "5%" },
+            { "product": "Hide & Seek 120g", "qty": "3", "unit": "box", "rate": null, "discount": null }
+          ]
+        },
+        {
+          "name": "New Bharat Kirana",
+          "instructions": "Collect old crates",
+          "rows": [
+            { "product": "Aashirvaad Atta 5kg", "qty": "5", "unit": "bag", "rate": "245", "discount": null }
+          ]
+        }
+      ],
+      "unassigned": []
+    },
+    {
+      "id": "s03-ambiguous-row",
+      "description": "Two stores; one row is written in the margin between the two sections, so its store cannot be determined.",
+      "font": "marker",
+      "retailers": [
+        {
+          "name": "Laxmi Provision",
+          "instructions": null,
+          "rows": [
+            { "product": "Britannia Marie 250g", "qty": "8", "unit": "pkt", "rate": null, "discount": null },
+            { "product": "Red Label Tea 250g", "qty": "6", "unit": "pkt", "rate": null, "discount": null }
+          ]
+        },
+        {
+          "name": "Sai Krupa Mart",
+          "instructions": null,
+          "rows": [
+            { "product": "Lux Soap 100g", "qty": "2", "unit": "box", "rate": null, "discount": null }
+          ]
+        }
+      ],
+      "unassigned": [
+        { "product": "Kurkure 90g", "qty": "4", "unit": "box", "rate": null, "discount": null }
+      ]
+    },
+    {
+      "id": "s04-missing-and-unclear",
+      "description": "Two stores with a missing unit, an overwritten (illegible) quantity, a dash in the scheme column, and rates.",
+      "font": "noteworthy",
+      "retailers": [
+        {
+          "name": "Om Sai Traders",
+          "instructions": null,
+          "rows": [
+            { "product": "Fortune Oil 1L", "qty": { "unclear": "1?" }, "unit": "pkt", "rate": "152", "discount": { "na": "-" } },
+            { "product": "Sunfeast Yippee 60g", "qty": "3", "unit": null, "rate": null, "discount": null }
+          ]
+        },
+        {
+          "name": "Gupta Brothers",
+          "instructions": "Payment on delivery",
+          "rows": [
+            { "product": "Bournvita 500g", "qty": "6", "unit": "pcs", "rate": "238", "discount": "2%" }
+          ]
+        }
+      ],
+      "unassigned": []
+    },
+    {
+      "id": "s05-hindi-mixed",
+      "description": "One store with a Devanagari store name and Hindi/English product abbreviations.",
+      "font": "devanagari",
+      "retailers": [
+        {
+          "name": "श्याम किराना",
+          "instructions": "कल सुबह",
+          "rows": [
+            { "product": "चीनी 1kg", "qty": "10", "unit": "pkt", "rate": null, "discount": null },
+            { "product": "Parle-G 70g", "qty": "२", "unit": "cs", "rate": null, "discount": null }
+          ]
+        }
+      ],
+      "unassigned": []
+    }
+  ]
+}

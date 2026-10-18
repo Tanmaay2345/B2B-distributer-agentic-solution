@@ -3,6 +3,7 @@ import { JsonFileRepository, LocalDocumentStorage } from "./adapters/local";
 import { ClaudeExtractor } from "./extractors/claude";
 import { DisabledExtractor } from "./extractors/disabled";
 import { FixtureExtractor } from "./extractors/fixture";
+import { SyntheticExtractor } from "./extractors/synthetic";
 import type { Extractor } from "./ports";
 import { BatchService } from "./service";
 
@@ -13,8 +14,9 @@ import { BatchService } from "./service";
 export function createExtractor(provider = process.env.EXTRACTION_PROVIDER || "disabled"): Extractor {
   if (provider === "disabled") return new DisabledExtractor();
   if (provider === "fixture") return new FixtureExtractor();
+  if (provider === "synthetic") return new SyntheticExtractor();
   if (provider === "claude") return new ClaudeExtractor();
-  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "disabled", "fixture" or "claude")`);
+  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "disabled", "fixture", "synthetic" or "claude")`);
 }
 
 const globalForService = globalThis as unknown as { batchService?: BatchService };

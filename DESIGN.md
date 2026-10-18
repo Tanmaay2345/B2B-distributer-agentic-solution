@@ -1,6 +1,6 @@
 # DESIGN.md — Conversational AI Agent for Distributor Operations
 
-> **Status of this document:** v0.5 (2026-10-18). Workflow 1 first slice implemented and verified locally (§E.0). Extraction provider decision **pending** (D-014, §I.1).
+> **Status of this document:** v0.6 (2026-10-18). Primary scope = First Use Case (§A.0); its workflow runs end to end on synthetic documents (§E.0). Workflow 1 first slice implemented and verified locally (§E.0). Extraction provider decision **pending** (D-014, §I.1).
 > This file is the persistent source of truth for product, design, architecture and implementation decisions. Read it before any significant change; update it after.
 >
 > **Legend used throughout**
@@ -32,6 +32,37 @@
 
 ## A. Product Vision
 
+### A.0 PRIMARY SCOPE — First Use Case: Automating Sales Order Entry (brief received 2026-10-18) [CONFIRMED — brief]
+This is the product's primary scope. Everything else in this document is either in service of it or explicitly later.
+
+**Goal:** convert a salesperson's paper sales/order document into accurate, verified **draft orders, one per Kirana store**, without making distributors abandon their accounting software (Diamond).
+
+**Users and stakeholders**
+| Who | Role / interest |
+|---|---|
+| Employee / accountant (**primary user**) | Enters salesperson documents into accounting; approves every order |
+| Distributor | Faster operations, fewer errors, visibility into orders |
+| Salesperson | Collects/records what retailers bought or ordered |
+| Kirana store owner | Expects correct products and quantities on their order |
+
+**Workflow:** Upload → Understand (extract) → Group (by retailer; ask when unsure) → Review (document beside data) → Approve (validated, duplicate-safe) → Generate one draft per retailer (traceable to its source) → Prepare for accounting (reviewable; **no claim of Diamond entry** until a verified integration exists). Detailed flow: §B.0.
+
+**Product principles** (binding for all design decisions)
+1. Human-in-the-loop — the employee controls corrections and final approval.
+2. Accuracy over autonomy — never trade financial accuracy for more automation.
+3. Preserve the existing workflow — minimise learning burden.
+4. Traceability — every draft traceable to the original document and the reviewed data.
+5. Safe recovery — failed requests and retries never create duplicate orders.
+6. Explicit uncertainty — missing or ambiguous information is surfaced, never invented.
+7. Incremental automation — automate and validate one workflow before adding agents or integrations.
+
+**In scope (first release):** upload, extraction, retailer/product grouping, review and correction, approval and validation, separate draft order creation, error handling, traceability, testing.
+**Out of scope (later workflows):** voice order entry, WhatsApp modifications, n8n, autonomous background agents, credit management, automatic invoice posting or any financial transaction. (Supersedes the voice part of §A.4 Phase 1 — see D-018.)
+
+**Fields are not assumed:** the candidate fields (retailer, product, quantity, unit, rate, discount, delivery instructions — §B.0.2) must be verified against real documents; layouts may differ between salespeople and distributors.
+
+**Success criteria** and how each is measured: §J.0. Evaluate with **synthetic documents** first; real-document accuracy only after a provider is approved and real documents can be tested safely (D-014, §I.1).
+
 ### A.1 Problem [CONFIRMED — brief]
 FMCG distributors employ salespeople who visit Kirana stores and record products sold/ordered (on paper, photos, or documents). They return to the office and hand this to an accountant, who manually re-keys the information into existing billing/accounting software with many fields. This is slow, repetitive, and error-prone.
 
@@ -46,6 +77,8 @@ FMCG distributors employ salespeople who visit Kirana stores and record products
 Operators enter, review, and modify orders through natural language and voice, inside an interface that feels like the one they already use, with less re-keying and fewer errors — while humans remain in control of every consequential action.
 
 ### A.4 Scope
+> **Superseded in part by §A.0 / D-018 (2026-10-18):** the first release is document-to-order **without voice**. The list below is kept for history; voice moves to a later workflow.
+
 **Phase 1 (Use Case A — Document-to-Order through Voice):**
 - Upload photo/scan/document of a salesperson's order.
 - AI extraction of retailer, products, quantities, units, and other available details.
@@ -126,6 +159,18 @@ These seven fields do not imply every value is typed into Diamond; some (rates, 
 - Rates/discounts are often absent on the paper.
 - Each uploaded file belongs to one salesperson-day ("batch"). Multi-file batches are not supported in the first build.
 These assumptions must be revisited as soon as real samples arrive.
+
+#### B.0.6 Gap analysis: first-use-case brief vs. implementation (2026-10-18)
+| # | Brief requirement | State before this step | Gap | Resolution |
+|---|---|---|---|---|
+| G1 | Fields must be verified against actual documents; layouts vary | Extraction schema fixed to 7 fields + free-text `document_notes` | Unexpected fields (e.g. salesperson, slip no., payment collected) have no structured place | **Deferred** until real/synthetic layouts show what is needed (OPEN-Q21). Notes remain the catch-all. |
+| G2 | Each draft preserves its relationship to the source document | Draft stored `batchId` and `sourceRowId` only; drafts built from **demo data were not labelled as demo** on the order forms | Draft not self-describing; demo drafts could be mistaken for real | **Resolved 2026-10-18:** `OrderDraft.source` (`DraftSource`) + source line and DEMO badge on every order form |
+| G3 | Traceability of reviewed data; errors traceable to source | Edit log stored a text summary only | Original extracted value vs corrected value not kept structurally | **Resolved 2026-10-18:** `Field.original`, edit-log `kind` + structured `change`, `OrderLine.corrections`, `headerCorrections`; UI shows "AI read: …" under corrected values |
+| G4 | Investigate Diamond API / file import before integration | Not investigated | Unknown | **Investigated 2026-10-18:** no public documentation found (§E.8). Next: vendor contact from the app's start screen (OPEN-Q3) |
+| G5 | Success criteria measurable (accuracy, grouping, corrections, time, duplicates) | No metrics, no scorer | Cannot evaluate | **Resolved 2026-10-18:** `batchMetrics` (corrections, review time, orders) shown after approval; offline scorer `src/eval/score.ts` + `npm run eval` (§J.0) |
+| G6 | Recovery from extraction, validation **and storage** failures | Extraction/validation failures tested; storage/DB failures untested | Unverified | **Resolved 2026-10-18:** failure-injection tests; fixed stuck-extraction recovery (P-010) |
+| G7 | Use synthetic documents initially | Demo fixture ignores the file and always returns one sample | Cannot run the workflow on different synthetic documents | **Resolved 2026-10-18:** 5 synthetic slips (`eval/synthetic`), `synthetic` provider, verified end to end in the browser |
+| G8 | Prepare drafts for the next accounting step | On-screen Diamond-style forms only | No print/export | **Proposed, not built** (new feature; needs OPEN-Q3 answer on Diamond import format first) |
 
 ### B.1 Use Case A — Document-to-Order through Voice
 
@@ -349,7 +394,9 @@ Extraction provider is chosen by `EXTRACTION_PROVIDER` (see `.env.example`); **d
 | 5. Review & correction | **Implemented & verified in browser**: edit any field, mark missing/N/A, move row between retailers, add/delete rows and retailers; every edit audited with revision | `src/components/review.tsx`, `src/domain/review.ts` |
 | 6. Explicit confirmation | **Implemented & verified**: deterministic assistant message (D-016) with Approve / Request correction / Cancel; Approve disabled while blocking issues exist; approval bound to the reviewed revision | `AgentPanel`, `src/domain/orders.ts` |
 | 7. Populate order-entry rows | **Implemented & verified**: one draft order per retailer, rendered in Diamond's three-zone layout with Diamond labels; banner states "not entered in Diamond"; I Code / ID Code shown as "not matched" | `buildOrderDrafts`, `OrderForms` |
-| 8. Tests | **27 passing** (see §J.1.1) | `src/domain/domain.test.ts`, `src/server/service.test.ts` |
+| 8. Tests | **41 passing** (see §J.1.1, §J.0) | `src/domain/domain.test.ts`, `src/server/service.test.ts` |
+
+**Added in v0.6 (verified 2026-10-18):** draft traceability (source document, revision, provider, demo flag, original AI readings), per-batch metrics, retry for stuck extractions, storage/DB failure tests, synthetic document set + `synthetic` provider, accuracy scorer and `npm run eval`. End-to-end browser run on synthetic slips s02 (3 stores → 3 drafts), s03 (unassigned row blocked approval until assigned) and s04 (illegible quantity + missing unit corrected, drafts show "AI read" notes).
 
 **Explicitly not implemented:** authentication/organizations, Supabase adapters, product/retailer master matching (I Code / ID Code), editing orders after population, re-population after changes, Diamond hand-off (D-004), voice (Gnani), WhatsApp/n8n, image down-scaling for photos > 5 MB, multi-file batches.
 
@@ -446,6 +493,9 @@ Candidate routes, to be chosen only after verification:
 
 Until verified, the system's terminal state is a validated draft plus an export the operator can use.
 
+**Investigation 2026-10-18 (G4):** Web searches for "Diamond Financial Accounting System" found **no public vendor site, documentation, API, or import format**. Results were unrelated diamond-industry accounting products and other FMCG billing packages; none matched the product in the photo. Evidence available: the app's start screen (photo, §C) shows a panel labelled Version / Author / Email / Phone, i.e. vendor contact details exist inside the software. The toolbar shows *Generate E-Invoice*, so it already exchanges data with the GST e-invoice system (format unknown).
+**Status: integration route unknown.** Nothing in this application claims or attempts Diamond entry. **Next diagnostic step:** read the vendor contact from that panel (or Help/About) and ask (1) whether vouchers can be imported (Excel/CSV/XML) and in which format, (2) whether an API exists, (3) which database engine stores the data and whether reading/writing it is supported. Until then G8 (export) stays unbuilt to avoid inventing a format.
+
 ### E.9 Authorization
 - Supabase Auth for users; all tables carry `org_id`; Postgres Row Level Security enforces org isolation.
 - Roles [ASSUMPTION]: `admin` (manage users/master data), `operator` (create/edit/submit orders), `viewer`. Submission permission configurable.
@@ -533,6 +583,7 @@ Explicit human confirmation required for: submission to billing software; deleti
 | D-013 | 2026-10-18 | Distinguish missing / unclear / not-applicable values (brief §3) | Nullable values; confidence score only; explicit presence state | Each extracted field is `{ status: present \| unclear \| missing \| not_applicable, value, raw?, note? }` | Brief requires distinguishing these; confidence numbers alone are misleading | Slightly more verbose schema | **accepted** |
 | D-014 | 2026-10-18 *(status re-confirmed 2026-10-18: **pending**; user has not approved a paid provider or real-data processing; see §I.1)* | Extraction provider (OPEN-Q7) | Claude vision with structured output; OCR service + LLM; manual only | `Extractor` interface. First implementation: Claude (Anthropic API) vision with JSON-schema-validated output. A **fixture extractor** exists only for automated tests and an explicitly labeled demo mode. | Handles handwriting/mixed scripts; one call returns grouped structure | Requires `ANTHROPIC_API_KEY`; real accuracy unknown until real samples (OPEN-Q6). Demo mode must never be mistaken for real extraction. | **proposed** (pending user approval of provider) |
 | D-017 | 2026-10-18 | What happens when no extraction provider is configured (P-007) | Default `claude`; default `fixture`; default `disabled` | Default is `disabled`: no network calls, clear message, manual entry. External/paid providers need explicit `EXTRACTION_PROVIDER` opt-in | Prevents accidental paid calls or data disclosure when a key is added later; `fixture` as default could be mistaken for real data | Fresh installs show "extraction turned off" until configured | **accepted** |
+| D-018 | 2026-10-18 | First-use-case brief narrows the first release | Keep voice in Phase 1 (old §A.4); remove voice from first release | First release = document-to-order with human review, **no voice**, no WhatsApp/n8n, no autonomous agents, no financial posting. Supersedes the voice bullet of §A.4 Phase 1. D-002 (Gnani for voice) stays accepted for the later voice workflow. | Brief §7 scope boundaries; principle 7 (incremental automation) | Voice work deferred; review UI must remain fully usable by keyboard/mouse alone | **accepted** |
 | D-015 | 2026-10-18 | Prevent duplicate orders on repeated approval / re-upload | Disable button only; DB unique constraint; idempotency key | Server-side idempotency: populate is keyed by `(batchId, reviewRevision)`; a batch can be populated once per revision and re-approval returns existing orders. File SHA-256 detects re-upload of the same document. | Client-side guards are not sufficient | Re-population after edits requires a new revision and explicit replace confirmation (not yet built) | **accepted** |
 | D-016 | 2026-10-18 | How the "conversational confirmation" works before Gnani/LLM chat exists | LLM-generated chat; deterministic agent messages from a proposed-action object | Backend builds a structured `ProposedAction` (what will be created) and a deterministic plain-language message from it; user replies via Approve / Request correction / Cancel. Later voice/LLM layers will produce and consume the same `ProposedAction`. | Accurate, testable, no hallucinated summaries; voice can be layered on later | Less natural phrasing for now | **accepted** |
 | D-006 | 2026-10-18 | How the agent changes data | Free-form LLM writes; structured tool-call operations validated by backend | Whitelisted structured operations, backend-validated, audited | Prevents hallucinated writes; enables undo and provenance | More upfront schema work | **proposed** |
@@ -553,6 +604,9 @@ Explicit human confirmation required for: submission to billing software; deleti
 | P-005 | 2026-10-18 | Phone photos are often > 5 MB; Claude image input limit is 5 MB | Typical photos accepted | **Confirmed constraint**, not a bug | Options: client-side compression, server-side resize (adds an image library), PDF scan | **Unresolved.** Uploads > 5 MB are rejected with an explanatory message. Next step: decide on client-side downscaling | `upload` size test |
 | P-006 | 2026-10-18 | Real Claude extraction has not been executed | Verified accuracy on real slips | **Confirmed gap**: no Anthropic credentials configured and no real salesperson document available (OPEN-Q6) | — | **Unresolved.** Next step: configure credentials, run on real samples, record accuracy here | — |
 | P-007 | 2026-10-18 | ~~If `EXTRACTION_PROVIDER` is unset, the app defaults to the paid `claude` provider~~ **Resolved 2026-10-18** | A paid/external provider should require explicit opt-in | **Confirmed** by code (`container.ts`). Today no call can happen because no credentials exist, but adding a key later would silently enable external calls in any environment without `.env.local` | Options: default to `fixture`; default to a `disabled` provider that fails extraction with "not configured" | **Resolved (user-approved 2026-10-18):** new `DisabledExtractor` is the default; `claude` requires explicit `EXTRACTION_PROVIDER=claude` (D-017) | `src/server/container.test.ts`: unset → disabled and extraction fails with `ExtractionError`; paid provider only on explicit opt-in; unknown provider rejected |
+| P-008 | 2026-10-18 | Below 1000 px width the document panel covered the review form; clicks on fields hit the image | Single-column layout scrolls normally | **Confirmed** in browser: `.doc-viewer { position: sticky }` also applied in the single-column layout | — | Sticky only in the two-column layout (`@media (min-width: 1001px)`) | Browser re-test: fields clickable at 800 px; no automated UI test |
+| P-009 | 2026-10-18 | Editing an unclear quantity pre-filled the partial reading ("1" from "1?") with the cursor at the end; typing "10" saved **110** | Typed value replaces the content | **Confirmed** in browser (edit log shows "Set quantity to 110"). A silent wrong quantity — direct accuracy risk | Options: keep prefill but select it; no prefill | Unclear fields open **empty** with the AI reading as placeholder; existing values are selected on focus so typing replaces them | Browser re-test: 110 → typed 10 → saved 10. No component test yet (no UI test setup) — regression risk noted |
+| P-010 | 2026-10-18 | If the final save after extraction failed (or the server restarted mid-extraction) the batch stayed "extracting" forever | Recoverable | **Confirmed** by reasoning, reproduced in a failure-injection test | Options: retry from "extracting" any time (risks duplicate concurrent runs); time-out based | Extraction older than 5 minutes is "stale": Retry and manual entry become available (`EXTRACTION_STALE_MS`) | `service.test.ts`: stuck extraction not retryable before 5 min, retryable after |
 
 ---
 
@@ -606,6 +660,7 @@ Explicit human confirmation required for: submission to billing software; deleti
 | OPEN-Q23 | **Answered 2026-10-18:** user is making the repo **private** before the first push; push proceeds only after privacy is verified. Original question: the target GitHub repo is **public**. The commit contains the distributor's name (`BEHARI LAL MOHAN LAL` in DESIGN.md §C.1) and a photo of their accounting screen. Make the repo private, or remove/redact these before the first push? | First push | User |
 | OPEN-Q24 | Accuracy acceptance targets for extraction (field-level %, max tolerated wrong-store assignments = 0?) and the synthetic test set to measure them | D-014 go/no-go | User |
 | OPEN-Q25 | ~~Default when no provider is configured?~~ **Answered 2026-10-18: `disabled`** (D-017). | P-007 | User |
+| OPEN-Q26 | Manual-entry baseline: how long does an accountant take today per slip / per retailer (needed to judge the time criterion)? | §J.0 | User |
 
 ---
 
@@ -613,7 +668,21 @@ Explicit human confirmation required for: submission to billing software; deleti
 
 Status: **[NOT IMPLEMENTED]** — targets are proposed and need numeric confirmation from the user where marked.
 
-### J.1.1 Workflow 1 automated tests (implemented, 27 passing on 2026-10-18)
+### J.0 First-use-case success criteria and how they are measured (2026-10-18)
+| Criterion (brief §8) | Measure | Tooling | Status |
+|---|---|---|---|
+| Retailer identification accuracy | matched retailers / expected | `npm run eval` (`scoreExtraction`) | Harness ready; **no real model measured yet** |
+| Product name / quantity / unit / price accuracy | per-field correct / total on matched rows (normalised: numbers, Devanagari digits, unit synonyms) | `npm run eval` | Harness ready |
+| Correct grouping by retailer | correctly grouped rows / expected; **wrong-store rows** (row under a different existing store — target 0) | `npm run eval` | Harness ready |
+| Corrections required | review edits per batch | `batchMetrics().corrections`, shown after approval, stored as `source.correctionCount` | Implemented |
+| Time vs manual entry | review seconds (extraction completed → approval) | `batchMetrics().reviewSeconds` | Implemented; **manual baseline not yet measured** (OPEN-Q26) |
+| Duplicate / incorrect orders | orders per approval; idempotency tests | tests "duplicate submissions" | Implemented & tested |
+| Traceability to source | every draft has `source` + corrections | tests "traceability" | Implemented & tested |
+| Recovery from extraction / validation / storage failures | failure-injection tests | tests "extraction failures", "storage and database failures" | Implemented & tested |
+
+Synthetic set (`eval/synthetic/cases.json`, images via `npm run synthetic:render`, macOS only): s01 single store clean · s02 three stores · s03 row not attributable to a store · s04 illegible quantity, missing unit, N/A scheme, rates · s05 Devanagari store name and digits. All store names fictional. Baselines on 2026-10-18: `synthetic` provider 100% (harness check only); `fixture` provider (ignores the document) 0% grouping, 3 wrong-store rows — confirms the scorer detects errors. **Real accuracy requires an approved provider (D-014) and `--allow-paid`; the eval script refuses paid providers otherwise.**
+
+### J.1.1 Workflow 1 automated tests (41 passing on 2026-10-18; first 27 listed below, additions in §J.0)
 | Required scenario (brief §7.8) | Tests |
 |---|---|
 | Incomplete documents | missing quantity / unit and unclear product block; missing optional rate/discount allowed, unclear ones block; empty document → NO_CONTENT; "present" but empty or unparseable values downgraded to missing/unclear |
@@ -655,3 +724,4 @@ Manual browser verification (demo data): upload → review → inline validation
 | 2026-10-18 | v0.4: Documented extraction adapter as implemented (§E.7.1), confirmed runtime is mocked and no credentials exist, recorded provider privacy/cost/accuracy risks (§I.1) with verified pricing, kept D-014 pending, added P-007 and OPEN-Q23–Q25, recorded commit `6945499` and GitHub repo state. No code changes. | Claude Code |
 | 2026-10-18 | v0.5: Extraction provider now defaults to `disabled` (D-017, P-007 resolved, 2 new tests, 29 total). OPEN-Q23 (repo privacy) and OPEN-Q25 answered. Provider choice (D-014) still pending. | Claude Code |
 | 2026-10-18 | Repo made private and `main` pushed to GitHub (OPEN-Q23 resolved). | Claude Code |
+| 2026-10-18 | v0.6: First Use Case made primary scope (§A.0, D-018); gap analysis G1–G8 (§B.0.6); implemented draft traceability, metrics, stuck-extraction recovery, storage/DB failure tests, synthetic document set + provider, accuracy scorer (§J.0); fixed P-008, P-009, P-010; Diamond integration investigated (§E.8, no public docs). 41 tests, production build passing. | Claude Code |

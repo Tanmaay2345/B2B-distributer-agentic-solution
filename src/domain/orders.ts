@@ -1,4 +1,4 @@
-import type { OrderDraft, OrderLine, ReviewState } from "./types";
+import type { DraftSource, FieldSnapshot, OrderDraft, OrderLine, ReviewState, RowFieldKey } from "./types";
 
 export interface ProposedOrder {
   groupId: string;
@@ -53,8 +53,15 @@ export function buildProposedAction(
  */
 export function buildOrderDrafts(
   state: ReviewState,
-  ctx: { batchId: string; revision: number; now: Date; newId: () => string },
+  ctx: {
+    batchId: string;
+    revision: number;
+    now: Date;
+    newId: () => string;
+    source: Omit<DraftSource, "batchId" | "batchRevision" | "approvedAt">;
+  },
 ): OrderDraft[] {
+  const source: DraftSource = { ...ctx.source, batchId: ctx.batchId, batchRevision: ctx.revision, approvedAt: ctx.now.toISOString() };
   if (state.rows.some((r) => r.groupId === null)) {
     throw new Error("Invariant violated: unassigned rows cannot be populated.");
   }
@@ -84,6 +91,7 @@ export function buildOrderDrafts(
           rate: row.rate.source,
           discountOrScheme: row.discountOrScheme.source,
         },
+        corrections: originals(row),
       };
     });
     if (group.retailerName.value === null) throw new Error("Invariant violated: retailer name missing.");
@@ -93,6 +101,7 @@ export function buildOrderDrafts(
       batchRevision: ctx.revision,
       retailerGroupId: group.id,
       createdAt: ctx.now.toISOString(),
+      source,
       status: "draft",
       legacyStatus: "not_entered",
       header: {
@@ -102,7 +111,22 @@ export function buildOrderDrafts(
         billNo: null,
         narration: group.deliveryOrInstructions.value,
       },
+      headerCorrections: {
+        ...(group.retailerName.original ? { partyName: group.retailerName.original } : {}),
+        ...(group.deliveryOrInstructions.original ? { narration: group.deliveryOrInstructions.original } : {}),
+      },
       lines,
     };
   });
+}
+
+const ROW_KEYS: RowFieldKey[] = ["productName", "quantity", "unit", "rate", "discountOrScheme"];
+
+function originals(row: ReviewState["rows"][number]): Partial<Record<RowFieldKey, FieldSnapshot>> {
+  const out: Partial<Record<RowFieldKey, FieldSnapshot>> = {};
+  for (const key of ROW_KEYS) {
+    const original = row[key].original;
+    if (original) out[key] = original;
+  }
+  return out;
 }

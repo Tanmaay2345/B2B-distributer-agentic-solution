@@ -38,8 +38,24 @@ export function newBatch(id: string, document: StoredDocument, now: Date): Batch
   };
 }
 
+/**
+ * An extraction that has not finished within this time is treated as lost
+ * (server restart, crashed background job, failed final save) and may be retried.
+ */
+export const EXTRACTION_STALE_MS = 5 * 60 * 1000;
+
+export function isExtractionStale(batch: Batch, now: Date): boolean {
+  return batch.status === "extracting" && now.getTime() - Date.parse(batch.updatedAt) > EXTRACTION_STALE_MS;
+}
+
+export function canRetryExtraction(batch: Batch, now: Date): boolean {
+  return batch.status === "extraction_failed" || isExtractionStale(batch, now);
+}
+
 export function startExtraction(batch: Batch, now: Date): Batch {
-  requireStatus(batch, ["uploaded", "extraction_failed"], "start extraction");
+  if (!(batch.status === "uploaded" || canRetryExtraction(batch, now))) {
+    throw new BatchError("INVALID_STATE", `Cannot start extraction while the batch is "${batch.status}".`);
+  }
   return { ...batch, status: "extracting", extraction: null, updatedAt: now.toISOString() };
 }
 
@@ -53,7 +69,7 @@ export function completeExtraction(batch: Batch, review: ReviewState, meta: Omit
     review,
     revision,
     extraction: { ...meta, completedAt: at, error: null },
-    edits: [...batch.edits, { at, revision, summary: meta.demo ? "Loaded DEMO sample data (document was not read)" : "Extraction completed" }],
+    edits: [...batch.edits, { at, revision, kind: "system", summary: meta.demo ? `Loaded ${meta.provider} test data (document was not read by AI)` : "Extraction completed" }],
     updatedAt: at,
   };
 }
@@ -70,7 +86,9 @@ export function failExtraction(batch: Batch, error: string, meta: { provider: st
 
 /** Lets the accountant fill everything by hand when extraction is unusable. */
 export function startManualReview(batch: Batch, now: Date): Batch {
-  requireStatus(batch, ["extraction_failed"], "start manual entry");
+  if (!canRetryExtraction(batch, now)) {
+    throw new BatchError("INVALID_STATE", `Cannot start manual entry while the batch is "${batch.status}".`);
+  }
   const at = now.toISOString();
   const revision = batch.revision + 1;
   return {
@@ -78,7 +96,7 @@ export function startManualReview(batch: Batch, now: Date): Batch {
     status: "in_review",
     review: { groups: [], rows: [], documentNotes: [] },
     revision,
-    edits: [...batch.edits, { at, revision, summary: "Started manual entry" }],
+    edits: [...batch.edits, { at, revision, kind: "system", summary: "Started manual entry" }],
     updatedAt: at,
   };
 }
@@ -88,10 +106,11 @@ export function applyEdit(batch: Batch, op: ReviewOp, expectedRevision: number, 
   if (expectedRevision !== batch.revision) {
     throw new BatchError("STALE_REVISION", "This batch changed since you loaded it. Reload to see the latest values.");
   }
-  const { state, summary } = applyReviewOp(batch.review!, op, newId);
+  const { state, summary, change } = applyReviewOp(batch.review!, op, newId);
   const at = now.toISOString();
   const revision = batch.revision + 1;
-  return { ...batch, review: state, revision, edits: [...batch.edits, { at, revision, summary }], updatedAt: at };
+  const entry = { at, revision, kind: "correction" as const, summary, ...(change ? { change } : {}) };
+  return { ...batch, review: state, revision, edits: [...batch.edits, entry], updatedAt: at };
 }
 
 export function reviewSummary(batch: Batch): { issues: Issue[]; proposed: ProposedAction | null } {
@@ -129,14 +148,27 @@ export function confirmPopulation(
   if (hasBlocking(issues)) {
     throw new BatchError("BLOCKING_ISSUES", "Some fields still need your input before the order-entry forms can be populated.");
   }
-  const orders = buildOrderDrafts(batch.review!, { batchId: batch.id, revision: batch.revision, now, newId });
+  const orders = buildOrderDrafts(batch.review!, {
+    batchId: batch.id,
+    revision: batch.revision,
+    now,
+    newId,
+    source: {
+      documentName: batch.document.originalName,
+      documentSha256: batch.document.sha256,
+      extractionProvider: batch.extraction?.provider ?? null,
+      extractionModel: batch.extraction?.model ?? null,
+      demo: batch.extraction?.demo ?? false,
+      correctionCount: countCorrections(batch),
+    },
+  });
   const at = now.toISOString();
   return {
     batch: {
       ...batch,
       status: "populated",
       population: { revision: batch.revision, populatedAt: at, orderIds: orders.map((o) => o.id) },
-      edits: [...batch.edits, { at, revision: batch.revision, summary: `Approved: populated ${orders.length} order-entry form(s)` }],
+      edits: [...batch.edits, { at, revision: batch.revision, kind: "system", summary: `Approved: populated ${orders.length} order-entry form(s)` }],
       updatedAt: at,
     },
     orders,
@@ -147,5 +179,28 @@ export function confirmPopulation(
 export function cancelBatch(batch: Batch, now: Date): Batch {
   requireStatus(batch, ["uploaded", "extracting", "extraction_failed", "in_review"], "cancel");
   const at = now.toISOString();
-  return { ...batch, status: "cancelled", edits: [...batch.edits, { at, revision: batch.revision, summary: "Cancelled" }], updatedAt: at };
+  return { ...batch, status: "cancelled", edits: [...batch.edits, { at, revision: batch.revision, kind: "system", summary: "Cancelled" }], updatedAt: at };
+}
+
+/** Number of employee corrections during review (success criterion "corrections required"). */
+export function countCorrections(batch: Batch): number {
+  return batch.edits.filter((e) => e.kind === "correction").length;
+}
+
+/** Per-batch measurements for the first use case's success criteria (§J.0). */
+export function batchMetrics(batch: Batch): {
+  corrections: number;
+  reviewSeconds: number | null;
+  totalSeconds: number | null;
+  ordersCreated: number;
+} {
+  const reviewStart = batch.extraction?.completedAt ?? null;
+  const end = batch.population?.populatedAt ?? null;
+  const secs = (a: string | null, b: string | null) => (a && b ? Math.round((Date.parse(b) - Date.parse(a)) / 1000) : null);
+  return {
+    corrections: countCorrections(batch),
+    reviewSeconds: secs(reviewStart, end),
+    totalSeconds: secs(batch.createdAt, end),
+    ordersCreated: batch.population?.orderIds.length ?? 0,
+  };
 }
