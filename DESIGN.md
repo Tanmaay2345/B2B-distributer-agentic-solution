@@ -17,7 +17,7 @@
 |---|---|
 | Working directory | `/Users/tanmayjena/Kirana Store AI ` (note: trailing space in folder name) |
 | Files present | Initially **none**. Since v0.3: Next.js app under `src/` (see §E.0) |
-| Version control | Local git repo, branch `main`, initial commit `6945499` (2026-10-18). **No remote configured, nothing pushed.** Intended remote: `github.com/Tanmaay2345/B2B-distributer-agentic-solution` — inspected read-only 2026-10-18: **empty and PUBLIC** (see OPEN-Q23). |
+| Version control | Git, branch `main`, tracking `origin/main` at `github.com/Tanmaay2345/B2B-distributer-agentic-solution` (**private** since 2026-10-18; first pushed 2026-10-18). Commits are authored per-commit as `tanmayjena <jenatanmay04@gmail.com>`; no global git identity is configured. |
 | Dependencies / `package.json` | next 16.4.2, react 19.3.1, zod 4.6.7, @anthropic-ai/sdk 0.135.0; dev: typescript 5.9.3, vitest 5.0.5 |
 | Existing documentation | None (this file is the first) |
 | Existing interface (code) | Workflow 1 web UI (upload, review, confirm, order-entry drafts) — §E.0 |
@@ -654,3 +654,4 @@ Manual browser verification (demo data): upload → review → inline validation
 | 2026-10-18 | v0.3: Workflow 1 brief documented (§A.1, §B.0: end-of-day workflow, seven provisional fields, multi-store rule, assumptions). Added D-012–D-016. Implemented first end-to-end slice (§E.0) with 27 tests; logged P-002–P-006; added OPEN-Q20–Q22. | Claude Code |
 | 2026-10-18 | v0.4: Documented extraction adapter as implemented (§E.7.1), confirmed runtime is mocked and no credentials exist, recorded provider privacy/cost/accuracy risks (§I.1) with verified pricing, kept D-014 pending, added P-007 and OPEN-Q23–Q25, recorded commit `6945499` and GitHub repo state. No code changes. | Claude Code |
 | 2026-10-18 | v0.5: Extraction provider now defaults to `disabled` (D-017, P-007 resolved, 2 new tests, 29 total). OPEN-Q23 (repo privacy) and OPEN-Q25 answered. Provider choice (D-014) still pending. | Claude Code |
+| 2026-10-18 | Repo made private and `main` pushed to GitHub (OPEN-Q23 resolved). | Claude Code |
