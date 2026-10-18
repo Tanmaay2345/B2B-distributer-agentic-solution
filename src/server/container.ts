@@ -1,15 +1,20 @@
 import path from "node:path";
 import { JsonFileRepository, LocalDocumentStorage } from "./adapters/local";
 import { ClaudeExtractor } from "./extractors/claude";
+import { DisabledExtractor } from "./extractors/disabled";
 import { FixtureExtractor } from "./extractors/fixture";
 import type { Extractor } from "./ports";
 import { BatchService } from "./service";
 
-function createExtractor(): Extractor {
-  const provider = process.env.EXTRACTION_PROVIDER ?? "claude";
+/**
+ * Chooses the extraction provider. Defaults to "disabled" so no document is
+ * ever sent to an external, paid service without an explicit opt-in (P-007).
+ */
+export function createExtractor(provider = process.env.EXTRACTION_PROVIDER || "disabled"): Extractor {
+  if (provider === "disabled") return new DisabledExtractor();
   if (provider === "fixture") return new FixtureExtractor();
   if (provider === "claude") return new ClaudeExtractor();
-  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "claude" or "fixture")`);
+  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "disabled", "fixture" or "claude")`);
 }
 
 const globalForService = globalThis as unknown as { batchService?: BatchService };

@@ -1,6 +1,6 @@
 # DESIGN.md — Conversational AI Agent for Distributor Operations
 
-> **Status of this document:** v0.3 (2026-10-18). Workflow 1 first slice implemented and verified locally; see §E.0.
+> **Status of this document:** v0.5 (2026-10-18). Workflow 1 first slice implemented and verified locally (§E.0). Extraction provider decision **pending** (D-014, §I.1).
 > This file is the persistent source of truth for product, design, architecture and implementation decisions. Read it before any significant change; update it after.
 >
 > **Legend used throughout**
@@ -17,7 +17,7 @@
 |---|---|
 | Working directory | `/Users/tanmayjena/Kirana Store AI ` (note: trailing space in folder name) |
 | Files present | Initially **none**. Since v0.3: Next.js app under `src/` (see §E.0) |
-| Version control | `git init` done 2026-10-18; **nothing committed yet** |
+| Version control | Local git repo, branch `main`, initial commit `6945499` (2026-10-18). **No remote configured, nothing pushed.** Intended remote: `github.com/Tanmaay2345/B2B-distributer-agentic-solution` — inspected read-only 2026-10-18: **empty and PUBLIC** (see OPEN-Q23). |
 | Dependencies / `package.json` | next 16.4.2, react 19.3.1, zod 4.6.7, @anthropic-ai/sdk 0.135.0; dev: typescript 5.9.3, vitest 5.0.5 |
 | Existing documentation | None (this file is the first) |
 | Existing interface (code) | Workflow 1 web UI (upload, review, confirm, order-entry drafts) — §E.0 |
@@ -338,7 +338,7 @@ Technology choices marked accepted come directly from the brief (see D-002). Onl
 ### E.0 Implementation status — Workflow 1 (verified 2026-10-18)
 
 **Run locally:** `npm install`, then `npm run dev` (port 3000; `.claude/launch.json` uses 3100). Tests: `npm test`. Typecheck: `npm run typecheck`.
-Extraction provider is chosen by `EXTRACTION_PROVIDER` (see `.env.example`). A git-ignored `.env.local` currently sets `fixture` (demo mode) because no Anthropic credentials are configured.
+Extraction provider is chosen by `EXTRACTION_PROVIDER` (see `.env.example`); **default is `disabled`** (D-017). On the developer machine a git-ignored `.env.local` sets `fixture` (demo mode).
 
 | Step (brief §7) | Status | Where |
 |---|---|---|
@@ -420,6 +420,21 @@ Extraction provider is chosen by `EXTRACTION_PROVIDER` (see `.env.example`). A g
 
 ### E.7 Document extraction
 - Proposed: vision-capable LLM producing structured JSON, followed by deterministic matching (D-007, proposed). Alternative OCR services remain under consideration.
+
+#### E.7.1 Extraction adapter as implemented (verified by code inspection 2026-10-18)
+| Piece | File | Role |
+|---|---|---|
+| Port | `src/server/ports.ts` → `Extractor` | `extract({ bytes, mimeType }) → ExtractionOutput`; exposes `provider`, `model`, `demo` |
+| Output contract | `src/domain/extraction.ts` → `ExtractionOutputSchema` (zod) | `{ is_sales_document: boolean, retailer_groups: [{ retailer_name, delivery_date_or_instructions, rows: [{ product_name, quantity, unit, selling_rate, discount_or_scheme }] }], unassigned_rows: [row], document_notes: string[] }`; every field is `{ status: present\|unclear\|missing\|not_applicable, value: string\|null, raw: string\|null }`. Values stay strings; the domain parses numbers/units (`toReviewState`). |
+| Provider selection | `src/server/container.ts` → `createExtractor` | `EXTRACTION_PROVIDER` env: `disabled` (**default when unset or empty**, D-017), `fixture`, or `claude`. Unknown value → startup error. |
+| Disabled adapter | `src/server/extractors/disabled.ts` | No network, no data sent; every extraction fails with "Automatic extraction is turned off…" so the accountant uses manual entry. |
+| Real adapter | `src/server/extractors/claude.ts` | Anthropic SDK `client.beta.messages.parse`, model `claude-opus-5-5`, `max_tokens: 16000`, `effort: "high"` (thinking always on for this model), structured output via `betaZodOutputFormat`, beta `server-side-fallback-2026-07-01` with `fallbacks: "default"` (a policy decline may be re-run on a server-chosen fallback model, billed at that model's rates). Sends the whole file base64-encoded: images as `image` blocks, PDFs as `document` blocks. Re-validates output with zod; maps auth/rate-limit/bad-request/missing-credential errors to `ExtractionError`. SDK default retries (2) apply to 408/409/429/5xx and connection errors. |
+| Demo adapter | `src/server/extractors/fixture.ts` | Returns fixed sample data **without reading the file**; batches flagged `demo: true` and labelled in UI. No network. |
+| Orchestration | `src/server/service.ts` → `runExtraction` | Reads stored bytes → extractor → `toReviewState` → validation. Triggered once after upload (`after()`) and only again via the manual "Retry extraction" button. |
+
+**Runtime state (verified 2026-10-18):** `.env.local` sets `EXTRACTION_PROVIDER=fixture`; every extraction ever run used the fixture (`.data/db.json`: provider `fixture`, `demo: true`). No Anthropic credentials exist on this machine (no `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`/profile, `ant` CLI not installed). `ANTHROPIC_BASE_URL` is set in the shell environment to `api.anthropic.com` (inherited by the dev server; the SDK honours it). **Conclusion: the integration is real code but has never been called; runtime is mocked.**
+
+Changing providers later means adding one class implementing `Extractor` and one branch in `createExtractor`; the domain, review UI, validation and tests depend only on `ExtractionOutputSchema`.
 - Must handle handwritten notes, printed order sheets, and mixed Hindi/English [ASSUMPTION — confirm with real samples, OPEN-Q6].
 
 ### E.8 Billing software integration [OPEN-Q1, OPEN-Q3]
@@ -516,7 +531,8 @@ Explicit human confirmation required for: submission to billing software; deleti
 | D-011 | 2026-10-18 | Who computes rates, taxes, totals | Our system computes everything; legacy software computes; both and reconcile | Legacy software remains the authority for rates, GST, rounding, and `G.Amt`; our system captures inputs and shows labeled estimates | Avoid financial discrepancies; tax rules live in legacy item master | Our preview totals may differ until reconciled; need item master (rates/GST) sync to show estimates | **proposed** |
 | D-012 | 2026-10-18 | Build Workflow 1 with no Supabase project or API keys yet available | Wait for credentials; build against Supabase blindly; build with ports/adapters and local dev adapters | Next.js (App Router) + TypeScript monolith. Pure domain logic in `src/domain` (no I/O). Ports for **document storage**, **batch repository**, and **extractor**. First adapters: private local filesystem storage and JSON-file repository under `.data/` (git-ignored). Supabase adapters added once a project exists. | Lets the full workflow be built and tested now; keeps D-002 (Supabase) intact as the production target | Local adapters are single-user and **not production-safe** (no auth, no RLS). Must be swapped before any real distributor data is used. | **accepted** (for Workflow 1 dev) |
 | D-013 | 2026-10-18 | Distinguish missing / unclear / not-applicable values (brief §3) | Nullable values; confidence score only; explicit presence state | Each extracted field is `{ status: present \| unclear \| missing \| not_applicable, value, raw?, note? }` | Brief requires distinguishing these; confidence numbers alone are misleading | Slightly more verbose schema | **accepted** |
-| D-014 | 2026-10-18 | Extraction provider (OPEN-Q7) | Claude vision with structured output; OCR service + LLM; manual only | `Extractor` interface. First implementation: Claude (Anthropic API) vision with JSON-schema-validated output. A **fixture extractor** exists only for automated tests and an explicitly labeled demo mode. | Handles handwriting/mixed scripts; one call returns grouped structure | Requires `ANTHROPIC_API_KEY`; real accuracy unknown until real samples (OPEN-Q6). Demo mode must never be mistaken for real extraction. | **proposed** (pending user approval of provider) |
+| D-014 | 2026-10-18 *(status re-confirmed 2026-10-18: **pending**; user has not approved a paid provider or real-data processing; see §I.1)* | Extraction provider (OPEN-Q7) | Claude vision with structured output; OCR service + LLM; manual only | `Extractor` interface. First implementation: Claude (Anthropic API) vision with JSON-schema-validated output. A **fixture extractor** exists only for automated tests and an explicitly labeled demo mode. | Handles handwriting/mixed scripts; one call returns grouped structure | Requires `ANTHROPIC_API_KEY`; real accuracy unknown until real samples (OPEN-Q6). Demo mode must never be mistaken for real extraction. | **proposed** (pending user approval of provider) |
+| D-017 | 2026-10-18 | What happens when no extraction provider is configured (P-007) | Default `claude`; default `fixture`; default `disabled` | Default is `disabled`: no network calls, clear message, manual entry. External/paid providers need explicit `EXTRACTION_PROVIDER` opt-in | Prevents accidental paid calls or data disclosure when a key is added later; `fixture` as default could be mistaken for real data | Fresh installs show "extraction turned off" until configured | **accepted** |
 | D-015 | 2026-10-18 | Prevent duplicate orders on repeated approval / re-upload | Disable button only; DB unique constraint; idempotency key | Server-side idempotency: populate is keyed by `(batchId, reviewRevision)`; a batch can be populated once per revision and re-approval returns existing orders. File SHA-256 detects re-upload of the same document. | Client-side guards are not sufficient | Re-population after edits requires a new revision and explicit replace confirmation (not yet built) | **accepted** |
 | D-016 | 2026-10-18 | How the "conversational confirmation" works before Gnani/LLM chat exists | LLM-generated chat; deterministic agent messages from a proposed-action object | Backend builds a structured `ProposedAction` (what will be created) and a deterministic plain-language message from it; user replies via Approve / Request correction / Cancel. Later voice/LLM layers will produce and consume the same `ProposedAction`. | Accurate, testable, no hallucinated summaries; voice can be layered on later | Less natural phrasing for now | **accepted** |
 | D-006 | 2026-10-18 | How the agent changes data | Free-form LLM writes; structured tool-call operations validated by backend | Whitelisted structured operations, backend-validated, audited | Prevents hallucinated writes; enables undo and provenance | More upfront schema work | **proposed** |
@@ -536,10 +552,32 @@ Explicit human confirmation required for: submission to billing software; deleti
 | P-004 | 2026-10-18 | Wide review/order tables widened the whole page (horizontal page scroll) | Tables scroll inside their box | **Confirmed**: grid column `3fr` has an automatic minimum width from content | — | `minmax(0, 3fr)` + `overflow-x: auto` on table containers | Verified in browser (scrollWidth = clientWidth) |
 | P-005 | 2026-10-18 | Phone photos are often > 5 MB; Claude image input limit is 5 MB | Typical photos accepted | **Confirmed constraint**, not a bug | Options: client-side compression, server-side resize (adds an image library), PDF scan | **Unresolved.** Uploads > 5 MB are rejected with an explanatory message. Next step: decide on client-side downscaling | `upload` size test |
 | P-006 | 2026-10-18 | Real Claude extraction has not been executed | Verified accuracy on real slips | **Confirmed gap**: no Anthropic credentials configured and no real salesperson document available (OPEN-Q6) | — | **Unresolved.** Next step: configure credentials, run on real samples, record accuracy here | — |
+| P-007 | 2026-10-18 | ~~If `EXTRACTION_PROVIDER` is unset, the app defaults to the paid `claude` provider~~ **Resolved 2026-10-18** | A paid/external provider should require explicit opt-in | **Confirmed** by code (`container.ts`). Today no call can happen because no credentials exist, but adding a key later would silently enable external calls in any environment without `.env.local` | Options: default to `fixture`; default to a `disabled` provider that fails extraction with "not configured" | **Resolved (user-approved 2026-10-18):** new `DisabledExtractor` is the default; `claude` requires explicit `EXTRACTION_PROVIDER=claude` (D-017) | `src/server/container.test.ts`: unset → disabled and extraction fails with `ExtractionError`; paid provider only on explicit opt-in; unknown provider rejected |
 
 ---
 
 ## I. Known Constraints and Open Questions
+
+### I.1 Extraction provider risks (decision pending, recorded 2026-10-18)
+
+**Privacy**
+- Using any hosted vision model means sending the full uploaded image/PDF (retailer names, products, quantities, rates, possibly phone numbers or salesperson names) to that provider. Nothing is redacted or cropped first.
+- Must verify before real data is sent: the provider's commercial data-use terms (training use, retention period, zero-data-retention availability), processing region vs. any Indian data-protection obligations (DPDP Act applicability — legal review, not an engineering call), and whether the distributor consents.
+- The server-side fallback (`fallbacks: "default"`) could route a declined request to another model; verify it stays within the same provider and terms.
+- Locally, uploads are stored unencrypted under `.data/` with no authentication (D-012).
+- **Rule until approved:** no real retailer documents go to any external provider. Evaluation uses synthetic slips (fake store and product names, written by the team).
+
+**Cost** (prices verified 2026-10-18 from `platform.claude.com/docs/en/about-claude/pricing`; token figures are estimates to verify)
+- `claude-opus-5-5`: $4 per million input tokens, $20 per million output tokens. Alternatives on the same page: Sonnet 5.5 $2 / $10; Haiku 5.5 $0.10 / $0.50 (≤100k-token prompts). Prices can change; re-check before budgeting.
+- Input per call ≈ image tokens + prompt/schema. Vision docs (2026-10-18): high-resolution tier ("Claude 4.7 and later") caps an image at ~4,784 tokens; a 1000×1000 image ≈ 1,296. **Verify that Opus 5.5 uses the high-res tier** and measure the prompt/schema size.
+- Output per call = JSON (grows with row count) **plus thinking tokens**, which are billed as output and are always on for Opus 5.5. Upper bound per attempt is set by `max_tokens: 16000` → at most $0.32 output per attempt, plus input (~6k tokens ≈ $0.024 if the estimate holds). Typical cost is unknown until measured on synthetic slips via `response.usage`.
+- Multipliers: manual retries, SDK automatic retries (verify whether failed requests are billed), refusal fallbacks (billed at the fallback model's rate).
+- Limiting levers: lower `max_tokens`; lower `effort`; cheaper model (accuracy trade-off, user decision); per-day/per-org extraction cap in the app (not built); spend limits on the provider account/workspace (verify what the Console offers); a dedicated API key per environment; logging `usage` per batch (not built).
+
+**Accuracy**
+- Never measured: no real or synthetic slip has been processed by a real model (P-006). Risks: handwriting, Hindi/English mixing, abbreviations, smudges, rows attributed to the wrong store, numbers misread (7↔1, 0↔6).
+- Mitigations already built: presence states (unclear ≠ guessed), blocking validation, unassigned-row bucket, mandatory human review and revision-bound approval.
+- Needed before go/no-go: a labelled synthetic test set (e.g. 10–20 slips covering single/multi-store, unclear quantities, missing units) and field-level accuracy targets (OPEN-Q24).
 
 | ID | Question / unverified assumption | Blocks | Owner |
 |---|---|---|---|
@@ -565,6 +603,9 @@ Explicit human confirmation required for: submission to billing software; deleti
 | OPEN-Q20 | Supabase project (URL, keys) for replacing the local adapters; who are the first users and roles? | D-012 production readiness | User |
 | OPEN-Q21 | Is per-retailer header data needed beyond the seven fields (e.g. salesperson name, beat/route, slip number → `Bill No.`)? | §B.0.2, order header | User |
 | OPEN-Q22 | Should Scheme % / Discount % be filled from the slip's discount text automatically (e.g. "5%" → Dsc %), or always by the accountant? Currently left blank and shown as slip text | §F.0, D-011 | User |
+| OPEN-Q23 | **Answered 2026-10-18:** user is making the repo **private** before the first push; push proceeds only after privacy is verified. Original question: the target GitHub repo is **public**. The commit contains the distributor's name (`BEHARI LAL MOHAN LAL` in DESIGN.md §C.1) and a photo of their accounting screen. Make the repo private, or remove/redact these before the first push? | First push | User |
+| OPEN-Q24 | Accuracy acceptance targets for extraction (field-level %, max tolerated wrong-store assignments = 0?) and the synthetic test set to measure them | D-014 go/no-go | User |
+| OPEN-Q25 | ~~Default when no provider is configured?~~ **Answered 2026-10-18: `disabled`** (D-017). | P-007 | User |
 
 ---
 
@@ -611,3 +652,5 @@ Manual browser verification (demo data): upload → review → inline validation
 | 2026-10-18 | Created DESIGN.md v0.1 from product brief and repository inspection (empty repo). All sections initialized; design system intentionally left unpopulated pending legacy interface. | Claude Code |
 | 2026-10-18 | v0.2: Documented legacy **Diamond Financial Accounting System** Purchase Bill screen from user's photo (§C.1–C.4, §F.0); saved photo to `docs/reference/legacy-ui/`. Extended data model (§E.4). Updated D-004, D-005; added proposed D-010 (legacy labels), D-011 (legacy software is authority for taxes/totals). Added OPEN-Q15–Q19. No design tokens recorded (photo not measurable). | Claude Code |
 | 2026-10-18 | v0.3: Workflow 1 brief documented (§A.1, §B.0: end-of-day workflow, seven provisional fields, multi-store rule, assumptions). Added D-012–D-016. Implemented first end-to-end slice (§E.0) with 27 tests; logged P-002–P-006; added OPEN-Q20–Q22. | Claude Code |
+| 2026-10-18 | v0.4: Documented extraction adapter as implemented (§E.7.1), confirmed runtime is mocked and no credentials exist, recorded provider privacy/cost/accuracy risks (§I.1) with verified pricing, kept D-014 pending, added P-007 and OPEN-Q23–Q25, recorded commit `6945499` and GitHub repo state. No code changes. | Claude Code |
+| 2026-10-18 | v0.5: Extraction provider now defaults to `disabled` (D-017, P-007 resolved, 2 new tests, 29 total). OPEN-Q23 (repo privacy) and OPEN-Q25 answered. Provider choice (D-014) still pending. | Claude Code |
