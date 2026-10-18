@@ -1,0 +1,183 @@
+"use client";
+
+import Link from "next/link";
+import { use, useCallback, useEffect, useState } from "react";
+import { ApiError, STATUS_LABEL, api, postJson } from "@/components/api";
+import { AgentPanel, IssuesPanel, OrderForms, ReviewEditor } from "@/components/review";
+import type { ReviewOp } from "@/domain/review";
+import type { BatchView } from "@/server/service";
+
+const POLL_STATUSES = new Set(["uploaded", "extracting"]);
+
+export default function BatchPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = use(params);
+  const base = `/api/batches/${id}`;
+  const [view, setView] = useState<BatchView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [correcting, setCorrecting] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setView(await api<BatchView>(base));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, [base]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const status = view?.batch.status;
+  useEffect(() => {
+    if (!status || !POLL_STATUSES.has(status)) return;
+    const t = setInterval(load, 1500);
+    return () => clearInterval(t);
+  }, [status, load]);
+
+  /** Runs an action; on concurrency conflicts reloads so the user sees the current truth. */
+  async function act(fn: () => Promise<BatchView>, rethrow = false) {
+    setBusy(true);
+    setError(null);
+    try {
+      setView(await fn());
+    } catch (e) {
+      const err = e as ApiError;
+      if (err.code === "STALE_REVISION" || err.code === "CONFLICT") await load();
+      if (rethrow && err.code === "INVALID_EDIT") throw err; // shown inline next to the field
+      setError(err.message);
+      if (rethrow) throw err;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const runOp = (op: ReviewOp) =>
+    act(() => postJson<BatchView>(`${base}/edits`, { op, expectedRevision: view!.batch.revision }), true);
+
+  if (!view) {
+    return error ? <div className="banner error" role="alert">{error}</div> : <p className="muted">Loading…</p>;
+  }
+
+  const { batch, issues, proposed, orders } = view;
+  const isPdf = batch.document.mimeType === "application/pdf";
+
+  return (
+    <>
+      <p className="small"><Link href="/">← All documents</Link></p>
+      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+        <h1 style={{ fontSize: 18, margin: 0 }}>{batch.document.originalName}</h1>
+        <span className={`badge ${batch.status}`} aria-live="polite">{STATUS_LABEL[batch.status]}</span>
+        {batch.extraction?.demo && <span className="badge demo">DEMO DATA — document was not read</span>}
+      </div>
+
+      {error && <div className="banner error" role="alert">{error}</div>}
+      {batch.extraction?.demo && (
+        <div className="banner warning" role="note">
+          Demo mode: the values below are built-in sample data, not read from your file. Configure an Anthropic API key and set
+          EXTRACTION_PROVIDER=claude for real extraction.
+        </div>
+      )}
+
+      <div className="workspace">
+        <section className="panel doc-viewer" aria-label="Uploaded document">
+          <h2>Salesperson document</h2>
+          {isPdf ? (
+            <iframe src={`${base}/document`} title="Uploaded PDF" />
+          ) : (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={`${base}/document`} alt="Uploaded salesperson record" />
+          )}
+          <p className="small muted">
+            {(batch.document.sizeBytes / 1024).toFixed(0)} KB · uploaded {new Date(batch.createdAt).toLocaleString("en-IN")}
+          </p>
+        </section>
+
+        <div>
+          {POLL_STATUSES.has(batch.status) && (
+            <div className="banner info" role="status">Reading the document… this usually takes under a minute.</div>
+          )}
+
+          {batch.status === "extraction_failed" && (
+            <div className="panel">
+              <div className="banner error" role="alert">
+                Extraction failed: {batch.extraction?.error ?? "unknown error"}
+              </div>
+              <div className="agent actions" style={{ display: "flex", gap: 8 }}>
+                <button className="btn primary" disabled={busy} onClick={() => act(async () => { await postJson(`${base}/extract`, {}); return api<BatchView>(base); })}>
+                  Retry extraction
+                </button>
+                <button className="btn" disabled={busy} onClick={() => act(() => postJson<BatchView>(`${base}/manual`, {}))}>
+                  Enter manually instead
+                </button>
+                <button className="btn danger" disabled={busy} onClick={() => confirm("Cancel this upload?") && act(() => postJson<BatchView>(`${base}/cancel`, {}))}>
+                  Cancel upload
+                </button>
+              </div>
+            </div>
+          )}
+
+          {batch.status === "cancelled" && <div className="banner warning">This upload was cancelled. Nothing was populated.</div>}
+
+          {batch.status === "in_review" && batch.review && proposed && (
+            <>
+              <AgentPanel
+                proposed={proposed}
+                busy={busy}
+                correcting={correcting}
+                onApprove={() => act(() => postJson<BatchView>(`${base}/confirm`, { revision: proposed.revision }))}
+                onRequestCorrection={() => {
+                  setCorrecting(true);
+                  document.getElementById("issues-h")?.scrollIntoView({ behavior: "smooth" });
+                }}
+                onCancel={() =>
+                  confirm("Cancel this upload? Nothing will be populated.") && act(() => postJson<BatchView>(`${base}/cancel`, {}))
+                }
+              />
+              <IssuesPanel issues={issues} />
+              {batch.review.documentNotes.length > 0 && (
+                <div className="banner info">
+                  <strong>Notes from the document:</strong>
+                  <ul className="small">{batch.review.documentNotes.map((n, i) => <li key={i}>{n}</li>)}</ul>
+                </div>
+              )}
+              <section className="panel" aria-labelledby="review-h">
+                <h2 id="review-h">Review extracted information</h2>
+                <p className="small muted">
+                  Click a value to correct it. <span className="tag ai">AI</span> = read from the document,{" "}
+                  <span className="tag manual">EDITED</span> = set by you, <span className="tag unclear">UNCLEAR</span> = could not be read
+                  with confidence.
+                </p>
+                <ReviewEditor review={batch.review} issues={issues} disabled={busy} run={runOp} />
+              </section>
+            </>
+          )}
+
+          {batch.status === "populated" && (
+            <>
+              <div className="banner ok" role="status">
+                Approved {batch.population && new Date(batch.population.populatedAt).toLocaleString("en-IN")}: populated{" "}
+                {orders.length} order-entry form{orders.length === 1 ? "" : "s"}, one per retailer.
+              </div>
+              <OrderForms orders={orders} />
+            </>
+          )}
+
+          {batch.edits.length > 0 && (
+            <details className="panel">
+              <summary>Change history ({batch.edits.length})</summary>
+              <ol className="small">
+                {batch.edits.map((e, i) => (
+                  <li key={i}>
+                    {new Date(e.at).toLocaleTimeString("en-IN")} — {e.summary}
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}

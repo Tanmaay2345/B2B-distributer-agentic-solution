@@ -1,0 +1,129 @@
+/*
+ * Our application's own tokens (NOT measured from Diamond — see DESIGN.md §C.4).
+ * Layout follows the documented Diamond structure (header / item grid / totals,
+ * dense, keyboard-first, bold blue field labels) without copying pixels.
+ */
+:root {
+  --bg: #eef0f3;
+  --surface: #ffffff;
+  --surface-muted: #f6f7f9;
+  --border: #c9ced6;
+  --border-strong: #8c95a3;
+  --text: #1c2330;
+  --text-muted: #5a6475;
+  --label: #1747a6; /* bold blue labels, echoing Diamond's label style */
+  --accent: #1747a6;
+  --accent-text: #ffffff;
+  --danger: #b42318;
+  --danger-bg: #fdecea;
+  --warning: #8a5a00;
+  --warning-bg: #fff4d6;
+  --ok: #1a7f37;
+  --ok-bg: #e6f4ea;
+  --ai-bg: #eef3ff;
+  --manual-bg: #f1ecff;
+  --focus: #f0a500;
+  --radius: 4px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Devanagari", sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.4 var(--font); }
+a { color: var(--accent); }
+button, input, select { font: inherit; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
+
+.app-header { display: flex; align-items: center; gap: 16px; padding: 8px 16px; background: #1f2a3d; color: #fff; }
+.app-header a { color: #fff; text-decoration: none; font-weight: 600; }
+.app-header .sub { color: #c5cede; font-size: 12px; }
+main { padding: 16px; max-width: 1600px; margin: 0 auto; }
+
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; margin-bottom: 12px; }
+.panel h2 { margin: 0 0 8px; font-size: 15px; }
+.muted { color: var(--text-muted); }
+.small { font-size: 12px; }
+
+.btn { border: 1px solid var(--border-strong); background: var(--surface-muted); color: var(--text); padding: 5px 12px; border-radius: var(--radius); cursor: pointer; }
+.btn:hover:not(:disabled) { background: #e3e7ed; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.btn.primary:hover:not(:disabled) { background: #0f3a8c; }
+.btn.danger { color: var(--danger); border-color: var(--danger); background: var(--surface); }
+.btn.link { border: none; background: none; color: var(--accent); padding: 2px 4px; text-decoration: underline; }
+
+.banner { padding: 8px 12px; border-radius: var(--radius); margin-bottom: 12px; border: 1px solid; }
+.banner.error { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); }
+.banner.warning { background: var(--warning-bg); border-color: #e0b000; color: var(--warning); }
+.banner.info { background: var(--ai-bg); border-color: #a9bff0; }
+.banner.ok { background: var(--ok-bg); border-color: #9bd3ab; color: var(--ok); }
+
+.badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border-strong); background: var(--surface-muted); white-space: nowrap; }
+.badge.in_review, .badge.extracting, .badge.uploaded { background: var(--warning-bg); border-color: #e0b000; color: var(--warning); }
+.badge.extraction_failed, .badge.cancelled { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); }
+.badge.populated { background: var(--ok-bg); border-color: #9bd3ab; color: var(--ok); }
+.badge.demo { background: #ffe1f0; border-color: #c2185b; color: #8e1048; }
+
+.workspace { display: grid; grid-template-columns: minmax(320px, 2fr) minmax(0, 3fr); gap: 12px; align-items: start; }
+@media (max-width: 1000px) { .workspace { grid-template-columns: 1fr; } }
+.doc-viewer { position: sticky; top: 12px; }
+.doc-viewer img, .doc-viewer iframe { width: 100%; max-height: 80vh; object-fit: contain; border: 1px solid var(--border); background: #fafafa; }
+.doc-viewer iframe { height: 80vh; }
+
+/* Diamond-style labelled field (bold blue label left of the input). */
+.lbl { color: var(--label); font-weight: 700; }
+
+table.grid { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.grid th, table.grid td { border: 1px solid var(--border); padding: 3px 6px; text-align: left; vertical-align: top; }
+table.grid th { background: var(--surface-muted); font-weight: 700; white-space: nowrap; }
+table.grid td.num, table.grid th.num { text-align: right; }
+
+.group { border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 12px; }
+.group-head { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; padding: 8px; background: var(--surface-muted); border-bottom: 1px solid var(--border); }
+.group.unassigned { border: 2px solid var(--danger); }
+.group.unassigned .group-head { background: var(--danger-bg); }
+.group-body { padding: 8px; }
+
+/* Field cell: value + status + provenance. Status never conveyed by colour alone. */
+.cell { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 24px; }
+.cell button.cell-value { border: 1px dashed transparent; background: none; padding: 1px 3px; text-align: left; cursor: pointer; color: inherit; }
+.cell button.cell-value:hover { border-color: var(--border-strong); }
+.cell.status-unclear, .cell.status-missing-required { background: var(--danger-bg); border-radius: 3px; }
+.tag { font-size: 11px; padding: 0 5px; border-radius: 3px; border: 1px solid; white-space: nowrap; }
+.tag.unclear { color: var(--danger); border-color: var(--danger); background: #fff; }
+.tag.missing { color: var(--text-muted); border-color: var(--border-strong); }
+.tag.na { color: var(--text-muted); border-color: var(--border); }
+.tag.ai { color: #1747a6; border-color: #a9bff0; background: var(--ai-bg); }
+.tag.manual { color: #5b2bb5; border-color: #c7b3f0; background: var(--manual-bg); }
+.raw { font-family: var(--mono); font-size: 12px; color: var(--danger); }
+
+.editor { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.editor input { width: 140px; padding: 2px 4px; border: 1px solid var(--border-strong); border-radius: 3px; }
+.editor select { padding: 2px; }
+.editor .err { color: var(--danger); font-size: 12px; width: 100%; }
+
+.issues li { margin-bottom: 4px; }
+.issues .blocking::marker { content: "■ "; color: var(--danger); }
+.issues .warning::marker { content: "▲ "; color: var(--warning); }
+
+.agent { border-left: 4px solid var(--accent); }
+.agent .msg { background: var(--ai-bg); padding: 8px 10px; border-radius: var(--radius); margin-bottom: 8px; }
+.agent .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* Order-entry form after population, modelled on Diamond's three zones. */
+.order-form { border: 1px solid var(--border-strong); border-radius: var(--radius); margin-bottom: 16px; background: var(--surface); }
+.order-form .title { background: #dfe4ec; padding: 4px 8px; font-weight: 700; border-bottom: 1px solid var(--border-strong); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.order-form .zone { padding: 8px; }
+.hdr-grid { display: grid; grid-template-columns: max-content minmax(140px, 1fr) max-content minmax(140px, 1fr); gap: 4px 10px; align-items: center; }
+.hdr-grid .val { border: 1px solid var(--border); background: #fff; padding: 2px 6px; min-height: 24px; }
+.hdr-grid .val.empty { color: var(--text-muted); font-style: italic; }
+
+.upload-drop { border: 2px dashed var(--border-strong); border-radius: var(--radius); padding: 20px; text-align: center; background: var(--surface-muted); }
+.list-table td a { font-weight: 600; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* Wide grids scroll inside their box instead of widening the page. */
+.workspace > * { min-width: 0; }
+.group-body, .order-form .zone { overflow-x: auto; }

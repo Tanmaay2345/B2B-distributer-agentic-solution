@@ -1,0 +1,28 @@
+import path from "node:path";
+import { JsonFileRepository, LocalDocumentStorage } from "./adapters/local";
+import { ClaudeExtractor } from "./extractors/claude";
+import { FixtureExtractor } from "./extractors/fixture";
+import type { Extractor } from "./ports";
+import { BatchService } from "./service";
+
+function createExtractor(): Extractor {
+  const provider = process.env.EXTRACTION_PROVIDER ?? "claude";
+  if (provider === "fixture") return new FixtureExtractor();
+  if (provider === "claude") return new ClaudeExtractor();
+  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "claude" or "fixture")`);
+}
+
+const globalForService = globalThis as unknown as { batchService?: BatchService };
+
+/** One service per server process (survives dev hot reloads). */
+export function getService(): BatchService {
+  if (!globalForService.batchService) {
+    const dataDir = path.join(/*turbopackIgnore: true*/ process.cwd(), process.env.DATA_DIR ?? ".data");
+    globalForService.batchService = new BatchService({
+      storage: new LocalDocumentStorage(path.join(dataDir, "documents")),
+      repo: new JsonFileRepository(path.join(dataDir, "db.json")),
+      extractor: createExtractor(),
+    });
+  }
+  return globalForService.batchService;
+}
