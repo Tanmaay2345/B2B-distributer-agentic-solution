@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { KNOWN_UNITS, normaliseUnit, parsePlainNumber } from "./fields";
-import { applyReviewOp, MAX_QUANTITY, MAX_RATE, ReviewOpError, type AnyOp, type ReviewOp } from "./review";
+import { applyReviewOp, describeConfirmation, MAX_QUANTITY, MAX_RATE, ReviewOpError, type AnyOp, type ReviewOp } from "./review";
 import type { ChangeVia, FieldSnapshot, GroupFieldKey, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "./types";
 
 /**
@@ -103,7 +103,8 @@ export interface Proposal {
   /** What was requested: a structured action, or a direct manual op that needs confirmation (destructive). */
   action: Action | { action: "manual_op"; op: ReviewOp };
   ops: AnyOp[];
-  preview: { summary: string; changes: PreviewChange[] };
+  /** `question`/`confirmLabel`: what the confirmation shows, worded as a request (never past tense). */
+  preview: { summary: string; question: string; confirmLabel: string; changes: PreviewChange[] };
   requiresConfirmation: boolean;
   reasons: string[];
   transcriptionId: string | null;
@@ -222,7 +223,7 @@ export type PlanResult =
   | {
       kind: "plan";
       ops: ReviewOp[];
-      preview: { summary: string; changes: PreviewChange[] };
+      preview: { summary: string; question: string; confirmLabel: string; changes: PreviewChange[] };
       requiresConfirmation: boolean;
       reasons: string[];
     }
@@ -383,7 +384,7 @@ export function planAction(state: ReviewState, action: DataAction, via: ChangeVi
   return {
     kind: "plan",
     ops,
-    preview: { summary: summaries.join("; "), changes },
+    preview: { summary: summaries.join("; "), ...describeConfirmation(state, ops[0]), changes },
     requiresConfirmation: reasons.length > 0,
     reasons,
   };

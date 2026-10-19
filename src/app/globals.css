@@ -127,4 +127,13 @@ table.grid td.num, table.grid th.num { text-align: right; }
 
 /* Wide grids scroll inside their box instead of widening the page. */
 .workspace > * { min-width: 0; }
-.group-body, .order-form .zone { overflow-x: auto; }
+.group-body, .order-form .zone { overflow-x: auto; position: relative; } /* relative: keeps absolutely positioned screen-reader labels inside the scroll box (P-023) */
+
+/* In-page confirmation dialog (destructive changes). */
+.dialog-backdrop { position: fixed; inset: 0; background: rgba(20, 28, 40, 0.45); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+.dialog { background: var(--surface); border-radius: 8px; border: 1px solid var(--border-strong); max-width: 480px; width: 100%; padding: 18px 20px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25); }
+.dialog h2 { margin: 0 0 8px; font-size: 16px; }
+.dialog-question { font-size: 15px; margin: 0 0 8px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.btn.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn.danger-solid:hover:not(:disabled) { background: #8f1c13; }

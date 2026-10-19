@@ -246,3 +246,59 @@ export function applyReviewOp(
     }
   }
 }
+
+/**
+ * The question shown before a change is applied, worded as a request ("Delete …?"),
+ * never as if it had already happened, plus the label for the confirming button.
+ * Used by every confirmation (manual destructive edits, voice/text commands, reverts).
+ */
+export function describeConfirmation(state: ReviewState, op: AnyOp): { question: string; confirmLabel: string } {
+  const rowName = (id: string) => {
+    const r = state.rows.find((x) => x.id === id);
+    return r ? `"${r.productName.value ?? r.productName.raw ?? "unnamed product"}"` : "this line";
+  };
+  const groupName = (id: string | null) => {
+    if (id === null) return "Unassigned";
+    const g = state.groups.find((x) => x.id === id);
+    return g ? (g.retailerName.value ?? g.retailerName.raw ?? "an unnamed retailer") : "another retailer";
+  };
+  const rowGroup = (id: string) => state.rows.find((r) => r.id === id)?.groupId ?? null;
+  const show = (status: Presence, value: string | null) => (status === "present" ? `"${value ?? ""}"` : status.replace("_", " "));
+  const current = (f: Field<string | number> | undefined) => (f ? show(f.status, f.value === null ? (f.raw ? `${f.raw}` : null) : String(f.value)) : "empty");
+
+  switch (op.op) {
+    case "delete_row":
+      return { question: `Delete the line ${rowName(op.rowId)} for ${groupName(rowGroup(op.rowId))}? It will be removed from this order.`, confirmLabel: "Delete line" };
+    case "move_row":
+      return { question: `Move the line ${rowName(op.rowId)} from ${groupName(rowGroup(op.rowId))} to ${groupName(op.toGroupId)}?`, confirmLabel: "Move line" };
+    case "delete_group": {
+      const n = state.rows.filter((r) => r.groupId === op.groupId).length;
+      return {
+        question: `Remove the retailer ${groupName(op.groupId)}?${n ? ` Its ${n} line${n === 1 ? "" : "s"} will become unassigned and must be assigned to a retailer before approval.` : ""}`,
+        confirmLabel: "Remove retailer",
+      };
+    }
+    case "set_row_field": {
+      const row = state.rows.find((r) => r.id === op.rowId);
+      return { question: `Change the ${FIELD_LABELS[op.field]} of ${rowName(op.rowId)} from ${current(row?.[op.field] as Field<string | number> | undefined)} to ${show(op.status, op.value)}?`, confirmLabel: "Apply change" };
+    }
+    case "set_group_field": {
+      const g = state.groups.find((x) => x.id === op.groupId);
+      return { question: `Change the ${FIELD_LABELS[op.field]} of ${groupName(op.groupId)} from ${current(g?.[op.field])} to ${show(op.status, op.value)}?`, confirmLabel: "Apply change" };
+    }
+    case "add_row":
+      return {
+        question: op.values ? `Add the line "${op.values.productName}" × ${op.values.quantity} ${op.values.unit} for ${groupName(op.groupId)}?` : `Add an empty line for ${groupName(op.groupId)}?`,
+        confirmLabel: "Add line",
+      };
+    case "add_group":
+      return { question: "Add a new retailer?", confirmLabel: "Add retailer" };
+    case "restore_field": {
+      const holder = op.target === "row" ? state.rows.find((r) => r.id === op.id) : state.groups.find((g) => g.id === op.id);
+      const name = op.target === "row" ? rowName(op.id) : groupName(op.id);
+      const f = (holder as unknown as Record<string, Field<string | number>> | undefined)?.[op.field];
+      const to = op.snapshot.status === "unclear" && op.snapshot.raw ? `unclear (read as "${op.snapshot.raw}")` : show(op.snapshot.status, op.snapshot.value);
+      return { question: `Undo the change to the ${FIELD_LABELS[op.field]} of ${name}: restore ${to} (currently ${current(f)})?`, confirmLabel: "Restore value" };
+    }
+  }
+}

@@ -1,6 +1,6 @@
 # DESIGN.md — Conversational AI Agent for Distributor Operations
 
-> **Status of this document:** v0.6 (2026-10-18). Primary scope = First Use Case (§A.0); its workflow runs end to end on synthetic documents (§E.0). Workflow 1 first slice implemented and verified locally (§E.0). Extraction provider decision **pending** (D-014, §I.1).
+> **Status of this document:** v1.3 (2026-10-19). In-page confirmation dialog verified in the browser (§J.0.4); review findings P-015–P-026 resolved; Backend-first phase implemented and verified offline (§E.12); frontend deferred (D-020). Gemini chosen as extraction provider (D-019); adapter prepared but **not active** (§E.11). Primary scope = First Use Case (§A.0); its workflow runs end to end on synthetic documents (§E.0). Workflow 1 first slice implemented and verified locally (§E.0). Extraction provider decision **pending** (D-014, §I.1).
 > This file is the persistent source of truth for product, design, architecture and implementation decisions. Read it before any significant change; update it after.
 >
 > **Legend used throughout**
@@ -394,7 +394,7 @@ Extraction provider is chosen by `EXTRACTION_PROVIDER` (see `.env.example`); **d
 | 5. Review & correction | **Implemented & verified in browser**: edit any field, mark missing/N/A, move row between retailers, add/delete rows and retailers; every edit audited with revision | `src/components/review.tsx`, `src/domain/review.ts` |
 | 6. Explicit confirmation | **Implemented & verified**: deterministic assistant message (D-016) with Approve / Request correction / Cancel; Approve disabled while blocking issues exist; approval bound to the reviewed revision | `AgentPanel`, `src/domain/orders.ts` |
 | 7. Populate order-entry rows | **Implemented & verified**: one draft order per retailer, rendered in Diamond's three-zone layout with Diamond labels; banner states "not entered in Diamond"; I Code / ID Code shown as "not matched" | `buildOrderDrafts`, `OrderForms` |
-| 8. Tests | **41 passing** (see §J.1.1, §J.0) | `src/domain/domain.test.ts`, `src/server/service.test.ts` |
+| 8. Tests | **184 passing** (v1.1 adds `review-fixes.test.ts`; v1.2 adds `confirm-dialog.test.tsx`) (v1.0 adds backend, voice and HTTP/auth suites) (see §J.1.1, §J.0; 22 Gemini adapter tests with a fake client, no network); UI tests run in jsdom (`// @vitest-environment jsdom`) | `src/domain/domain.test.ts`, `src/server/service.test.ts` |
 
 **Added in v0.6 (verified 2026-10-18):** draft traceability (source document, revision, provider, demo flag, original AI readings), per-batch metrics, retry for stuck extractions, storage/DB failure tests, synthetic document set + `synthetic` provider, accuracy scorer and `npm run eval`. End-to-end browser run on synthetic slips s02 (3 stores → 3 drafts), s03 (unassigned row blocked approval until assigned) and s04 (illegible quantity + missing unit corrected, drafts show "AI read" notes).
 
@@ -482,7 +482,83 @@ Extraction provider is chosen by `EXTRACTION_PROVIDER` (see `.env.example`); **d
 **Runtime state (verified 2026-10-18):** `.env.local` sets `EXTRACTION_PROVIDER=fixture`; every extraction ever run used the fixture (`.data/db.json`: provider `fixture`, `demo: true`). No Anthropic credentials exist on this machine (no `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`/profile, `ant` CLI not installed). `ANTHROPIC_BASE_URL` is set in the shell environment to `api.anthropic.com` (inherited by the dev server; the SDK honours it). **Conclusion: the integration is real code but has never been called; runtime is mocked.**
 
 Changing providers later means adding one class implementing `Extractor` and one branch in `createExtractor`; the domain, review UI, validation and tests depend only on `ExtractionOutputSchema`.
+
+**Exact provider contract (re-verified 2026-10-18, `src/server/ports.ts`):**
+```ts
+interface ExtractorInput { bytes: Uint8Array; mimeType: "image/jpeg" | "image/png" | "image/webp" | "application/pdf" }
+interface Extractor {
+  readonly provider: string;      // stored on the batch and on every draft
+  readonly model: string | null;  // stored likewise; null for non-model providers
+  readonly demo: boolean;         // true = output not read from the document (UI shows DEMO)
+  extract(input: ExtractorInput): Promise<ExtractionOutput>; // must satisfy ExtractionOutputSchema
+}
+// Expected failures: throw ExtractionError(message) — the message is shown to the employee.
+// Any other thrown error is logged and replaced by a generic message.
+```
+Registered providers: `disabled` (default), `fixture` (demo), `synthetic` (test slips only), `gemini` (real, paid on billed projects — **prepared, never run**, chosen provider per D-019), `claude` (real, paid — never run; kept as an alternative). Both LLM adapters share the same instructions (`src/server/extractors/prompt.ts`).
+Input guarantees from upload: type verified from file bytes; ≤ 5 MB images, ≤ 20 MB PDFs; one file per call.
+
+**Missing configuration before any real extraction (none of this exists yet):**
+1. Provider decision (D-014) and written approval to send documents to it.
+2. Credentials: an API key for a dedicated project/workspace, stored only in the server environment (never in the repo or browser).
+3. Spend controls on the provider account (limit/alerts) — verify what each provider's console offers.
+4. Data-handling settings: confirm retention and training terms for the chosen account type (§E.7.2); zero-retention options if required.
+5. Model and cost parameters reviewed: model ID, `max_tokens`, effort/reasoning level, refusal-fallback behaviour.
+6. Usage logging per batch (`response.usage`) — not built.
+7. Image downscaling for photos > 5 MB (P-005) — not built.
+8. For a non-Claude provider: a new adapter + SDK dependency (the Claude adapter is the only one written).
 - Must handle handwritten notes, printed order sheets, and mixed Hindi/English [ASSUMPTION — confirm with real samples, OPEN-Q6].
+
+### E.7.2 Extraction provider comparison (researched 2026-10-18; **decision made 2026-10-19: Gemini, D-019**)
+Requirements that matter most for our slips: handwriting, **Hindi/Devanagari + English mix**, grouping rows by store (reasoning, not just OCR), structured output, privacy, cost per slip, integration effort.
+
+| Provider / product | Type | Handwriting + Hindi | Structured, grouped output | Price (official page, 2026-10-18) | Privacy (official statement) | Integration effort |
+|---|---|---|---|---|---|---|
+| Anthropic Claude API — Opus 5.5 / Sonnet 5.5 / Haiku 5.5 | Multimodal LLM | Image + PDF input (vision docs). Hindi handwriting accuracy **unmeasured** | JSON-schema structured output; can group by store | Per 1M tokens in/out: Opus 5.5 $4/$20 · Sonnet 5.5 $2/$10 · Haiku 5.5 $0.10/$0.50 (≤100k prompt) | "By default, we will not use your inputs or outputs from our commercial products… to train our models" (privacy center, 19 Aug 2026). Retention period: verify | **Lowest** — adapter already written and tested against the schema (never called) |
+| OpenAI API — gpt-6-astra / gpt-6.1-sol / gpt-6-luna | Multimodal LLM (vision/structured output per model: **verify in docs**) | Unmeasured | Expected (verify) | Per 1M tokens in/out (standard, short context): astra $10/$50 · 6.1-sol $2/$10 · luna $0.10/$0.50. Data-residency endpoints +10% | "data sent to the OpenAI API is not used to train or improve OpenAI models (unless you explicitly opt in)"; abuse-monitoring logs exist — verify retention | Medium — new adapter + SDK |
+| Google Gemini API — Gemini 4 Argon / 3.8 Flash | Multimodal LLM (vision/structured output: **verify**) | Unmeasured | Expected (verify) | Per 1M in/out: 4 Argon $2/$10 until 30 Nov 2026, then **$4/$20**; 3.8 Flash $0.75/$3.75 until 31 Dec 2026, then **$1.50/$7.50**. Batch/Flex half price | Paid tier: "Content not used to improve our products". **Free tier: content IS used to improve products — never use the free tier for real slips** | Medium — new adapter + SDK |
+| Google Cloud Document AI — Enterprise OCR | OCR service | **Hindi handwriting officially supported** (processor language table) | Text + layout only; grouping must be our code or an LLM step. Generative extraction officially English-only | $1.50 per 1,000 pages (1k–5M), first 1,000 free; Form/Custom extractor $30 per 1,000 | Cloud data terms — verify | High — OCR + our own grouping logic or a second LLM call |
+| Azure AI Document Intelligence — Read | OCR service | Printed Hindi supported; **handwriting languages exclude Hindi** | Text/layout; grouping is ours | Read $1.50 per 1,000 pages; prebuilt $10; custom/generative extraction $30 per 1,000 | Verify | High |
+| AWS Textract | OCR service | **Not suitable:** Hindi not supported; handwriting English only (FAQ) | Forms/tables/queries | DetectDocumentText $0.0015/page; tables $0.015; forms $0.05 (US West example; Mumbai price: verify) | Verify | High — and fails the language requirement |
+
+Sources (all official, read 2026-10-18): platform.claude.com/docs/en/about-claude/pricing, privacy.claude.com (model training article), developers.openai.com/api/docs/pricing and /guides/your-data, ai.google.dev/gemini-api/docs/pricing, cloud.google.com/products/document-ai/pricing and processor language list, azure.microsoft.com pricing for Document Intelligence and learn.microsoft.com OCR language support, aws.amazon.com/textract/pricing and FAQs.
+
+**Cost per slip cannot be compared fairly from price tables alone:** each LLM tokenises images differently and bills reasoning tokens as output. The only reliable comparison is to run the same synthetic set through each candidate and record `usage` and accuracy.
+
+**Recommendation (pending approval):**
+1. Exclude Textract and Azure (no Hindi handwriting). Keep Document AI OCR as a fallback idea only (it needs separate grouping logic).
+2. Run one controlled evaluation on the 5 **synthetic** slips with 2 LLM candidates: Claude (adapter exists; start with Sonnet 5.5, compare Opus 5.5 if accuracy is short) and one non-Anthropic model (e.g. Gemini 3.8 Flash paid tier) for an independent baseline. Upper bound for Claude Opus 5.5 at current settings: 5 slips × ≤ $0.35 ≈ **≤ $1.75**; typical cost lower — to be measured.
+3. Decide on measured accuracy (zero wrong-store rows is the hard requirement), cost per slip and privacy terms, then test sanitized real slips (§I.2).
+
+### E.7.3 Gemini adapter (prepared 2026-10-19; NOT active)
+**File:** `src/server/extractors/gemini.ts` (imports `server-only`; build fails if any client component imports it). Selected only by `EXTRACTION_PROVIDER=gemini`.
+
+**Recommended model: `gemini-3.8-flash`** (override with `GEMINI_MODEL`, e.g. `gemini-4-argon`). Verified from official Google docs on 2026-10-19:
+| Item | `gemini-3.8-flash` (recommended) | `gemini-4-argon` (escalation option) | Source |
+|---|---|---|---|
+| Status | Stable, updated Sept 2026 | Stable, updated Oct 2026 | ai.google.dev/gemini-api/docs/models/… |
+| Inputs | Text, image, video, audio, **PDF** | same | model pages |
+| Structured outputs | Supported | Supported | model pages |
+| Thinking levels | low, medium, high ("minimal" errors) | low, medium, high | model pages |
+| Price per 1M tokens in/out (paid, standard) | $0.75 / $3.75 until 31 Dec 2026, then **$1.50 / $7.50**; thinking tokens billed as output | $2 / $10 until 30 Nov 2026, then **$4 / $20**; not on free tier | gemini-api/docs/pricing (read 2026-10-18) |
+| Image input cost | 258 tokens per 768×768 tile (≤384 px: 258); PDF: 258 tokens per page | same | image-understanding, document-processing docs |
+| Size limits | inline request ≤ 20 MB total; PDF ≤ 50 MB / 1000 pages | same | same |
+| Image formats | PNG, JPEG, WEBP, HEIC, HEIF | same | image-understanding |
+| Rate limits | per **project** (not per key), RPM/TPM/RPD; Free tier vs Tier 1 (billing linked, $250 cap, $10 spend per 10 min) and higher tiers; exact limits shown in AI Studio | same | gemini-api/docs/rate-limits |
+
+Why Flash first: much cheaper, has every capability we need; escalate to Argon only if measured accuracy on synthetic slips is short (decided by `npm run eval`, not by assumption).
+
+**Data handling (Gemini API Additional Terms, effective 23 Mar 2026):**
+- **Unpaid quota** (no billing on the key's Cloud project, incl. AI Studio free usage): Google uses prompts *and files* to improve its products and **human reviewers may read them**; Google says not to submit sensitive, confidential or personal information. → **Never send real slips through an unpaid key.**
+- **Paid quota:** prompts/files/responses are not used to improve products; processed under the Data Processing Addendum; **logged for a limited period for abuse detection**; may be stored transiently or cached in any country.
+- Adapter sets `store: false` (Interactions API: "whether to store the response and request for later retrieval") and sends files **inline** (no Files API upload that would keep a copy).
+
+**Request (official Interactions API shape, verified in docs and SDK `@google/genai` 2.30.0 types):** `client.interactions.create({ model, system_instruction, input: [text, {type: "image"|"document", data: base64, mime_type}], response_format: {type: "text", mime_type: "application/json", schema}, generation_config: {thinking_level: "medium", max_output_tokens: 16000}, store: false })` → `status`, `output_text`.
+Note: Google's current docs show only the Interactions API for structured output (not `generateContent`); the SDK is new — pin the version and re-verify on upgrades.
+
+**Usage capture (v0.9):** after each request the adapter keeps `lastUsage` (input, output, thinking, total tokens from the Interactions `usage` field), recorded even when the output is later rejected, because those tokens are billed.
+
+**Safety behaviour (all covered by tests with a fake client):** missing key → clear error, no client created; model id validated; files whose base64 exceeds the inline limit refused before any call; output must be JSON **and** pass `ExtractionOutputSchema` (anything else rejected, never repaired); `incomplete`/`budget_exceeded`/`failed` statuses rejected; HTTP 401/403/429/400/5xx and network errors mapped to safe messages; the key is redacted from every message and log line. JSON schema sent to Gemini (`GEMINI_RESPONSE_SCHEMA`) is checked against the domain schema field-for-field and uses only documented schema features.
 
 ### E.8 Billing software integration [OPEN-Q1, OPEN-Q3]
 Candidate routes, to be chosen only after verification:
@@ -505,6 +581,118 @@ Until verified, the system's terminal state is a validated draft plus an export 
 - n8n handles WhatsApp transport and routing only; business logic, authorization, and validation remain in the backend.
 - n8n calls a signed/authenticated backend webhook; backend responds with the confirmed result text n8n sends back.
 - WhatsApp provider (Meta Cloud API vs. BSP) [OPEN].
+
+### E.12 Backend architecture — backend-first phase (proposed and **implemented 2026-10-19**, D-020…D-025)
+**Strategy (D-020):** build and verify the backend first; the frontend is redesigned later. The existing review UI keeps working but receives no new features.
+
+**1. Existing architecture reused:** pure domain (`src/domain`: extraction schema, presence states, validation, review ops, batch state machine, order drafting) · ports/adapters (`src/server`: storage, repository, extractors incl. Gemini) · thin Next.js route handlers · local JSON repository (D-012; no Supabase project exists, so no second database is introduced) · idempotent approval and revision checks (D-015).
+
+**2. Service boundaries and data flow**
+```
+Upload ─► DocumentStorage ─► Extractor (Gemini | offline) ─► ExtractionRecord (immutable)
+                                                         └─► ReviewState (corrected values, revisioned)
+Manual edit (IDs) ───────────────┐
+Voice: audio ─► SpeechToText (Gnani | mock) ─► transcript ─► CommandInterpreter (rules | Gemini)
+                                                         ─► structured action (names, no IDs)
+                                 ▼
+                ActionService: validate (allowlist, schema) ─► resolve targets (deterministic)
+                  ─► preview (dry-run on a copy) ─► proposal | clarification_required | validation_error
+                  ─► confirm/apply (revision check, idempotent) ─► ReviewState + AuditEvent (one atomic write)
+Approve (explicit) ─► one DraftOrder per retailer (existing) ─► AuditEvent
+```
+Speech recognition and LLM interpretation never touch storage; only `ActionService` mutates, and only through the review-op allowlist.
+
+**3. API contracts** (all JSON responses: `{ ok: true, data }` or `{ ok: false, error: { code, message, details?, fieldErrors? } }`; clarification is a *successful* response with `data.status = "clarification_required"`).
+| Purpose | Endpoint |
+|---|---|
+| Upload source document | `POST /api/batches` (multipart `file`) → `{ batchId }`; extraction runs in background |
+| Batch state, issues, proposed approval, drafts, metrics | `GET /api/batches/:id` (`batch.status` is the job state: uploaded / extracting / extraction_failed / in_review / populated / cancelled) |
+| Raw extraction result (immutable) | `GET /api/batches/:id/extraction` |
+| Retry extraction / manual entry / cancel | `POST /api/batches/:id/extract` · `/manual` · `/cancel` |
+| Manual correction by IDs | `POST /api/batches/:id/edits` `{ op, expectedRevision, requestId? }` → field edits applied (`status: "applied"`, `replayed`); destructive ops (delete/move line, remove retailer) → `status: "proposal_created"` (confirm via proposals endpoint); same `requestId` + different op → 409 `IDEMPOTENCY_KEY_REUSED` |
+| Preview a structured action (manual or voice) | `POST /api/batches/:id/actions/preview` `{ action, via }` → proposal / clarification / validation error |
+| Confirm or reject a proposal | `POST /api/batches/:id/proposals/:proposalId/confirm` · `/reject` |
+| Transcribe voice audio | `POST /api/voice/transcriptions` (multipart `audio`, `language?`, `requestId?`) → `{ transcription }` |
+| Interpret a command (text or transcription) | `POST /api/batches/:id/commands` `{ text } | { transcriptionId }` → proposal / clarification / unsupported |
+| Approve corrected data → drafts per retailer | `POST /api/batches/:id/confirm` `{ revision }` |
+| Order with audit history | `GET /api/orders/:id` |
+| Batch audit history | `GET /api/batches/:id/audit` |
+| Propose rollback of a change | `POST /api/batches/:id/audit/:eventId/revert` → proposal (needs confirmation) |
+
+**4. Data model changes** (logically separate collections; Supabase-ready shapes, all rows carry `orgId`)
+`batches` (+`orgId`, `createdBy`) · `extractions` (new, immutable raw provider output) · `orders` (+`orgId`) · `auditEvents` (new, append-only: actor, via, action, entity, target, before, after, requestId, revision, timestamp) · `proposals` (new: pending/applied/rejected/expired/superseded, base revision, resolved op, preview) · `transcriptions` (new: transcript text and provider request id — **audio is not stored**). Retailer master records do not exist yet (OPEN-Q19); retailers are the groups inside a batch. Legacy rows without `orgId` are read as the dev organisation.
+
+**5. Gnani — verified from docs.gnani.ai (2026-10-19)**
+- Product: Gnani **Speech APIs** (Prisma v2.5 STT). Separate from Gnani **Agent Builder** (telephony voice agents) — not used; STT is not a conversational agent, interpretation is ours.
+- REST STT: `POST https://api.vachana.ai/stt/v3`, `multipart/form-data`, header `X-API-Key-ID: <key>`; fields `audio_file` (WAV, MP3, OGG, FLAC, AAC, M4A; 8–44.1 kHz; ≤ 60 s, ideal ≤ 30 s), `language_code` (10 languages incl. `en-IN` which accepts English-Hindi mixed audio, `hi-IN`), `format` (`verbatim` | `transcribe` = inverse text normalisation: spoken numbers → digits), optional `bias_list` (≤ 100 single letter-only words) + `bias_score`. Response `{ success, request_id, timestamp, transcript }` — **no confidence score**. Errors 400 / 429 / 500 / 503. Realtime WebSocket (`wss://api.vachana.ai/stt/v3/stream`, PCM16 8/16 kHz) and Batch exist; not needed now. Only a Python SDK exists → our adapter uses documented REST via `fetch`.
+- Credentials: one Gnani API key (`GNANI_API_KEY`, server-side). The older `asr.gnani.ai` interface (token + access key + certificate) seen on GitHub differs — confirm which applies to your account.
+- **Unresolved (OPEN-Q28…Q31):** pricing; rate/concurrency limits; data retention and training use of audio/transcripts; key format/how to obtain; browser recording format (Chrome records WebM, which is **not** supported — frontend must record OGG/M4A/WAV or convert).
+
+**6. Security, failure handling, testing**
+- Actor on every request (D-023): dev mode uses a default dev user/org or `x-dev-user-id`/`x-dev-org-id` headers; production without a real auth provider rejects requests (fail closed). Every service call checks `orgId`; other orgs' records return NOT_FOUND (no existence leak). Supabase Auth + RLS replace this when a project exists.
+- Allowlist of actions/fields; zod validation on every endpoint; deterministic target resolution; dry-run validation before proposals; voice actions **always** need confirmation; significant manual actions (remove/move line, rename retailer, revert) need confirmation; revision checks + idempotent confirm/edit/transcribe (requestId); no automatic finalisation, invoicing, payments or credit changes (none exist).
+- Provider failures (Gemini, Gnani, interpreter) return typed errors and leave data unchanged; offline providers stay available.
+- Tests: mock STT/interpreter/extractor, synthetic data only; no network.
+
+**7. Implementation sequence:** (1) actor + org scoping, audit events, response envelope → (2) action layer: resolver, preview/confirm proposals, idempotent edits, revert → (3) voice: STT port (mock + Gnani prepared), interpreter port (rules + Gemini prepared), commands endpoint → (4) remaining endpoints (extraction record, audit, order) → (5) tests, build, DESIGN.md.
+
+**8. Implementation status (verified 2026-10-19, offline only — no external calls)**
+| Area | Status | Files |
+|---|---|---|
+| Actor + org scoping (dev auth, fail-closed in production) | Implemented & tested | `src/server/auth.ts`, `src/server/route.ts`, `BatchService.forActor` |
+| Response envelope `{ok, data \| error}` | Implemented & tested; existing UI updated to unwrap it and re-verified in browser | `src/server/http.ts`, `src/components/api.ts` |
+| Separate collections: extractions, auditEvents (append-only, atomic with the change), proposals, transcriptions | Implemented (local JSON adapter) | `src/server/ports.ts`, `src/server/adapters/local.ts` |
+| Shared action layer: allowlist (`ActionSchema`, `.strict()`), deterministic resolver, dry-run preview, clarification | Implemented & tested | `src/domain/actions.ts` |
+| Proposals: preview → confirm/reject, TTL 15 min, stale/expired detection, exactly-once confirm | Implemented & tested | `src/server/service.ts` |
+| Manual edits through the same op allowlist + audit + `requestId` idempotency | Implemented & tested | `/edits` |
+| Rollback: revert proposal for field corrections (refused if the value changed again, or for structural changes) | Implemented & tested | `/audit/:eventId/revert` |
+| Voice: STT port + Gnani REST adapter (**prepared, never called**) + mock; interpreter port + rule-based (offline, default) + Gemini interpreter (**prepared, never called**) | Implemented & tested with fakes | `src/server/voice/*` |
+| Endpoints (17 API routes) | Built; live smoke test on dev server (synthetic slip, separate test org) passed | `src/app/api/**` |
+| Draft orders: per retailer, carry `orgId`, audit `draft_order_created` | Implemented & tested | existing + service |
+| Not built (deliberately): frontend for voice/proposals; editing drafts after approval; Supabase adapters/RLS; real auth; retailer master data; audio storage; Gnani realtime/batch; TTS | — | — |
+
+Live smoke test (dev server, org `smoke-org`, synthetic s02): upload → job state `in_review` → extraction record → typed command "Change the surf excel quantity for Annapurna Stores to 12" → `proposal_created` with the exact structured action and `requiresConfirmation: true` → disallowed field `credit_limit` → 422 `VALIDATION_FAILED` → other org confirm → 404 → confirm → applied; second confirm → `alreadyDecided: true` → voice transcription → 503 `FEATURE_DISABLED` (default) → approval → 3 drafts (2/3/1 lines) → order audit and batch audit with actor/channel.
+
+### E.11 Environment configuration and secrets (2026-10-19)
+**Purpose of `.env.local`:** machine-specific server configuration and secrets for local development. Next.js loads it on the server; `npm run eval` loads it via `node --env-file-if-exists`. It is git-ignored (`.gitignore`: `.env*.local`), has never been committed (checked `git log --all`), and is created with owner-only permissions (`600`). `.env.example` (committed) documents the same variables with no values.
+
+| Variable | Required? | Controls | Default |
+|---|---|---|---|
+| `EXTRACTION_PROVIDER` | Optional | Which extractor runs: `disabled`, `fixture`, `synthetic`, `gemini`, `claude` | `disabled` |
+| `GEMINI_API_KEY` | **Required only when** `EXTRACTION_PROVIDER=gemini` | Authenticates to the Gemini API (sent by the SDK in the `x-goog-api-key` header) | none |
+| `GEMINI_MODEL` | Optional | Gemini model id | `gemini-3.8-flash` |
+| `ANTHROPIC_API_KEY` | Required only when `EXTRACTION_PROVIDER=claude` | Anthropic auth | none |
+| `DATA_DIR` | Optional | Local storage folder for uploads and the JSON database | `.data` |
+| `SPEECH_PROVIDER` | Optional | `disabled`, `mock`, `gnani` | `disabled` |
+| `GNANI_API_KEY` | Required only when `SPEECH_PROVIDER=gnani` | Gnani Speech API key (`X-API-Key-ID` header) | none |
+| `SPEECH_LANGUAGE` | Optional | Default spoken language (BCP-47) | `en-IN` |
+| `COMMAND_INTERPRETER` | Optional | `rules` (offline) or `gemini` (uses `GEMINI_API_KEY`) | `rules` |
+| `AUTH_MODE` | Optional | `dev` enables the local dev identity; unset in production rejects all requests | `dev` outside production; none in production |
+No other variables are read by the application (verified by searching `process.env` on 2026-10-19). No `NEXT_PUBLIC_` variables exist.
+
+**Server-side security requirements**
+1. Keys are read only in `src/server/container.ts` and passed to adapters; adapters run only in API route handlers (server). The Gemini adapter imports `server-only`.
+2. Never prefix a secret with `NEXT_PUBLIC_` (that would embed it in browser JavaScript).
+3. API responses expose only `provider` and `model` names, never keys; adapter errors are mapped to fixed messages with the key redacted.
+4. Never print `.env.local` contents; tooling shows variable names only.
+5. Verified 2026-10-19: production build's browser bundles (`.next/static`) contain none of `GEMINI_API_KEY`, `GEMINI_MODEL`, `x-goog-api-key`, Google API hosts, `ANTHROPIC_API_KEY` or `server-only`.
+
+**How to configure the Gemini key locally (you do this; never paste the key into chat or a prompt):**
+1. Open `.env.local` in your editor (it already contains an empty `GEMINI_API_KEY=` line).
+2. Paste the existing key after `=`, with no quotes or spaces; save. Leave `EXTRACTION_PROVIDER` unchanged for now.
+3. Restart the dev server if it is running. Nothing calls Gemini until `EXTRACTION_PROVIDER=gemini` or `npm run eval -- --provider gemini --allow-paid` is used.
+If a key is ever pasted somewhere public (chat, commit, screenshot): revoke/rotate it in Google AI Studio / Cloud console immediately.
+
+**Current state (2026-10-19, re-checked v0.9):** `GEMINI_API_KEY` **is set** in `.env.local` by the user (verified without displaying it: non-empty, 30–60 characters, no quotes/whitespace, URL-safe characters). `.env.local` is git-ignored, untracked, never committed, permissions `600`. `GEMINI_MODEL` empty → default `gemini-3.8-flash`. No `GOOGLE_API_KEY`/`GEMINI_API_KEY` in the shell environment (the SDK would otherwise auto-detect them; `GOOGLE_API_KEY` takes precedence) — the adapter passes the key explicitly anyway. Active provider on this machine = `synthetic` (offline); application default = `disabled`; **Gemini: configured, never called, not active.**
+Key-format note: the key does not start with `AIza` (classic Google API key prefix). Google's key docs (read 2026-10-19) describe newer service-account-bound "authorization keys" and state that **unrestricted standard keys are rejected**. Validity can only be proven by a real call; a rejection surfaces as "Gemini rejected the server's credentials" (HTTP 401/403 mapping).
+
+**Steps required before the first real Gemini call**
+1. Confirm whether the existing key's Google Cloud project has **billing enabled** (paid quota). If not, its traffic is "Unpaid Services": only fictional synthetic slips may ever be sent (OPEN-Q27).
+2. Set a budget/alert on the Cloud project and note its rate-limit tier (AI Studio).
+3. Put the key in `.env.local` (above).
+4. User approval for a **synthetic-only** paid test: `npm run eval -- --provider gemini --allow-paid` (5 fictional slips; expected cost well under $1 at Flash promotional prices — to be measured).
+5. Review accuracy (zero wrong-store rows required), token usage, and errors; record in §J.0.
+6. Only then: decide on `EXTRACTION_PROVIDER=gemini` for the app, and separately on sanitized real slips (§I.2) — each needs explicit approval.
 
 ---
 
@@ -581,9 +769,18 @@ Explicit human confirmation required for: submission to billing software; deleti
 | D-011 | 2026-10-18 | Who computes rates, taxes, totals | Our system computes everything; legacy software computes; both and reconcile | Legacy software remains the authority for rates, GST, rounding, and `G.Amt`; our system captures inputs and shows labeled estimates | Avoid financial discrepancies; tax rules live in legacy item master | Our preview totals may differ until reconciled; need item master (rates/GST) sync to show estimates | **proposed** |
 | D-012 | 2026-10-18 | Build Workflow 1 with no Supabase project or API keys yet available | Wait for credentials; build against Supabase blindly; build with ports/adapters and local dev adapters | Next.js (App Router) + TypeScript monolith. Pure domain logic in `src/domain` (no I/O). Ports for **document storage**, **batch repository**, and **extractor**. First adapters: private local filesystem storage and JSON-file repository under `.data/` (git-ignored). Supabase adapters added once a project exists. | Lets the full workflow be built and tested now; keeps D-002 (Supabase) intact as the production target | Local adapters are single-user and **not production-safe** (no auth, no RLS). Must be swapped before any real distributor data is used. | **accepted** (for Workflow 1 dev) |
 | D-013 | 2026-10-18 | Distinguish missing / unclear / not-applicable values (brief §3) | Nullable values; confidence score only; explicit presence state | Each extracted field is `{ status: present \| unclear \| missing \| not_applicable, value, raw?, note? }` | Brief requires distinguishing these; confidence numbers alone are misleading | Slightly more verbose schema | **accepted** |
-| D-014 | 2026-10-18 *(status re-confirmed 2026-10-18: **pending**; user has not approved a paid provider or real-data processing; see §I.1)* | Extraction provider (OPEN-Q7) | Claude vision with structured output; OCR service + LLM; manual only | `Extractor` interface. First implementation: Claude (Anthropic API) vision with JSON-schema-validated output. A **fixture extractor** exists only for automated tests and an explicitly labeled demo mode. | Handles handwriting/mixed scripts; one call returns grouped structure | Requires `ANTHROPIC_API_KEY`; real accuracy unknown until real samples (OPEN-Q6). Demo mode must never be mistaken for real extraction. | **proposed** (pending user approval of provider) |
+| D-014 | 2026-10-18 *(**superseded 2026-10-19 by D-019**; previously re-confirmed pending 2026-10-18; user has not approved a paid provider or real-data processing; see §I.1)* | Extraction provider (OPEN-Q7) | Claude vision with structured output; OCR service + LLM; manual only | `Extractor` interface. First implementation: Claude (Anthropic API) vision with JSON-schema-validated output. A **fixture extractor** exists only for automated tests and an explicitly labeled demo mode. | Handles handwriting/mixed scripts; one call returns grouped structure | Requires `ANTHROPIC_API_KEY`; real accuracy unknown until real samples (OPEN-Q6). Demo mode must never be mistaken for real extraction. | **superseded** (by D-019) |
 | D-017 | 2026-10-18 | What happens when no extraction provider is configured (P-007) | Default `claude`; default `fixture`; default `disabled` | Default is `disabled`: no network calls, clear message, manual entry. External/paid providers need explicit `EXTRACTION_PROVIDER` opt-in | Prevents accidental paid calls or data disclosure when a key is added later; `fixture` as default could be mistaken for real data | Fresh installs show "extraction turned off" until configured | **accepted** |
 | D-018 | 2026-10-18 | First-use-case brief narrows the first release | Keep voice in Phase 1 (old §A.4); remove voice from first release | First release = document-to-order with human review, **no voice**, no WhatsApp/n8n, no autonomous agents, no financial posting. Supersedes the voice bullet of §A.4 Phase 1. D-002 (Gnani for voice) stays accepted for the later voice workflow. | Brief §7 scope boundaries; principle 7 (incremental automation) | Voice work deferred; review UI must remain fully usable by keyboard/mouse alone | **accepted** |
+| D-019 | 2026-10-19 | Which provider performs real extraction (replaces D-014) | Claude (adapter existed); Gemini; OCR services (§E.7.2) | **Google Gemini**, model `gemini-3.8-flash` by default (configurable), via the official `@google/genai` SDK Interactions API, server-side only, `store: false`, inline input. Claude adapter kept as an alternative; `disabled` stays the default. | User decision 2026-10-19 (reuses an existing Gemini key); Gemini meets the verified capability needs (image+PDF input, structured output) at low cost | Accuracy on Hindi handwriting unmeasured; unpaid-quota keys expose content to Google product improvement and human review; Interactions API is new (API drift risk) | **accepted** (provider choice); **activation pending** user approval of the first paid synthetic test |
+| D-020 | 2026-10-19 | Build order | Frontend-first; backend-first | **Backend-first**: verify services, contracts and safety before designing the new UI; keep the existing review UI working without new features | User decision | Voice/proposal features are API-only until the frontend phase | **accepted** |
+| D-021 | 2026-10-19 | How manual edits and voice commands change data | Separate paths; LLM writes; one action layer | **One action layer**: strict allowlist (`ActionSchema`) → deterministic target resolution → dry-run preview → proposal → explicit confirm → review ops → audit. LLM/STT never write. Spoken/typed commands always need confirmation; move/remove/revert need confirmation even when manual | Safety, testability, one audit trail | Two calls (preview + confirm) per natural-language change | **accepted** |
+| D-022 | 2026-10-19 | Voice provider architecture | Gnani Agent Builder; Gnani STT + own interpreter | **Gnani Prisma v2.5 REST STT** for speech (adapter prepared, `format=transcribe`), separate `CommandInterpreter`: offline rule grammar now (default), **Gemini** prepared for production (names only, flat JSON → strict schema) | Gnani STT is transcription only (no intent, no confidence score); Agent Builder targets phone agents | Rule grammar understands only fixed English shapes; production needs Gemini interpreter approval | **accepted** (activation pending approval and credentials) |
+| D-023 | 2026-10-19 | Access control before Supabase exists | Wait for Supabase; no auth; dev identity + org scoping | `Actor {userId, orgId}` on every request; dev identity only when `AUTH_MODE=dev` (default outside production); production fails closed; every record has `orgId`; cross-org access returns NOT_FOUND | Authorization enforced and tested now; Supabase Auth + RLS slot in later | Not real authentication; must be replaced before any deployment (OPEN-Q32) | **accepted** (interim) |
+| D-024 | 2026-10-19 | API response shape | Raw objects; envelope | `{ ok: true, data }` / `{ ok: false, error: { code, message, details?, fieldErrors? } }`; clarification is a success with `data.status` | Predictable frontend handling | Existing UI helper updated | **accepted** |
+| D-025 | 2026-10-19 | Where history lives | In-batch log only; separate audit store | Separate append-only `auditEvents` written in the same atomic save as the change (actor, via, action, entity, target, before, after, revision, requestId, proposalId, time). In-batch `edits` remain as the domain change log for the existing UI | Security audit independent of business records; rollback needs structured before/after | Two histories with different purposes (documented) | **accepted** |
+| D-026 | 2026-10-19 | How the review UI asks for confirmation of destructive changes | Browser-native `confirm()`; in-page dialog | **In-page `ConfirmDialog`** (role `alertdialog`, focus starts on the safe choice, Escape cancels, focus trapped and returned) with server-provided wording (`preview.question`, `preview.confirmLabel`) phrased as a request, never past tense. Also used for "Cancel upload" (buttons "Keep upload" / "Cancel upload") | Native dialog showed past-tense text ("Deleted …") and could not be accepted by browser automation, so the confirm path was untestable end to end; accessibility and wording control | Small component to maintain; future frontend reuses the same `preview.question` | **accepted** |
+| D-027 | 2026-10-19 | What "Cancel upload" does (documenting verified behaviour) | Hard delete; soft cancel | **Soft cancel**: status → `cancelled` (terminal); review data, stored file, extraction record and audit trail are kept; no orders exist; edits, commands and approval are refused (409 `INVALID_STATE`); repeating the cancel is an idempotent success (`alreadyCancelled: true`, no change, no second audit event — P-026); the same file may be uploaded again as a new document. One `cancelled` audit event | Traceability (nothing silently deleted); matches the dialog text | Cancelled documents stay in storage (retention policy for documents not yet defined) | **accepted** |
 | D-015 | 2026-10-18 | Prevent duplicate orders on repeated approval / re-upload | Disable button only; DB unique constraint; idempotency key | Server-side idempotency: populate is keyed by `(batchId, reviewRevision)`; a batch can be populated once per revision and re-approval returns existing orders. File SHA-256 detects re-upload of the same document. | Client-side guards are not sufficient | Re-population after edits requires a new revision and explicit replace confirmation (not yet built) | **accepted** |
 | D-016 | 2026-10-18 | How the "conversational confirmation" works before Gnani/LLM chat exists | LLM-generated chat; deterministic agent messages from a proposed-action object | Backend builds a structured `ProposedAction` (what will be created) and a deterministic plain-language message from it; user replies via Approve / Request correction / Cancel. Later voice/LLM layers will produce and consume the same `ProposedAction`. | Accurate, testable, no hallucinated summaries; voice can be layered on later | Less natural phrasing for now | **accepted** |
 | D-006 | 2026-10-18 | How the agent changes data | Free-form LLM writes; structured tool-call operations validated by backend | Whitelisted structured operations, backend-validated, audited | Prevents hallucinated writes; enables undo and provenance | More upfront schema work | **proposed** |
@@ -605,8 +802,24 @@ Explicit human confirmation required for: submission to billing software; deleti
 | P-006 | 2026-10-18 | Real Claude extraction has not been executed | Verified accuracy on real slips | **Confirmed gap**: no Anthropic credentials configured and no real salesperson document available (OPEN-Q6) | — | **Unresolved.** Next step: configure credentials, run on real samples, record accuracy here | — |
 | P-007 | 2026-10-18 | ~~If `EXTRACTION_PROVIDER` is unset, the app defaults to the paid `claude` provider~~ **Resolved 2026-10-18** | A paid/external provider should require explicit opt-in | **Confirmed** by code (`container.ts`). Today no call can happen because no credentials exist, but adding a key later would silently enable external calls in any environment without `.env.local` | Options: default to `fixture`; default to a `disabled` provider that fails extraction with "not configured" | **Resolved (user-approved 2026-10-18):** new `DisabledExtractor` is the default; `claude` requires explicit `EXTRACTION_PROVIDER=claude` (D-017) | `src/server/container.test.ts`: unset → disabled and extraction fails with `ExtractionError`; paid provider only on explicit opt-in; unknown provider rejected |
 | P-008 | 2026-10-18 | Below 1000 px width the document panel covered the review form; clicks on fields hit the image | Single-column layout scrolls normally | **Confirmed** in browser: `.doc-viewer { position: sticky }` also applied in the single-column layout | — | Sticky only in the two-column layout (`@media (min-width: 1001px)`) | Browser re-test: fields clickable at 800 px; no automated UI test |
-| P-009 | 2026-10-18 | Editing an unclear quantity pre-filled the partial reading ("1" from "1?") with the cursor at the end; typing "10" saved **110** | Typed value replaces the content | **Confirmed** in browser (edit log shows "Set quantity to 110"). A silent wrong quantity — direct accuracy risk | Options: keep prefill but select it; no prefill | Unclear fields open **empty** with the AI reading as placeholder; existing values are selected on focus so typing replaces them | Browser re-test: 110 → typed 10 → saved 10. No component test yet (no UI test setup) — regression risk noted |
+| P-009 | 2026-10-18 | Editing an unclear quantity pre-filled the partial reading ("1" from "1?") with the cursor at the end; typing "10" saved **110** | Typed value replaces the content | **Confirmed** in browser (edit log shows "Set quantity to 110"). A silent wrong quantity — direct accuracy risk | Options: keep prefill but select it; no prefill | Unclear fields open **empty** with the AI reading as placeholder; existing values are selected on focus so typing replaces them | Browser re-test: 110 → typed 10 → saved 10. **Regression tests added 2026-10-18** (`src/components/review.test.tsx`, jsdom + Testing Library): replace 10→5, unclear → 10 (not 110), repeated edits, clearing (rejected, then explicit Missing), "1 0" rejected, Escape cancels. Mutation check: restoring the old prefill/no-select behaviour fails 4 of the 6 tests |
 | P-010 | 2026-10-18 | If the final save after extraction failed (or the server restarted mid-extraction) the batch stayed "extracting" forever | Recoverable | **Confirmed** by reasoning, reproduced in a failure-injection test | Options: retry from "extracting" any time (risks duplicate concurrent runs); time-out based | Extraction older than 5 minutes is "stale": Retry and manual entry become available (`EXTRACTION_STALE_MS`) | `service.test.ts`: stuck extraction not retryable before 5 min, retryable after |
+| P-011 | 2026-10-19 | Gemini's current docs show structured output only via the new Interactions API (`client.interactions.create`, `response_format`), not the older `generateContent`/`responseMimeType` style | Use a stable, documented call shape | **Confirmed** from official docs and SDK 2.30.0 type definitions (not from memory) | Older call shape would be unverified | Adapter follows the documented Interactions API; SDK version pinned in package-lock | Adapter tests assert the exact request shape; re-verify on SDK upgrades |
+| P-012 | 2026-10-19 | Spoken "cooking oil" did not match "Fortune Oil 1L" (50% word overlap) | Match at ≥ 50% with confirmation | **Confirmed** by the first backend test run: partial scores were multiplied by 0.99, pushing exactly-half matches below the 0.5 threshold | Lower threshold; separate exact rank | Exact matches ranked separately; partial = share of spoken words (≥ 0.5); non-exact matches always listed as a confirmation reason | `backend.test.ts` "turns the spoken example…" |
+| P-013 | 2026-10-19 | `AUTH_MODE=` (empty) disabled the dev identity in development | Empty means "use default" like other variables | **Confirmed** by test: `??` treated "" as a value | — | `||` instead of `??` (fail-closed behaviour in production unchanged) | `http.test.ts` auth tests |
+| P-014 | 2026-10-19 | Records created before v1.0 have no `orgId` | Every record owned by an organisation | **Confirmed** (local dev data) | Migrate files; treat as dev org | Read as `dev-org` (`LEGACY_ORG_ID`); new records always carry `orgId` | authorization tests; existing UI shows legacy dev data |
+| P-015 | 2026-10-19 | **[HIGH, review]** A proposal rejected while its confirmation is in flight is still applied; the user is told "rejected", the data changes and the stored status becomes "applied" | Reject and confirm are mutually exclusive | **Confirmed** by a forced-interleaving probe: `confirmProposal` writes the proposal inside `saveBatch` without checking its stored status; `rejectProposal` only guards its own write | — | **Resolved 2026-10-19:** the confirm write is conditional on the stored proposal still being `pending` (`proposalExpectedStatus`, atomic in the repository); a losing confirm reports `PROPOSAL_CLOSED`, a losing reject reports the real outcome | `review-fixes.test.ts` P-015 (forced interleaving both ways); mutation check: removing the guard fails the test |
+| P-016 | 2026-10-19 | **[HIGH, review]** Direct manual edits (`/edits`) bypass the action layer's value bounds and confirmation rules: quantity 99,999,999 is accepted and nothing blocks it at approval; delete/move need no confirmation although D-021 says significant changes do | One validation path for all changes | **Confirmed** by probe: bounds live only in `planAction`; `applyReviewOp` accepts any positive number | Move bounds into the review-op layer; route destructive ops through proposals or record the UI click as the confirmation | **Resolved 2026-10-19:** bounds (quantity 1–100,000, rate ≤ 10,000,000, > 0) enforced inside the review ops for every path; extracted out-of-range values are blocking issues (`QUANTITY_TOO_LARGE`, `RATE_TOO_LARGE`); destructive manual ops (delete/move line, remove retailer) are never applied directly — `/edits` returns a proposal that must be confirmed (OPEN-Q35 decided) | `review-fixes.test.ts` P-016; live API check |
+| P-017 | 2026-10-19 | **[HIGH, review]** Two simultaneous uploads of the same file both succeed (two documents → possible duplicate orders) | Second upload refused as duplicate | **Confirmed** by probe: SHA-256 duplicate check and insert are separate steps | — | **Resolved 2026-10-19:** the repository refuses inserting a batch whose document hash is already active in the same organisation (unique constraint inside the atomic write); the losing upload's file is deleted | `review-fixes.test.ts` P-017; mutation check; live concurrent-upload check (200 + 409) |
+| P-018 | 2026-10-19 | **[MEDIUM, review]** Reusing a `requestId` for a *different* edit silently skips it while the call reports success | Same key + different payload → error | **Confirmed** by probe: replay detection compares only the key | Store a request fingerprint; reject mismatches (409) | **Resolved 2026-10-19:** request fingerprints stored on audit events, proposals and transcriptions (audio SHA-256); same key + different payload → 409 `IDEMPOTENCY_KEY_REUSED`; identical retry → replay without re-applying | `review-fixes.test.ts` P-018; live check |
+| P-019 | 2026-10-19 | **[MEDIUM, review]** Reverting a correction of an *unclear* value restores status "unclear" but the raw reading becomes the corrected value ("12" instead of "1?") | Exact previous state restored | **Confirmed** by probe: review ops cannot set `raw`; revert reuses `set_row_field` | Add a restore-snapshot op used only by revert | **Resolved 2026-10-19:** revert uses an internal `restore_field` op (not accepted by the public API) that restores status, value and raw reading; restoring the first AI reading also restores `source: extracted`; stale reverts are still refused | `review-fixes.test.ts` P-019 |
+| P-020 | 2026-10-19 | **[LOW, review]** Structural changes (move/add/remove line) have no audit target, so an order's audit omits that a line was moved into it; proposal reject/expire and transcriptions are not audit events | Complete per-order history | **Confirmed** by probes | Return a structured change for structural ops; audit proposal decisions | **Resolved 2026-10-19:** structural ops return a structured change (target + before/after), so order audits include moves/additions/removals; proposal lifecycle is audited (`proposal_created`, `proposal_rejected`, `proposal_expired`, `proposal_superseded`), atomically with the proposal write. Transcriptions are not batch-bound and stay out of the batch audit (linked through the proposal's `transcriptionId`) | `review-fixes.test.ts` P-020 |
+| P-021 | 2026-10-19 | **[LOW, review]** Other observations: concurrent transcriptions with the same `requestId` can both call the provider; uploads are fully read before the size check; proposals/transcriptions are never cleaned up; no rate limiting on command/voice endpoints (cost exposure once providers are enabled); the `mock` speech default script does not resolve to a real line | — | By code reading (not probed) | — | **Resolved 2026-10-19:** concurrent transcriptions with one `requestId` share one provider call; uploads refused early from `Content-Length`; proposals/transcriptions purged after 30 days (audit kept); per-user rate limit (default 20/min, in-process) on transcription and interpretation → 429 `RATE_LIMITED`; mock speech echoes the test sentence | `review-fixes.test.ts` P-021 |
+| P-022 | 2026-10-19 | A malformed multipart upload body produced a generic 500 | Client error 400 | **Confirmed** during the live review check: `request.formData()` throws and was not mapped | — | **Resolved:** `readForm()` maps parse failures to 400 `BAD_REQUEST` for both upload endpoints | `http.test.ts` "request parsing" |
+| P-023 | 2026-10-19 | Review page widened sideways (content 1152 px in a 1009 px window) | No page-level horizontal scroll | **Confirmed** in browser: a screen-reader-only label (`.visually-hidden`, absolutely positioned) in table headers escaped the tables' scroll boxes (missed by P-004) | — | **Resolved:** scroll boxes (`.group-body`, `.order-form .zone`) are `position: relative` | Browser: scrollWidth = clientWidth at 1024 px and 375 px |
+| P-024 | 2026-10-19 | After closing the confirmation dialog, keyboard focus was lost (went to the page body) | Focus returns to the control that opened it | **Confirmed** in browser: the trigger button was disabled while the request ran, so it had already lost focus | — | **Resolved:** the page remembers the trigger and restores focus once the dialog closes and work finishes; falls back to the review heading if that control no longer exists | Browser: Escape-cancel returned focus to the Delete button; delete-confirm moved focus to the review heading |
+| P-025 | 2026-10-19 | Native `confirm()` used past-tense wording and its OK could not be exercised by the test browser (any key resolved as Cancel) | Clear question; full browser test of cancel and confirm | **Confirmed** in browser | Keep native + stub in tests; in-page dialog | **Resolved** by D-026 | `confirm-dialog.test.tsx` (12 tests) + browser runs §J.0.4 |
+| P-026 | 2026-10-19 | A retried "Cancel upload" request returned 409 `INVALID_STATE` instead of an idempotent success | Retry reports "already cancelled" as success | **Confirmed** by API check | Return error with a special code; return success with a flag | **Resolved 2026-10-19:** `cancel` returns `{ status: "cancelled", alreadyCancelled }`; a repeat (sequential or concurrent — a lost write race is re-read) changes nothing and writes no second audit event; cancelling after approval is still refused | `review-fixes.test.ts` P-026 (4 tests; mutation check: removing the guard fails 2); live API: 2 sequential + 3 concurrent repeats → 200, one `cancelled` event |
 
 ---
 
@@ -632,6 +845,18 @@ Explicit human confirmation required for: submission to billing software; deleti
 - Never measured: no real or synthetic slip has been processed by a real model (P-006). Risks: handwriting, Hindi/English mixing, abbreviations, smudges, rows attributed to the wrong store, numbers misread (7↔1, 0↔6).
 - Mitigations already built: presence states (unclear ≠ guessed), blocking validation, unassigned-row bucket, mandatory human review and revision-bound approval.
 - Needed before go/no-go: a labelled synthetic test set (e.g. 10–20 slips covering single/multi-store, unclear quantities, missing units) and field-level accuracy targets (OPEN-Q24).
+
+### I.2 Preparing a sanitized real salesperson slip (procedure for a later controlled test)
+Goal: test real handwriting and layout **without exposing real retailer data**. Do this only after distributor consent and provider approval.
+1. **Consent:** get the distributor's written OK to use a slip for testing.
+2. **Choose slips** that represent reality: one single-store slip, one multi-store slip, one messy slip (corrections, abbreviations, Hindi).
+3. **Redact physically before photographing** (preferred over digital editing): photocopy the slip, then cover store names, phone numbers, GSTIN, addresses and any person names on the copy with paper strips and write a neutral code on top (e.g. "STORE-A", "STORE-B"). Keep products, quantities, units, rates and layout untouched — they are what we test.
+   If redacting digitally instead: paint over with solid opaque boxes and **flatten/export a new image** (not a layer or annotation that can be removed).
+4. **Photograph** like the accountant would: phone camera, daylight, whole page, no flash glare; ≤ 5 MB (current limit).
+5. **Strip metadata:** remove EXIF (location/GPS, phone model) — e.g. on macOS export from Preview with location removed, or re-save the image without metadata. Verify nothing identifying remains in the file name.
+6. **Store locally only** in `eval/private/` (git-ignored since 2026-10-18; never committed or pushed), never in the shared repo or chat tools.
+7. **Write the answer key** by hand (same format as `eval/synthetic/cases.json`: per store, rows of product/qty/unit/rate/discount, with `unclear`/`na` where appropriate) — this is what accuracy is measured against.
+8. **Run** the evaluation only for the approved provider, with `--allow-paid`, and record results in §J.0. Delete the provider-side copies if the provider offers it.
 
 | ID | Question / unverified assumption | Blocks | Owner |
 |---|---|---|---|
@@ -661,6 +886,16 @@ Explicit human confirmation required for: submission to billing software; deleti
 | OPEN-Q24 | Accuracy acceptance targets for extraction (field-level %, max tolerated wrong-store assignments = 0?) and the synthetic test set to measure them | D-014 go/no-go | User |
 | OPEN-Q25 | ~~Default when no provider is configured?~~ **Answered 2026-10-18: `disabled`** (D-017). | P-007 | User |
 | OPEN-Q26 | Manual-entry baseline: how long does an accountant take today per slip / per retailer (needed to judge the time criterion)? | §J.0 | User |
+| OPEN-Q27 | Is the existing Gemini key's Cloud project billing-enabled (paid quota)? Unpaid usage lets Google use content and human reviewers read it. Determines whether anything beyond synthetic slips may ever be sent | First real Gemini call (§E.11) | User |
+| OPEN-Q28 | Gnani pricing, rate/concurrency limits, free/trial tier (not in docs.gnani.ai) | Gnani activation | User / Gnani |
+| OPEN-Q29 | Gnani data handling: retention of audio/transcripts, training use, processing location (not in the public docs) | Any real voice use | User / Gnani |
+| OPEN-Q30 | Which Gnani interface/credentials apply to your account: current `api.vachana.ai` API key, or the older `asr.gnani.ai` token + access key + certificate (GitHub) | Gnani adapter | User / Gnani |
+| OPEN-Q31 | Frontend recording format: Chrome records WebM (unsupported by Gnani) — record OGG/M4A/WAV in the browser, or convert server-side (adds a dependency)? | Frontend voice | Frontend phase |
+| OPEN-Q32 | Real authentication and organisation membership (Supabase Auth + RLS) before any deployment; the dev identity is not authentication | Deployment | User |
+| OPEN-Q33 | Should approved draft orders be editable (same action layer and audit), or stay immutable until a Diamond hand-off exists? Currently immutable | Post-approval edits | User |
+| OPEN-Q34 | Hindi/Hinglish voice commands: the offline rule grammar is English-only; production interpretation needs the Gemini interpreter (approval + testing on synthetic commands) | Voice in Hindi | User |
+| OPEN-Q35 | ~~Manual destructive edits~~ **Answered 2026-10-19: server-side confirmation required** (implemented, P-016). Original: Manual destructive edits (delete/move line, remove retailer) from the review UI: require a server-side proposal + confirmation like voice, or treat the UI click as the confirmation and record it? D-021 currently says confirmation is required, but `/edits` does not enforce it (P-016) | P-016 fix | User |
+| OPEN-Q36 | ~~Roles~~ **Answered 2026-10-19: every organisation member may approve for now** (revisit with real auth, OPEN-Q32). Original: Roles inside an organisation: may every member approve drafts, or only designated approvers? No roles exist yet | Authorization | User |
 
 ---
 
@@ -680,9 +915,71 @@ Status: **[NOT IMPLEMENTED]** — targets are proposed and need numeric confirma
 | Traceability to source | every draft has `source` + corrections | tests "traceability" | Implemented & tested |
 | Recovery from extraction / validation / storage failures | failure-injection tests | tests "extraction failures", "storage and database failures" | Implemented & tested |
 
+**Eval run 2026-10-18 (v0.7, `npm run eval`):**
+| Provider | s01 | s02 | s03 | s04 | s05 | Totals |
+|---|---|---|---|---|---|---|
+| `synthetic` (answer keys) | 1/1 stores, 4/4 rows | 3/3, 6/6 | 2/2, 4/4 | 2/2, 3/3 | 1/1, 2/2 | 100% retailers, rows, grouping; 0 wrong-store; 100% qty/unit/rate/scheme |
+| `fixture` (ignores document) | 0/1, 2/4, 2 wrong-store | 0/3, 1/6 | 0/2, 0/4 | 0/2, 0/3 | 0/1, 1/2, 1 wrong-store | 0% retailers, 21.1% rows, 0% grouping, 3 wrong-store |
+| `disabled` | error | error | error | error | error | 5 errors (expected) |
+| `claude` | refused without `--allow-paid` | | | | | not run |
+
+**What the eval measures:** for each synthetic slip, whether each expected store is found (exact name after normalisation), whether each expected product row is found, whether it sits under the right store (or correctly unassigned), wrong-store placements, and per-field agreement for quantity, unit, rate and discount/scheme — using the same normalisation as the app (Devanagari digits, unit synonyms, case/punctuation).
+**What it does not measure:** real handwriting or real layouts (the slips are font-rendered and clean); accuracy of any AI model (no model has been run — the 100% only proves the harness and the answer keys agree); fuzzy/near-miss names (a one-letter difference counts as wrong, no partial credit); the delivery/instructions field; extra notes; latency and cost; how much the employee's review effort is reduced; behaviour on large or multi-page documents; statistical confidence (5 slips is a smoke test, not a benchmark).
+
 Synthetic set (`eval/synthetic/cases.json`, images via `npm run synthetic:render`, macOS only): s01 single store clean · s02 three stores · s03 row not attributable to a store · s04 illegible quantity, missing unit, N/A scheme, rates · s05 Devanagari store name and digits. All store names fictional. Baselines on 2026-10-18: `synthetic` provider 100% (harness check only); `fixture` provider (ignores the document) 0% grouping, 3 wrong-store rows — confirms the scorer detects errors. **Real accuracy requires an approved provider (D-014) and `--allow-paid`; the eval script refuses paid providers otherwise.**
 
-### J.1.1 Workflow 1 automated tests (41 passing on 2026-10-18; first 27 listed below, additions in §J.0)
+### J.0.1 Offline vs real evaluation results (v0.9)
+`npm run eval` writes to **`eval/results/offline/`** when no AI read the images (`synthetic`, `fixture`, `disabled`) and to **`eval/results/real/`** when a real model did. Each file records `kind`, provider, model, `syntheticOnly: true`, per-slip scores, errors and token usage. Earlier result files (all offline) were moved into `offline/`. `--case <id>` limits a run to one slip. Real runs print token totals and a **conservative** paid-tier cost estimate (input × input price + (output + thinking) × output price; may double-count if Google's output count already includes thinking — check against AI Studio Dashboard → Usage).
+
+### J.0.2 Controlled Gemini test plan — AWAITING APPROVAL (no call made)
+| Item | Plan |
+|---|---|
+| Command | `npm run eval -- --provider gemini --allow-paid --case s02-three-stores` (exactly **1 request**) |
+| Model | `gemini-3.8-flash` (stable; image + PDF input; structured outputs supported — model page, 2026-10-19) |
+| Charge | **Unknown until the user confirms the billing tier (OPEN-Q27).** Free tier: $0 but Google may use the content and humans may review it (acceptable only because the slip is fictional). Paid tier: list price $0.75 / $3.75 per 1M input / output tokens (incl. thinking) until 31 Dec 2026 → estimated ≈ $0.01–0.03, hard upper bound ≈ $0.06 (2.6k input + ≤16k output). |
+| Document sent | `eval/synthetic/images/s02-three-stores.png` (1110×876 px, ~1.0 MB, SHA-256 prefix c936052c…): a generated, fictional slip with 3 fictional stores (Annapurna Stores, Raju General Store, New Bharat Kirana), 6 product rows using real FMCG brand names, salesman "A. Kumar (test)", date 17/10/2026 |
+| Data transmitted to Google | that PNG (base64), the shared extraction instructions (~2.3k chars), the user prompt, the JSON response schema, model id and generation settings, `store: false`; the API key in the `x-goog-api-key` header; normal request metadata (IP address, SDK version). **Nothing else**: no `.data/` uploads, no repo files, no real retailer data. |
+| Expected output | 3 retailer groups in order with 2 / 3 / 1 rows; quantities 4, 2, 24, 1, 3, 5; units pkt, cs, pcs, box, box, bag; rates 135, 48, 245 present, others missing; schemes "1+1 free" and "5%"; instructions "Deliver before 10 am" and "Collect old crates" |
+| Success criteria | Hard: valid schema output; 3/3 retailers; 6/6 rows; **0 wrong-store rows**; no invented values (missing stays missing). Soft: quantity and unit 100%, rate and scheme ≥ 5/6. Any failure is recorded in §H, not hidden. |
+| If it fails | Error is shown and saved in `eval/results/real/`; the app is unaffected (provider stays `synthetic`/`disabled`); manual entry always works. |
+| After | Report results and tokens; ask before running the other 4 slips; ask separately before ever setting `EXTRACTION_PROVIDER=gemini`. |
+
+### J.0.3 Backend-phase tests (v1.0, 2026-10-19; all offline with mocks/fakes)
+| Required scenario | Where |
+|---|---|
+| Valid voice commands (spoken example → exact structured action → proposal → confirm) and typed commands | `backend.test.ts` "valid voice command…" |
+| Ambiguous retailer / product, product at several retailers, unknown names, unsupported sentences | `backend.test.ts` "ambiguity → clarification" |
+| Invalid quantities (negative, zero, text, too large), unknown unit by voice, blanking required fields | `backend.test.ts` "validation of values and fields" |
+| Disallowed fields, extra keys, financial/finalising actions | same |
+| Wrong order: proposal via another document, foreign ids, stale proposal, after approval, expiry | `backend.test.ts` "targeting the wrong order" |
+| Duplicate requests: racing confirmations, retried edits (`requestId`), retried transcription (no second provider call) | `backend.test.ts` "duplicate requests and retries" |
+| Unauthorized access across organisations (12 operations) and per-org duplicates | `backend.test.ts` "authorization…"; auth guard in `http.test.ts` |
+| Gnani failures (401/403/429/400/5xx/network/empty/invalid body), request shape, key redaction | `voice/voice.test.ts` |
+| Speech errors at service level, WebM/unknown audio, unsupported language | `backend.test.ts` "speech and extraction failures" |
+| Gemini extraction failure → audit event, no extraction record, manual entry | same + `gemini.test.ts` |
+| Gemini command interpreter (fake client): mapping, unsupported, invalid output, API errors, names-only prompt | `voice/voice.test.ts` |
+| Separate drafts per retailer after voice changes; empty retailer blocks approval | `backend.test.ts` "separate drafts…" |
+| Audit trail completeness, immutable extraction record, rollback (revert) and refused reverts, order audit | same |
+| Response envelope, error mapping without internals | `http.test.ts` |
+
+### J.0.4 Browser verification of confirmations (2026-10-19, built-in browser, dev server, synthetic slips; data checked through the API after each step)
+| # | Flow (real clicks / keys) | Expected | Observed |
+|---|---|---|---|
+| 1 | Delete line → dialog → mouse **Cancel** | No data change | Dialog: "Delete the line "Vim Bar 150g" for Shree Ganesh Kirana? It will be removed from this order."; revision and all 4 lines identical; audit `proposal_created`, `proposal_rejected` |
+| 2 | Keyboard: focus Delete, Enter → dialog (focus on Cancel) → **Escape** | No data change; focus back on Delete | As expected |
+| 3 | Delete line → mouse **Delete line** | Only that line removed | Revision 1→2; only "Vim Bar 150g" removed; other 3 lines identical; audit `delete_row` (target row); focus to review heading |
+| 4 | Retailer dropdown → Unassigned → Tab to **Move line**, Enter | Only that line moved | Revision 2→3; only "Tata Salt 1kg" moved to Unassigned (qty/unit unchanged); approval blocked by `UNASSIGNED_ROWS`; audit `move_row` |
+| 5 | Assistant **Cancel** → dialog → mouse **Keep upload** | Nothing changes; nothing sent | Status, revision, review data, file, extraction record, audit count all unchanged (no request sent); focus back on Cancel |
+| 6 | Assistant **Cancel** → mouse **Cancel upload** | Soft cancel (D-027) | Status `in_review`→`cancelled`; revision unchanged; review data, file (hash verified) and extraction record kept; no orders; exactly one audit event `cancelled` (actor dev-user, manual); UI shows "Cancelled" and hides editing |
+| 7 | After cancel: edit, command, approve (API) | Refused | All 409 `INVALID_STATE` |
+| 7b | After cancel: repeat cancel — 2 sequential + 3 concurrent requests (v1.3, after P-026 fix) | Idempotent success, no change | All 200; `alreadyCancelled: true`; still exactly one `cancelled` audit event; revision and data unchanged |
+| 5b/6b | Re-run of Keep upload and Cancel upload on a fresh synthetic document after the P-026 change (real clicks) | As 5 and 6 | Keep: nothing changed, no request; Cancel: status `cancelled`, data/file/extraction kept, one audit event |
+| 8 | Re-upload the same file after cancel | Allowed (dialog promise) | New document created |
+| 9 | Earlier native-dialog run (before D-026), Escape and Enter | — | Both resolved as Cancel (no data change); OK could not be exercised → replaced (P-025) |
+
+**Limitations:** buttons were reached by coordinates/keyboard in the built-in browser (not a scripted end-to-end suite — no Playwright yet); one screenshot did not show the dimmed backdrop although its computed style and click-blocking were verified (later screenshots show it); only Chromium-based browser tested.
+
+### J.1.1 Workflow 1 automated tests (47 passing on 2026-10-18 incl. 6 UI regression tests; first 27 listed below, additions in §J.0)
 | Required scenario (brief §7.8) | Tests |
 |---|---|
 | Incomplete documents | missing quantity / unit and unclear product block; missing optional rate/discount allowed, unclear ones block; empty document → NO_CONTENT; "present" but empty or unparseable values downgraded to missing/unclear |
@@ -725,3 +1022,11 @@ Manual browser verification (demo data): upload → review → inline validation
 | 2026-10-18 | v0.5: Extraction provider now defaults to `disabled` (D-017, P-007 resolved, 2 new tests, 29 total). OPEN-Q23 (repo privacy) and OPEN-Q25 answered. Provider choice (D-014) still pending. | Claude Code |
 | 2026-10-18 | Repo made private and `main` pushed to GitHub (OPEN-Q23 resolved). | Claude Code |
 | 2026-10-18 | v0.6: First Use Case made primary scope (§A.0, D-018); gap analysis G1–G8 (§B.0.6); implemented draft traceability, metrics, stuck-extraction recovery, storage/DB failure tests, synthetic document set + provider, accuracy scorer (§J.0); fixed P-008, P-009, P-010; Diamond integration investigated (§E.8, no public docs). 41 tests, production build passing. | Claude Code |
+| 2026-10-18 | v0.7: Confirmed `7489acc` on GitHub and clean tree. Added 6 UI regression tests for quantity editing (P-009) with jsdom/Testing Library (47 tests). Recorded eval results and what eval does/doesn't measure (§J.0). Documented exact provider contract and missing configuration (§E.7.1), provider comparison with official pricing and privacy statements (§E.7.2), sanitized-slip procedure (§I.2); `eval/private/` git-ignored. Paid extraction still disabled. **Not committed** (user request). | Claude Code |
+| 2026-10-19 | v0.8: Gemini chosen (D-019, supersedes D-014). Prepared `GeminiExtractor` (server-only, `store:false`, inline input, schema-validated output, safe error mapping, key redaction) — never called. Shared prompt module. `.env.local` organised with `GEMINI_API_KEY`/`GEMINI_MODEL` placeholders (existing value preserved); `.env.example` updated; `npm run eval` loads `.env.local` and refuses `gemini` without `--allow-paid`. Documented env vars and secret handling (§E.11), Gemini capabilities/pricing/limits/terms (§E.7.3), P-011, OPEN-Q27. 69 tests; build passing; client bundles verified free of secrets. **Not committed.** | Claude Code |
+| 2026-10-19 | v0.9: Verified Gemini key configured safely (value never displayed), git protection, no conflicting env vars; key-format note. Re-verified gemini-3.8-flash capabilities and pricing (official docs). Adapter records token usage; eval separates `offline/` and `real/` results, adds `--case`, prints paid-tier cost estimate. Controlled test plan (§J.0.2) awaiting approval — **no Gemini call made**. 70 tests, build and offline eval passing. Not committed. | Claude Code |
+| 2026-10-19 | v1.0: Backend-first phase (D-020). Proposal §E.12 and implementation: org-scoped actor auth (dev, fail-closed), response envelope, separate extractions/auditEvents/proposals/transcriptions collections, shared action layer with preview/confirm/clarification and rollback, idempotent edits/confirm/transcribe, voice ports with Gnani STT (prepared) + mock, rule-based and Gemini (prepared) interpreters, 8 new endpoints (17 total). Gnani docs verified; open questions Q28–Q34; problems P-012–P-014. 145 tests, build, offline eval and live API smoke test passing; no external calls. Not committed. | Claude Code |
+| 2026-10-19 | v1.0 review: focused code review before commit. 17 routes verified authenticated and org-scoped; tests re-run with outbound network blocked (145 passed, 0 network attempts); build passing; no secrets or local artifacts in the diff. Findings recorded as unresolved P-015–P-021 (3 high, 2 medium, 2 low) and OPEN-Q35–Q36. No code changed by the review; temporary probe tests deleted. | Claude Code |
+| 2026-10-19 | v1.1: Fixed review findings P-015–P-021 and P-022 (found during the live check): conditional proposal confirm, shared value bounds, server-side confirmation for destructive manual edits (OPEN-Q35), unique document hash on insert, payload-bound idempotency keys, exact-state rollback, structural + proposal audit events, transcription dedupe, early size refusal, retention purge, per-user rate limits, 400 for malformed uploads. Every org member may approve (OPEN-Q36). 168 tests (network blocked, 0 attempts), build, offline eval, live API check passing. UI confirm dialog for destructive edits not clicked through in a browser. Not committed. | Claude Code |
+| 2026-10-19 | v1.2: Replaced native confirm dialogs with an accessible in-page confirmation using server-provided request wording (D-026); verified delete/move cancel and confirm, Keep upload and Cancel upload in the browser with data/audit checks (§J.0.4); documented soft-cancel behaviour (D-027); fixed page overflow (P-023) and focus loss (P-024); P-025 resolved; P-026 open (low). 180 tests (network blocked, 0 attempts), typecheck, build and offline eval passing. Not committed. | Claude Code |
+| 2026-10-19 | v1.3: P-026 resolved — repeated/concurrent Cancel upload is an idempotent success (`alreadyCancelled`), no duplicate audit event; D-027 updated; 4 regression tests; browser + API re-verification. 184 tests (network blocked), typecheck, build, eval passing. Not committed. | Claude Code |

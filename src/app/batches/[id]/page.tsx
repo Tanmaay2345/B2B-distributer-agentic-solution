@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { use, useCallback, useEffect, useState } from "react";
+import { use, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, STATUS_LABEL, api, postJson } from "@/components/api";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { AgentPanel, IssuesPanel, OrderForms, ReviewEditor } from "@/components/review";
 import type { Proposal } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
@@ -17,6 +18,19 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [correcting, setCorrecting] = useState(false);
+  /** A destructive edit waiting for the employee's decision in the in-page dialog. */
+  const [pending, setPending] = useState<Proposal | null>(null);
+  const [askCancelUpload, setAskCancelUpload] = useState(false);
+  /** Control that opened a confirmation, so keyboard focus can return to it afterwards. */
+  const trigger = useRef<HTMLElement | null>(null);
+  const dialogOpen = Boolean(pending) || askCancelUpload;
+  useEffect(() => {
+    if (dialogOpen || busy || !trigger.current) return;
+    const el = trigger.current;
+    trigger.current = null;
+    // If the control is gone (e.g. its line was deleted), continue from the review heading.
+    (document.contains(el) ? el : document.getElementById("review-h"))?.focus();
+  }, [dialogOpen, busy]);
 
   const load = useCallback(async () => {
     try {
@@ -58,18 +72,32 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
    * Field edits apply immediately. Destructive edits (delete/move line, remove retailer)
    * come back as a server-side proposal that must be confirmed (D-021, P-016).
    */
-  const runOp = (op: ReviewOp) =>
-    act(async () => {
+  const runOp = (op: ReviewOp) => {
+    trigger.current = document.activeElement as HTMLElement | null;
+    return act(async () => {
       const result = await postJson<BatchView | { status: "proposal_created"; proposal: Proposal }>(`${base}/edits`, {
         op,
         expectedRevision: view!.batch.revision,
       });
       if (!("status" in result && result.status === "proposal_created")) return result as BatchView;
-      const { proposal } = result;
-      const ok = window.confirm(`${proposal.preview.summary}\n\nThis removes or moves order data. Confirm this change?`);
-      const decision = await postJson<{ view: BatchView }>(`${base}/proposals/${proposal.id}/${ok ? "confirm" : "reject"}`, {});
-      return decision.view;
+      setPending(result.proposal); // nothing has changed yet; the in-page dialog asks first
+      return view!;
     }, true);
+  };
+
+  /** Applies (confirm) or discards (cancel) the pending proposal on the server. */
+  const decide = (confirmChange: boolean) => {
+    const proposal = pending;
+    if (!proposal) return;
+    return act(async () => {
+      try {
+        const decision = await postJson<{ view: BatchView }>(`${base}/proposals/${proposal.id}/${confirmChange ? "confirm" : "reject"}`, {});
+        return decision.view;
+      } finally {
+        setPending(null);
+      }
+    });
+  };
 
   if (!view) {
     return error ? <div className="banner error" role="alert">{error}</div> : <p className="muted">Loading…</p>;
@@ -80,6 +108,26 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
 
   return (
     <>
+      {pending && (
+        <ConfirmDialog
+          question={pending.preview.question}
+          details={pending.reasons}
+          confirmLabel={pending.preview.confirmLabel}
+          busy={busy}
+          onConfirm={() => decide(true)}
+          onCancel={() => decide(false)}
+        />
+      )}
+      {askCancelUpload && (
+        <ConfirmDialog
+          question="Cancel this upload? Nothing will be populated and this document can no longer be reviewed. You can upload it again later."
+          confirmLabel="Cancel upload"
+          cancelLabel="Keep upload"
+          busy={busy}
+          onConfirm={() => act(() => postJson<BatchView>(`${base}/cancel`, {})).finally(() => setAskCancelUpload(false))}
+          onCancel={() => setAskCancelUpload(false)}
+        />
+      )}
       <p className="small"><Link href="/">← All documents</Link></p>
       <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
         <h1 style={{ fontSize: 18, margin: 0 }}>{batch.document.originalName}</h1>
@@ -130,7 +178,7 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
                 <button className="btn" disabled={busy} onClick={() => act(() => postJson<BatchView>(`${base}/manual`, {}))}>
                   Enter manually instead
                 </button>
-                <button className="btn danger" disabled={busy} onClick={() => confirm("Cancel this upload?") && act(() => postJson<BatchView>(`${base}/cancel`, {}))}>
+                <button className="btn danger" disabled={busy} onClick={(e) => { trigger.current = e.currentTarget; setAskCancelUpload(true); }}>
                   Cancel upload
                 </button>
               </div>
@@ -150,9 +198,10 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
                   setCorrecting(true);
                   document.getElementById("issues-h")?.scrollIntoView({ behavior: "smooth" });
                 }}
-                onCancel={() =>
-                  confirm("Cancel this upload? Nothing will be populated.") && act(() => postJson<BatchView>(`${base}/cancel`, {}))
-                }
+                onCancel={() => {
+                  trigger.current = document.activeElement as HTMLElement | null;
+                  setAskCancelUpload(true);
+                }}
               />
               <IssuesPanel issues={issues} />
               {batch.review.documentNotes.length > 0 && (
@@ -162,7 +211,7 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
                 </div>
               )}
               <section className="panel" aria-labelledby="review-h">
-                <h2 id="review-h">Review extracted information</h2>
+                <h2 id="review-h" tabIndex={-1}>Review extracted information</h2>
                 <p className="small muted">
                   Click a value to correct it. <span className="tag ai">AI</span> = read from the document,{" "}
                   <span className="tag manual">EDITED</span> = set by you, <span className="tag unclear">UNCLEAR</span> = could not be read

@@ -16,7 +16,7 @@ import {
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import type { ProposedAction } from "@/domain/orders";
-import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, type AnyOp, type ReviewOp } from "@/domain/review";
+import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
 import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft } from "@/domain/types";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { ExtractionError, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor } from "./ports";
@@ -402,6 +402,7 @@ export class BatchService {
       ops: [op],
       preview: {
         summary: dry.summary,
+        ...describeConfirmation(batch.review, op),
         changes: dry.structural
           ? [{ target: { kind: dry.structural.kind, id: dry.structural.id }, label: dry.summary, before: JSON.stringify(dry.structural.before), after: JSON.stringify(dry.structural.after) }]
           : [],
@@ -543,7 +544,11 @@ export class BatchService {
     return {
       kind: "plan" as const,
       ops: [op],
-      preview: { summary: `Revert: ${event.summary}`, changes: [{ target, label: `${target.field} (revert)`, before: after, after: before }] },
+      preview: {
+        summary: `Revert: ${event.summary}`,
+        ...describeConfirmation(review, op),
+        changes: [{ target, label: `${target.field} (revert)`, before: after, after: before }],
+      },
       requiresConfirmation: true,
       reasons: [] as string[],
     };
