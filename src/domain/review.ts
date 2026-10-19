@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { emptyField, numberField, snapshot, textField, unitField, withOriginal } from "./fields";
-import { PRESENCE_STATES, type EditLogEntry, type Field, type Presence, type ProductRow, type ReviewState } from "./types";
+import { PRESENCE_STATES, type EditLogEntry, type Field, type FieldSnapshot, type GroupFieldKey, type Presence, type ProductRow, type ReviewState, type RowFieldKey } from "./types";
+
+/** Hard limits for every change path (manual, voice, actions, restore) — P-016. */
+export const MAX_QUANTITY = 100_000;
+export const MAX_RATE = 10_000_000;
 
 /**
  * Corrections the accountant (and, later, a voice/chat agent) can make during
@@ -22,7 +26,12 @@ export const ReviewOpSchema = z.discriminatedUnion("op", [
     value: z.string().nullable(),
   }),
   z.object({ op: z.literal("move_row"), rowId: z.string(), toGroupId: z.string().nullable() }),
-  z.object({ op: z.literal("add_row"), groupId: z.string().nullable() }),
+  z.object({
+    op: z.literal("add_row"),
+    groupId: z.string().nullable(),
+    /** Optional initial values (used by "add line" actions); otherwise the row starts empty. */
+    values: z.object({ productName: z.string().min(1), quantity: z.string().min(1), unit: z.string().min(1) }).strict().optional(),
+  }),
   z.object({ op: z.literal("delete_row"), rowId: z.string() }),
   z.object({ op: z.literal("add_group") }),
   z.object({ op: z.literal("delete_group"), groupId: z.string() }),
@@ -30,7 +39,46 @@ export const ReviewOpSchema = z.discriminatedUnion("op", [
 
 export type ReviewOp = z.infer<typeof ReviewOpSchema>;
 
+/** Ops that remove or move order data: never applied directly, only through a confirmed proposal (OPEN-Q35, decided 2026-10-19). */
+export const DESTRUCTIVE_OPS = new Set<ReviewOp["op"]>(["delete_row", "move_row", "delete_group"]);
+
+/**
+ * INTERNAL op used only by rollback: restores a field to an exact earlier snapshot
+ * (status, value and raw reading). Deliberately not part of ReviewOpSchema, so the
+ * public API cannot set arbitrary raw text or statuses (P-019).
+ */
+export type RestoreOp =
+  | { op: "restore_field"; target: "row"; id: string; field: RowFieldKey; snapshot: FieldSnapshot }
+  | { op: "restore_field"; target: "group"; id: string; field: GroupFieldKey; snapshot: FieldSnapshot };
+
+export type AnyOp = ReviewOp | RestoreOp;
+
+/** Non-field changes (add/move/remove) described for the audit trail (P-020). */
+export interface StructuralChange {
+  kind: "row" | "group";
+  id: string;
+  before: unknown;
+  after: unknown;
+}
+
 export class ReviewOpError extends Error {}
+
+/** Rejects quantities/rates outside the allowed range. */
+function checkBounds(field: RowFieldKey, f: Field<string | number>) {
+  if (field !== "quantity" && field !== "rate") return;
+  if (f.status !== "present" || typeof f.value !== "number") return;
+  const label = field === "quantity" ? "Quantity" : "Selling rate";
+  if (f.value <= 0) throw new ReviewOpError(`${label} must be greater than zero.`);
+  if (field === "quantity" && f.value > MAX_QUANTITY) throw new ReviewOpError(`Quantity ${f.value} is above the allowed maximum of ${MAX_QUANTITY}.`);
+  if (field === "rate" && f.value > MAX_RATE) throw new ReviewOpError(`Selling rate ${f.value} is above the allowed maximum.`);
+}
+
+const rowSummary = (r: ProductRow) => ({
+  product: r.productName.value ?? r.productName.raw,
+  quantity: r.quantity.value,
+  unit: r.unit.value,
+  groupId: r.groupId,
+});
 
 const FIELD_LABELS: Record<string, string> = {
   retailerName: "retailer name",
@@ -50,10 +98,37 @@ function describeValue(status: Presence, value: string | null): string {
 /** Applies one correction. Pure: returns a new state plus a summary and structured change for the audit log. */
 export function applyReviewOp(
   state: ReviewState,
-  op: ReviewOp,
+  op: AnyOp,
   newId: () => string,
-): { state: ReviewState; summary: string; change?: EditLogEntry["change"] } {
+): { state: ReviewState; summary: string; change?: EditLogEntry["change"]; structural?: StructuralChange } {
   switch (op.op) {
+    case "restore_field": {
+      const holder = op.target === "row" ? state.rows.find((r) => r.id === op.id) : state.groups.find((g) => g.id === op.id);
+      if (!holder) throw new ReviewOpError(op.target === "row" ? "Product row not found." : "Retailer not found.");
+      const previous = (holder as unknown as Record<string, Field<string | number>>)[op.field];
+      const snap = op.snapshot;
+      let value: string | number | null = null;
+      if (snap.status === "present") {
+        if (snap.value === null) throw new ReviewOpError("Cannot restore an empty value.");
+        value = op.field === "quantity" || op.field === "rate" ? Number(snap.value) : snap.value;
+        if (typeof value === "number" && !Number.isFinite(value)) throw new ReviewOpError("Cannot restore an invalid number.");
+      }
+      // Restoring the very first AI reading puts the field back to its extracted state.
+      const isOriginal = Boolean(previous.original) && JSON.stringify(previous.original) === JSON.stringify(snap);
+      const restored: Field<string | number> = isOriginal
+        ? { status: snap.status, value, raw: snap.raw, source: "extracted" }
+        : { status: snap.status, value, raw: snap.raw, source: "manual", original: previous.original ?? (previous.source === "extracted" ? snapshot(previous) : null) };
+      if (op.target === "row") checkBounds(op.field, restored);
+      const next =
+        op.target === "row"
+          ? { ...state, rows: state.rows.map((r) => (r.id === op.id ? { ...r, [op.field]: restored } : r)) }
+          : { ...state, groups: state.groups.map((g) => (g.id === op.id ? { ...g, [op.field]: restored } : g)) };
+      return {
+        state: next,
+        summary: `Restored ${FIELD_LABELS[op.field]} to ${describeValue(snap.status, snap.value)}${snap.status === "unclear" && snap.raw ? ` (read as "${snap.raw}")` : ""}`,
+        change: { targetId: op.id, field: op.field, before: snapshot(previous), after: snapshot(restored) },
+      };
+    }
     case "set_group_field": {
       const group = state.groups.find((g) => g.id === op.groupId);
       if (!group) throw new ReviewOpError("Retailer not found.");
@@ -87,6 +162,7 @@ export function applyReviewOp(
       } else {
         next = textField(op.status, op.value, keepRaw, "manual");
       }
+      checkBounds(op.field, next);
       const traced = withOriginal<string | number>(previous, next);
       return {
         state: { ...state, rows: state.rows.map((r) => (r.id === row.id ? { ...r, [op.field]: traced } : r)) },
@@ -101,25 +177,40 @@ export function applyReviewOp(
         throw new ReviewOpError("Target retailer not found.");
       }
       const target = state.groups.find((g) => g.id === op.toGroupId);
+      const from = state.groups.find((g) => g.id === row.groupId);
       return {
         state: { ...state, rows: state.rows.map((r) => (r.id === row.id ? { ...r, groupId: op.toGroupId } : r)) },
         summary: `Moved ${row.productName.value ? `"${row.productName.value}"` : "row"} to ${target?.retailerName.value ? `"${target.retailerName.value}"` : op.toGroupId === null ? "unassigned" : "another retailer"}`,
+        structural: {
+          kind: "row",
+          id: row.id,
+          before: { groupId: row.groupId, retailer: from?.retailerName.value ?? null },
+          after: { groupId: op.toGroupId, retailer: target?.retailerName.value ?? null },
+        },
       };
     }
     case "add_row": {
       if (op.groupId !== null && !state.groups.some((g) => g.id === op.groupId)) {
         throw new ReviewOpError("Retailer not found.");
       }
+      const v = op.values;
+      const quantity = v ? numberField("present", v.quantity, v.quantity, "manual") : emptyField<number>();
+      if (v && quantity.status !== "present") throw new ReviewOpError("Enter quantity as a plain number, e.g. 12.");
+      checkBounds("quantity", quantity);
       const row: ProductRow = {
         id: newId(),
         groupId: op.groupId,
-        productName: emptyField(),
-        quantity: emptyField(),
-        unit: emptyField(),
+        productName: v ? textField("present", v.productName, v.productName, "manual") : emptyField(),
+        quantity,
+        unit: v ? unitField("present", v.unit, v.unit, "manual") : emptyField(),
         rate: emptyField(),
         discountOrScheme: emptyField(),
       };
-      return { state: { ...state, rows: [...state.rows, row] }, summary: "Added an empty product row" };
+      return {
+        state: { ...state, rows: [...state.rows, row] },
+        summary: v ? `Added "${row.productName.value}" × ${row.quantity.value} ${row.unit.value}` : "Added an empty product row",
+        structural: { kind: "row", id: row.id, before: null, after: rowSummary(row) },
+      };
     }
     case "delete_row": {
       const row = state.rows.find((r) => r.id === op.rowId);
@@ -127,11 +218,12 @@ export function applyReviewOp(
       return {
         state: { ...state, rows: state.rows.filter((r) => r.id !== row.id) },
         summary: `Deleted ${row.productName.value ? `"${row.productName.value}"` : "a row"}`,
+        structural: { kind: "row", id: row.id, before: rowSummary(row), after: null },
       };
     }
     case "add_group": {
       const group = { id: newId(), retailerName: emptyField<string>(), deliveryOrInstructions: emptyField<string>("not_applicable") };
-      return { state: { ...state, groups: [...state.groups, group] }, summary: "Added a retailer" };
+      return { state: { ...state, groups: [...state.groups, group] }, summary: "Added a retailer", structural: { kind: "group", id: group.id, before: null, after: { retailer: null } } };
     }
     case "delete_group": {
       const group = state.groups.find((g) => g.id === op.groupId);
@@ -144,6 +236,12 @@ export function applyReviewOp(
           rows: state.rows.map((r) => (r.groupId === group.id ? { ...r, groupId: null } : r)),
         },
         summary: `Removed retailer ${group.retailerName.value ? `"${group.retailerName.value}"` : ""}; its rows are now unassigned`.trim(),
+        structural: {
+          kind: "group",
+          id: group.id,
+          before: { retailer: group.retailerName.value, rowIds: state.rows.filter((r) => r.groupId === group.id).map((r) => r.id) },
+          after: null,
+        },
       };
     }
   }

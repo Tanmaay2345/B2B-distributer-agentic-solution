@@ -5,6 +5,10 @@ import { DisabledExtractor } from "./extractors/disabled";
 import { FixtureExtractor } from "./extractors/fixture";
 import { GeminiExtractor } from "./extractors/gemini";
 import { SyntheticExtractor } from "./extractors/synthetic";
+import { GeminiCommandInterpreter } from "./voice/gemini-interpreter";
+import { GnaniSpeechToText } from "./voice/gnani";
+import { DisabledSpeechToText, MockSpeechToText, RuleBasedInterpreter } from "./voice/offline";
+import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type SpeechToText } from "./voice/ports";
 import type { Extractor } from "./ports";
 import { BatchService } from "./service";
 
@@ -22,6 +26,27 @@ export function createExtractor(provider = process.env.EXTRACTION_PROVIDER || "d
   throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "disabled", "fixture", "synthetic", "gemini" or "claude")`);
 }
 
+/** Speech-to-text provider. Default "disabled"; Gnani requires explicit opt-in (paid, external). */
+export function createSpeech(provider = process.env.SPEECH_PROVIDER || "disabled"): SpeechToText {
+  if (provider === "disabled") return new DisabledSpeechToText();
+  if (provider === "mock") return new MockSpeechToText({}, { echo: true });
+  if (provider === "gnani") return new GnaniSpeechToText({ apiKey: process.env.GNANI_API_KEY });
+  throw new Error(`Unknown SPEECH_PROVIDER "${provider}" (expected "disabled", "mock" or "gnani")`);
+}
+
+/** Command interpreter. Default "rules" (offline, deterministic); Gemini requires explicit opt-in. */
+export function createInterpreter(provider = process.env.COMMAND_INTERPRETER || "rules"): CommandInterpreter {
+  if (provider === "rules") return new RuleBasedInterpreter();
+  if (provider === "gemini") return new GeminiCommandInterpreter({ apiKey: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL });
+  throw new Error(`Unknown COMMAND_INTERPRETER "${provider}" (expected "rules" or "gemini")`);
+}
+
+function speechLanguage(): SpeechLanguage {
+  const v = process.env.SPEECH_LANGUAGE || "en-IN";
+  if (!(SPEECH_LANGUAGES as readonly string[]).includes(v)) throw new Error(`Unsupported SPEECH_LANGUAGE "${v}"`);
+  return v as SpeechLanguage;
+}
+
 const globalForService = globalThis as unknown as { batchService?: BatchService };
 
 /** One service per server process (survives dev hot reloads). */
@@ -32,6 +57,9 @@ export function getService(): BatchService {
       storage: new LocalDocumentStorage(path.join(dataDir, "documents")),
       repo: new JsonFileRepository(path.join(dataDir, "db.json")),
       extractor: createExtractor(),
+      speech: createSpeech(),
+      interpreter: createInterpreter(),
+      defaultLanguage: speechLanguage(),
     });
   }
   return globalForService.batchService;

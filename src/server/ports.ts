@@ -1,27 +1,67 @@
-import type { ExtractionOutput } from "@/domain/extraction";
-import type { AllowedMimeType, Batch, OrderDraft } from "@/domain/types";
+import type { ExtractionOutput, ExtractionRecord } from "@/domain/extraction";
+import type { Proposal, Transcription } from "@/domain/actions";
+import type { AllowedMimeType, AuditEvent, Batch, OrderDraft } from "@/domain/types";
 
 /** Private document storage (D-012). Implementations must never expose files publicly. */
 export interface DocumentStorage {
   put(key: string, bytes: Uint8Array): Promise<void>;
   get(key: string): Promise<Uint8Array>;
+  /** Removes a stored file (used only to clean up an upload that was refused as a duplicate). */
+  delete(key: string): Promise<void>;
 }
 
 /** The fields that identify one stored version of a batch. */
 export type BatchVersion = Pick<Batch, "revision" | "status" | "updatedAt">;
 
-/** Persistence for batches and orders. */
+/** Records written in the same atomic step as a batch change. */
+export interface BatchWriteExtras {
+  orders?: OrderDraft[];
+  events?: AuditEvent[];
+  extraction?: ExtractionRecord;
+  proposal?: Proposal;
+  /**
+   * When set, the whole write is refused unless the stored proposal still has this
+   * status — so a proposal rejected in the meantime can never be applied (P-015).
+   */
+  proposalExpectedStatus?: Proposal["status"];
+}
+
+/**
+ * Persistence. Collections are logically separate (D-025): batches (document +
+ * review state), extractions (immutable provider output), orders, auditEvents
+ * (append-only), proposals, transcriptions. Every record carries an orgId; the
+ * service enforces organisation scoping.
+ */
 export interface BatchRepository {
   getBatch(id: string): Promise<Batch | null>;
-  listBatches(): Promise<Batch[]>;
-  findActiveBySha256(sha256: string): Promise<Batch | null>;
+  listBatches(orgId: string): Promise<Batch[]>;
+  findActiveBySha256(sha256: string, orgId: string): Promise<Batch | null>;
   /**
    * Saves a batch only if its stored revision/status/updatedAt still match `expected`
-   * (optimistic concurrency). Returns false on conflict. `orders`, when given, are
-   * written in the same atomic step so a batch is never "populated" without its orders.
+   * (optimistic concurrency). Returns false on conflict. `extras` are written in the
+   * same atomic step, so a batch change and its audit events can never diverge.
+   * Inserting a new batch (`expected === null`) is refused when an active batch of the
+   * same organisation already has the same document hash (unique constraint, P-017).
    */
-  saveBatch(batch: Batch, expected: BatchVersion | null, orders?: OrderDraft[]): Promise<boolean>;
+  saveBatch(batch: Batch, expected: BatchVersion | null, extras?: BatchWriteExtras): Promise<boolean>;
   getOrders(ids: string[]): Promise<OrderDraft[]>;
+  getOrder(id: string): Promise<OrderDraft | null>;
+  getExtraction(batchId: string): Promise<ExtractionRecord | null>;
+  listAuditEvents(filter: { batchId?: string; entityId?: string }): Promise<AuditEvent[]>;
+  findAuditEventByRequestId(batchId: string, requestId: string): Promise<AuditEvent | null>;
+  appendAuditEvents(events: AuditEvent[]): Promise<void>;
+  getProposal(id: string): Promise<Proposal | null>;
+  findProposalByRequestId(batchId: string, requestId: string): Promise<Proposal | null>;
+  /**
+   * Inserts or updates a proposal; with `expectedStatus`, updates only if the stored status
+   * still matches. `events` are appended in the same atomic step.
+   */
+  saveProposal(proposal: Proposal, expectedStatus?: Proposal["status"], events?: AuditEvent[]): Promise<boolean>;
+  /** Retention: deletes transcriptions and non-pending (or long-expired) proposals created before `before`. */
+  purge(before: string): Promise<{ proposals: number; transcriptions: number }>;
+  getTranscription(id: string): Promise<Transcription | null>;
+  findTranscriptionByRequestId(orgId: string, requestId: string): Promise<Transcription | null>;
+  saveTranscription(t: Transcription): Promise<void>;
 }
 
 export interface ExtractorInput {

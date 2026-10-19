@@ -1,0 +1,65 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { DEV_ACTOR, getActor } from "./auth";
+import { errorResponse, handle } from "./http";
+import { ServiceError } from "./service";
+
+afterEach(() => vi.unstubAllEnvs());
+
+const req = (headers: Record<string, string> = {}) => new Request("http://localhost/api/x", { headers });
+
+describe("response envelope (frontend contract)", () => {
+  it("wraps success as { ok: true, data }", async () => {
+    const res = await handle(async () => ({ status: "clarification_required", candidates: [] }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, data: { status: "clarification_required", candidates: [] } });
+  });
+
+  it("returns machine-readable errors with field errors and details separated", async () => {
+    const res = errorResponse(new ServiceError("VALIDATION_FAILED", "Not permitted.", { fieldErrors: { field: "bad" }, reason: "x" }));
+    expect(res.status).toBe(422);
+    expect(await res.json()).toEqual({ ok: false, error: { code: "VALIDATION_FAILED", message: "Not permitted.", details: { reason: "x" }, fieldErrors: { field: "bad" } } });
+  });
+
+  it("maps zod and JSON errors to BAD_REQUEST and hides unexpected internals", async () => {
+    const zodErr = z.object({ a: z.number() }).safeParse({ a: "x" }).error!;
+    expect((await errorResponse(zodErr).json()).error.code).toBe("BAD_REQUEST");
+    expect((await errorResponse(new SyntaxError("Unexpected token")).json()).error.code).toBe("BAD_REQUEST");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const res = errorResponse(new Error("db password=hunter2 at /etc/secret"));
+    expect(res.status).toBe(500);
+    expect(JSON.stringify(await res.json())).not.toMatch(/hunter2|secret/);
+    log.mockRestore();
+  });
+});
+
+describe("request parsing", () => {
+  it("maps a malformed multipart body to BAD_REQUEST instead of a server error", async () => {
+    const { readForm } = await import("./http");
+    const bad = new Request("http://x/api", { method: "POST", headers: { "content-type": "multipart/form-data; boundary=zz" }, body: "garbage" });
+    const res = await handle(() => readForm(bad));
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.code).toBe("BAD_REQUEST");
+  });
+});
+
+describe("authentication guard", () => {
+  it("uses the dev identity in development and accepts dev impersonation headers", () => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("AUTH_MODE", "");
+    expect(getActor(req())).toEqual(DEV_ACTOR);
+    expect(getActor(req({ "x-dev-user-id": "u2", "x-dev-org-id": "org-b" }))).toEqual({ userId: "u2", orgId: "org-b" });
+  });
+
+  it("fails closed in production when no auth provider is configured", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("AUTH_MODE", "");
+    expect(() => getActor(req())).toThrow(ServiceError);
+    expect(() => getActor(req({ "x-dev-org-id": "org-a" }))).toThrow(/Sign-in is required/);
+  });
+
+  it("rejects malformed identity headers", () => {
+    vi.stubEnv("AUTH_MODE", "dev");
+    expect(() => getActor(req({ "x-dev-org-id": "org-a'; DROP TABLE" }))).toThrow(/Invalid/);
+  });
+});

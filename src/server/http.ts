@@ -2,32 +2,90 @@ import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { ServiceError, type ServiceErrorCode } from "./service";
 
+/**
+ * One response shape for every JSON endpoint (frontend readiness, D-024):
+ *   success → { ok: true, data }
+ *   failure → { ok: false, error: { code, message, details?, fieldErrors? } }
+ * "Clarification required" is a successful response whose data.status says so.
+ */
 const STATUS: Record<ServiceErrorCode, number> = {
+  UNAUTHENTICATED: 401,
   NOT_FOUND: 404,
   EMPTY_FILE: 400,
   UNSUPPORTED_TYPE: 415,
+  UNSUPPORTED_AUDIO: 415,
   FILE_TOO_LARGE: 413,
   DUPLICATE_DOCUMENT: 409,
   CONFLICT: 409,
   INVALID_EDIT: 400,
+  VALIDATION_FAILED: 422,
   INVALID_STATE: 409,
   STALE_REVISION: 409,
+  STALE_PROPOSAL: 409,
+  PROPOSAL_CLOSED: 409,
+  REVERT_NOT_POSSIBLE: 409,
   BLOCKING_ISSUES: 422,
   ALREADY_POPULATED: 409,
+  FEATURE_DISABLED: 503,
+  SPEECH_FAILED: 502,
+  INTERPRETER_FAILED: 502,
+  CONFIRMATION_REQUIRED: 409,
+  IDEMPOTENCY_KEY_REUSED: 409,
+  RATE_LIMITED: 429,
+  BAD_REQUEST: 400,
 };
 
-/** Maps domain/service errors to JSON responses; unexpected errors become a generic 500. */
+/** Parses a multipart body; a malformed body is a client error (400), not a server error. */
+export async function readForm(request: Request): Promise<FormData> {
+  try {
+    return await request.formData();
+  } catch {
+    throw new ServiceError("BAD_REQUEST", "The upload could not be read. Send multipart/form-data.");
+  }
+}
+
+/**
+ * Refuses oversized uploads from the Content-Length header before the body is read
+ * into memory (P-021). Bodies without the header are still checked after parsing.
+ */
+export function assertBodySize(request: Request, maxBytes: number): void {
+  const declared = Number(request.headers.get("content-length") ?? "");
+  // Multipart framing adds a little overhead on top of the file itself.
+  if (Number.isFinite(declared) && declared > maxBytes + 64 * 1024) {
+    throw new ServiceError("FILE_TOO_LARGE", "The upload is too large.");
+  }
+}
+
+export function ok(data: unknown, status = 200): NextResponse {
+  return NextResponse.json({ ok: true, data }, { status });
+}
+
+export function fail(code: string, message: string, status: number, extra: Record<string, unknown> = {}): NextResponse {
+  return NextResponse.json({ ok: false, error: { code, message, ...extra } }, { status });
+}
+
+/** Runs a handler and maps domain/service errors; unexpected errors become a generic 500 with no internals. */
 export async function handle(fn: () => Promise<unknown>): Promise<NextResponse> {
   try {
-    return NextResponse.json(await fn());
+    return ok(await fn());
   } catch (error) {
-    if (error instanceof ServiceError) {
-      return NextResponse.json({ error: { code: error.code, message: error.message, ...error.details } }, { status: STATUS[error.code] });
-    }
-    if (error instanceof ZodError) {
-      return NextResponse.json({ error: { code: "BAD_REQUEST", message: "Invalid request." } }, { status: 400 });
-    }
-    console.error(error);
-    return NextResponse.json({ error: { code: "INTERNAL", message: "Something went wrong. Please retry." } }, { status: 500 });
+    return errorResponse(error);
   }
+}
+
+export function errorResponse(error: unknown): NextResponse {
+  if (error instanceof ServiceError) {
+    const { fieldErrors, ...details } = error.details ?? {};
+    return fail(error.code, error.message, STATUS[error.code], {
+      ...(Object.keys(details).length ? { details } : {}),
+      ...(fieldErrors ? { fieldErrors } : {}),
+    });
+  }
+  if (error instanceof ZodError) {
+    const fieldErrors = Object.fromEntries(error.issues.map((i) => [i.path.map(String).join(".") || "body", i.message]));
+    return fail("BAD_REQUEST", "Invalid request.", 400, { fieldErrors });
+  }
+  if (error instanceof SyntaxError) return fail("BAD_REQUEST", "Request body is not valid JSON.", 400);
+  console.error("unhandled API error", error instanceof Error ? error.message : "unknown");
+  return fail("INTERNAL", "Something went wrong. Please retry.", 500);
 }

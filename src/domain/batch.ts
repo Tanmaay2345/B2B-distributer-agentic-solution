@@ -1,5 +1,5 @@
 import { buildOrderDrafts, buildProposedAction, type ProposedAction } from "./orders";
-import { applyReviewOp, type ReviewOp } from "./review";
+import { applyReviewOp, type AnyOp } from "./review";
 import type { Batch, BatchStatus, ExtractionMeta, Issue, OrderDraft, ReviewState, StoredDocument } from "./types";
 import { hasBlocking, validateReview } from "./validation";
 
@@ -22,10 +22,11 @@ function requireStatus(batch: Batch, allowed: BatchStatus[], action: string) {
   }
 }
 
-export function newBatch(id: string, document: StoredDocument, now: Date): Batch {
+export function newBatch(id: string, document: StoredDocument, now: Date, owner?: { orgId: string; createdBy: string }): Batch {
   const at = now.toISOString();
   return {
     id,
+    ...(owner ? { orgId: owner.orgId, createdBy: owner.createdBy } : {}),
     createdAt: at,
     updatedAt: at,
     status: "uploaded",
@@ -69,7 +70,7 @@ export function completeExtraction(batch: Batch, review: ReviewState, meta: Omit
     review,
     revision,
     extraction: { ...meta, completedAt: at, error: null },
-    edits: [...batch.edits, { at, revision, kind: "system", summary: meta.demo ? `Loaded ${meta.provider} test data (document was not read by AI)` : "Extraction completed" }],
+    edits: [...batch.edits, { at, revision, kind: "system", action: "extraction_completed", summary: meta.demo ? `Loaded ${meta.provider} test data (document was not read by AI)` : "Extraction completed" }],
     updatedAt: at,
   };
 }
@@ -96,20 +97,20 @@ export function startManualReview(batch: Batch, now: Date): Batch {
     status: "in_review",
     review: { groups: [], rows: [], documentNotes: [] },
     revision,
-    edits: [...batch.edits, { at, revision, kind: "system", summary: "Started manual entry" }],
+    edits: [...batch.edits, { at, revision, kind: "system", action: "manual_entry_started", summary: "Started manual entry" }],
     updatedAt: at,
   };
 }
 
-export function applyEdit(batch: Batch, op: ReviewOp, expectedRevision: number, now: Date, newId: () => string): Batch {
+export function applyEdit(batch: Batch, op: AnyOp, expectedRevision: number, now: Date, newId: () => string): Batch {
   requireStatus(batch, ["in_review"], "edit");
   if (expectedRevision !== batch.revision) {
     throw new BatchError("STALE_REVISION", "This batch changed since you loaded it. Reload to see the latest values.");
   }
-  const { state, summary, change } = applyReviewOp(batch.review!, op, newId);
+  const { state, summary, change, structural } = applyReviewOp(batch.review!, op, newId);
   const at = now.toISOString();
   const revision = batch.revision + 1;
-  const entry = { at, revision, kind: "correction" as const, summary, ...(change ? { change } : {}) };
+  const entry = { at, revision, kind: "correction" as const, action: op.op, summary, ...(change ? { change } : {}), ...(structural ? { structural } : {}) };
   return { ...batch, review: state, revision, edits: [...batch.edits, entry], updatedAt: at };
 }
 
@@ -168,7 +169,7 @@ export function confirmPopulation(
       ...batch,
       status: "populated",
       population: { revision: batch.revision, populatedAt: at, orderIds: orders.map((o) => o.id) },
-      edits: [...batch.edits, { at, revision: batch.revision, kind: "system", summary: `Approved: populated ${orders.length} order-entry form(s)` }],
+      edits: [...batch.edits, { at, revision: batch.revision, kind: "system", action: "approved", summary: `Approved: populated ${orders.length} order-entry form(s)` }],
       updatedAt: at,
     },
     orders,
@@ -179,7 +180,7 @@ export function confirmPopulation(
 export function cancelBatch(batch: Batch, now: Date): Batch {
   requireStatus(batch, ["uploaded", "extracting", "extraction_failed", "in_review"], "cancel");
   const at = now.toISOString();
-  return { ...batch, status: "cancelled", edits: [...batch.edits, { at, revision: batch.revision, kind: "system", summary: "Cancelled" }], updatedAt: at };
+  return { ...batch, status: "cancelled", edits: [...batch.edits, { at, revision: batch.revision, kind: "system", action: "cancelled", summary: "Cancelled" }], updatedAt: at };
 }
 
 /** Number of employee corrections during review (success criterion "corrections required"). */

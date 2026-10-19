@@ -1,7 +1,9 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { Batch, OrderDraft } from "@/domain/types";
-import type { BatchRepository, BatchVersion, DocumentStorage } from "../ports";
+import type { Proposal, Transcription } from "@/domain/actions";
+import type { ExtractionRecord } from "@/domain/extraction";
+import type { AuditEvent, Batch, OrderDraft } from "@/domain/types";
+import type { BatchRepository, BatchVersion, BatchWriteExtras, DocumentStorage } from "../ports";
 
 /**
  * Local development adapters (D-012). Single-process, no auth, no RLS:
@@ -28,12 +30,26 @@ export class LocalDocumentStorage implements DocumentStorage {
   async get(key: string): Promise<Uint8Array> {
     return new Uint8Array(await fs.readFile(this.pathFor(key)));
   }
+
+  async delete(key: string): Promise<void> {
+    await fs.rm(this.pathFor(key), { force: true });
+  }
 }
 
 interface DbShape {
   batches: Record<string, Batch>;
   orders: Record<string, OrderDraft>;
+  extractions: Record<string, ExtractionRecord>; // keyed by batchId (latest successful extraction)
+  auditEvents: AuditEvent[]; // append-only
+  proposals: Record<string, Proposal>;
+  transcriptions: Record<string, Transcription>;
 }
+
+const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditEvents: [], proposals: {}, transcriptions: {} });
+
+/** Records created before v1.0 have no orgId; they belong to the local dev organisation. */
+export const LEGACY_ORG_ID = "dev-org";
+const orgOf = (b: { orgId?: string }) => b.orgId ?? LEGACY_ORG_ID;
 
 export class JsonFileRepository implements BatchRepository {
   private queue: Promise<unknown> = Promise.resolve();
@@ -42,9 +58,9 @@ export class JsonFileRepository implements BatchRepository {
 
   private async read(): Promise<DbShape> {
     try {
-      return JSON.parse(await fs.readFile(this.file, "utf8")) as DbShape;
+      return { ...EMPTY(), ...(JSON.parse(await fs.readFile(this.file, "utf8")) as Partial<DbShape>) };
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { batches: {}, orders: {} };
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return EMPTY();
       throw e;
     }
   }
@@ -67,21 +83,23 @@ export class JsonFileRepository implements BatchRepository {
     return this.exclusive(async () => (await this.read()).batches[id] ?? null);
   }
 
-  listBatches() {
+  listBatches(orgId: string) {
     return this.exclusive(async () =>
-      Object.values((await this.read()).batches).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      Object.values((await this.read()).batches)
+        .filter((b) => orgOf(b) === orgId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     );
   }
 
-  findActiveBySha256(sha256: string) {
+  findActiveBySha256(sha256: string, orgId: string) {
     return this.exclusive(async () =>
       Object.values((await this.read()).batches).find(
-        (b) => b.document.sha256 === sha256 && b.status !== "cancelled",
+        (b) => b.document.sha256 === sha256 && b.status !== "cancelled" && orgOf(b) === orgId,
       ) ?? null,
     );
   }
 
-  saveBatch(batch: Batch, expected: BatchVersion | null, orders: OrderDraft[] = []) {
+  saveBatch(batch: Batch, expected: BatchVersion | null, extras: BatchWriteExtras = {}) {
     return this.exclusive(async () => {
       const db = await this.read();
       const current = db.batches[batch.id];
@@ -93,8 +111,20 @@ export class JsonFileRepository implements BatchRepository {
             current.status === expected.status &&
             current.updatedAt === expected.updatedAt;
       if (!matches) return false;
+      if (expected === null) {
+        const duplicate = Object.values(db.batches).some(
+          (b) => b.id !== batch.id && b.status !== "cancelled" && orgOf(b) === orgOf(batch) && b.document.sha256 === batch.document.sha256,
+        );
+        if (duplicate) return false;
+      }
+      if (extras.proposal && extras.proposalExpectedStatus !== undefined && db.proposals[extras.proposal.id]?.status !== extras.proposalExpectedStatus) {
+        return false;
+      }
       db.batches[batch.id] = batch;
-      for (const o of orders) db.orders[o.id] = o;
+      for (const o of extras.orders ?? []) db.orders[o.id] = o;
+      if (extras.extraction) db.extractions[extras.extraction.batchId] = extras.extraction;
+      if (extras.proposal) db.proposals[extras.proposal.id] = extras.proposal;
+      db.auditEvents.push(...(extras.events ?? []));
       await this.write(db);
       return true;
     });
@@ -104,6 +134,92 @@ export class JsonFileRepository implements BatchRepository {
     return this.exclusive(async () => {
       const db = await this.read();
       return ids.map((id) => db.orders[id]).filter((o): o is OrderDraft => Boolean(o));
+    });
+  }
+
+  getOrder(id: string) {
+    return this.exclusive(async () => (await this.read()).orders[id] ?? null);
+  }
+
+  getExtraction(batchId: string) {
+    return this.exclusive(async () => (await this.read()).extractions[batchId] ?? null);
+  }
+
+  listAuditEvents(filter: { batchId?: string; entityId?: string }) {
+    return this.exclusive(async () =>
+      (await this.read()).auditEvents.filter(
+        (e) => (!filter.batchId || e.batchId === filter.batchId) && (!filter.entityId || e.entity.id === filter.entityId),
+      ),
+    );
+  }
+
+  findAuditEventByRequestId(batchId: string, requestId: string) {
+    return this.exclusive(async () => (await this.read()).auditEvents.find((e) => e.batchId === batchId && e.requestId === requestId) ?? null);
+  }
+
+  appendAuditEvents(events: AuditEvent[]) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      db.auditEvents.push(...events);
+      await this.write(db);
+    });
+  }
+
+  getProposal(id: string) {
+    return this.exclusive(async () => (await this.read()).proposals[id] ?? null);
+  }
+
+  findProposalByRequestId(batchId: string, requestId: string) {
+    return this.exclusive(async () => Object.values((await this.read()).proposals).find((p) => p.batchId === batchId && p.requestId === requestId) ?? null);
+  }
+
+  saveProposal(proposal: Proposal, expectedStatus?: Proposal["status"], events: AuditEvent[] = []) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const current = db.proposals[proposal.id];
+      if (expectedStatus !== undefined && current?.status !== expectedStatus) return false;
+      db.proposals[proposal.id] = proposal;
+      db.auditEvents.push(...events);
+      await this.write(db);
+      return true;
+    });
+  }
+
+  purge(before: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      let proposals = 0;
+      let transcriptions = 0;
+      for (const [id, p] of Object.entries(db.proposals)) {
+        if (p.createdAt < before) {
+          delete db.proposals[id]; // pending ones this old are long past their 15-minute expiry
+          proposals++;
+        }
+      }
+      for (const [id, t] of Object.entries(db.transcriptions)) {
+        if (t.createdAt < before) {
+          delete db.transcriptions[id];
+          transcriptions++;
+        }
+      }
+      if (proposals || transcriptions) await this.write(db);
+      return { proposals, transcriptions };
+    });
+  }
+
+  getTranscription(id: string) {
+    return this.exclusive(async () => (await this.read()).transcriptions[id] ?? null);
+  }
+
+  findTranscriptionByRequestId(orgId: string, requestId: string) {
+    return this.exclusive(async () => Object.values((await this.read()).transcriptions).find((t) => t.orgId === orgId && t.requestId === requestId) ?? null);
+  }
+
+  saveTranscription(t: Transcription) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      db.transcriptions[t.id] = t;
+      await this.write(db);
     });
   }
 }

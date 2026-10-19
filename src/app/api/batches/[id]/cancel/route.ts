@@ -1,10 +1,15 @@
-import { getService } from "@/server/container";
 import { handle } from "@/server/http";
+import { scoped, type Params } from "@/server/route";
 
-export async function POST(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+/**
+ * Cancel an upload (soft cancel, D-027). Idempotent: repeating the request returns the
+ * same success with `alreadyCancelled: true` and changes nothing (P-026).
+ */
+export async function POST(request: Request, { params }: Params<"id">) {
   const { id } = await params;
   return handle(async () => {
-    await getService().cancel(id);
-    return getService().view(id);
+    const service = scoped(request);
+    const { alreadyCancelled } = await service.cancelUpload(id);
+    return { status: "cancelled", alreadyCancelled, ...(await service.view(id)) };
   });
 }

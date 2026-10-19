@@ -1,11 +1,11 @@
 import { z } from "zod";
-import { getService } from "@/server/container";
 import { handle } from "@/server/http";
+import { scoped, type Params } from "@/server/route";
 
 const Body = z.object({ revision: z.number().int().nonnegative() });
 
-/** Explicit approval: populate one order-entry form per retailer (idempotent per revision). */
-export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
+/** Explicit approval: one draft order per retailer (idempotent per revision). Never finalises or invoices. */
+export async function POST(request: Request, { params }: Params<"id">) {
   const { id } = await params;
-  return handle(async () => getService().confirm(id, Body.parse(await req.json()).revision));
+  return handle(async () => scoped(request).confirm(id, Body.parse(await request.json()).revision));
 }

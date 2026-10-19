@@ -1,7 +1,8 @@
-import { getService } from "@/server/container";
 import { handle } from "@/server/http";
+import { scoped, type Params } from "@/server/route";
 
-export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+/** Batch state (job status), review data, issues, approval proposal, drafts, metrics. */
+export async function GET(request: Request, { params }: Params<"id">) {
   const { id } = await params;
-  return handle(() => getService().view(id));
+  return handle(() => scoped(request).view(id));
 }

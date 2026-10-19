@@ -4,6 +4,7 @@ import Link from "next/link";
 import { use, useCallback, useEffect, useState } from "react";
 import { ApiError, STATUS_LABEL, api, postJson } from "@/components/api";
 import { AgentPanel, IssuesPanel, OrderForms, ReviewEditor } from "@/components/review";
+import type { Proposal } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
 import type { BatchView } from "@/server/service";
 
@@ -53,8 +54,22 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
     }
   }
 
+  /**
+   * Field edits apply immediately. Destructive edits (delete/move line, remove retailer)
+   * come back as a server-side proposal that must be confirmed (D-021, P-016).
+   */
   const runOp = (op: ReviewOp) =>
-    act(() => postJson<BatchView>(`${base}/edits`, { op, expectedRevision: view!.batch.revision }), true);
+    act(async () => {
+      const result = await postJson<BatchView | { status: "proposal_created"; proposal: Proposal }>(`${base}/edits`, {
+        op,
+        expectedRevision: view!.batch.revision,
+      });
+      if (!("status" in result && result.status === "proposal_created")) return result as BatchView;
+      const { proposal } = result;
+      const ok = window.confirm(`${proposal.preview.summary}\n\nThis removes or moves order data. Confirm this change?`);
+      const decision = await postJson<{ view: BatchView }>(`${base}/proposals/${proposal.id}/${ok ? "confirm" : "reject"}`, {});
+      return decision.view;
+    }, true);
 
   if (!view) {
     return error ? <div className="banner error" role="alert">{error}</div> : <p className="muted">Loading…</p>;

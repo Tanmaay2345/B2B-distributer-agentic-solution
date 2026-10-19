@@ -1,10 +1,11 @@
-import { getService } from "@/server/container";
 import { handle } from "@/server/http";
+import { scoped, type Params } from "@/server/route";
 
-export async function POST(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function POST(request: Request, { params }: Params<"id">) {
   const { id } = await params;
   return handle(async () => {
-    await getService().startManualEntry(id);
-    return getService().view(id);
+    const service = scoped(request);
+    await service.startManualEntry(id);
+    return service.view(id);
   });
 }

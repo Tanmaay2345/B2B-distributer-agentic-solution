@@ -41,6 +41,18 @@ type ExtractedRow = z.infer<typeof ExtractedRowSchema>;
 
 export class ExtractionRejectedError extends Error {}
 
+/** Immutable copy of what a provider returned, kept separate from the corrected review data. */
+export interface ExtractionRecord {
+  id: string;
+  batchId: string;
+  orgId: string;
+  provider: string;
+  model: string | null;
+  demo: boolean;
+  createdAt: string;
+  output: ExtractionOutput;
+}
+
 /** Converts validated extractor output into review state with fresh IDs. */
 export function toReviewState(output: ExtractionOutput, newId: () => string): ReviewState {
   if (!output.is_sales_document) {

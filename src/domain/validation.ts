@@ -1,4 +1,5 @@
 import { isKnownUnit } from "./fields";
+import { MAX_QUANTITY, MAX_RATE } from "./review";
 import type { Field, Issue, ProductRow, ReviewState, RowFieldKey } from "./types";
 
 const OPTIONAL_ROW_FIELDS: { key: RowFieldKey; label: string }[] = [
@@ -115,12 +116,17 @@ export function validateReview(state: ReviewState): Issue[] {
     if (row.quantity.status === "present" && row.quantity.value !== null) {
       if (row.quantity.value <= 0) {
         issues.push({ ...at, code: "QUANTITY_NOT_POSITIVE", severity: "blocking", field: "quantity", message: `Quantity for ${label} must be greater than zero.` });
+      } else if (row.quantity.value > MAX_QUANTITY) {
+        issues.push({ ...at, code: "QUANTITY_TOO_LARGE", severity: "blocking", field: "quantity", message: `Quantity ${row.quantity.value} for ${label} is above the allowed maximum of ${MAX_QUANTITY}. Check the reading.` });
       } else if (!Number.isInteger(row.quantity.value)) {
         issues.push({ ...at, code: "QUANTITY_NOT_WHOLE", severity: "warning", field: "quantity", message: `Quantity for ${label} is not a whole number. Check the unit.` });
       }
     }
     if (row.unit.status === "present" && row.unit.value && !isKnownUnit(row.unit.value)) {
       issues.push({ ...at, code: "UNIT_UNRECOGNISED", severity: "warning", field: "unit", message: `Unit "${row.unit.value}" for ${label} is not in the known unit list.` });
+    }
+    if (row.rate.status === "present" && row.rate.value !== null && row.rate.value > MAX_RATE) {
+      issues.push({ ...at, code: "RATE_TOO_LARGE", severity: "blocking", field: "rate", message: `Selling rate for ${label} is above the allowed maximum. Check the reading.` });
     }
     if (row.rate.status === "present" && row.rate.value !== null && row.rate.value <= 0) {
       issues.push({ ...at, code: "RATE_NOT_POSITIVE", severity: "blocking", field: "rate", message: `Selling rate for ${label} must be greater than zero.` });

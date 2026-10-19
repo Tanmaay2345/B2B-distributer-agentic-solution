@@ -14,11 +14,12 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError("NETWORK", "Cannot reach the server. Check your connection and retry.");
   }
   const body = await res.json().catch(() => null);
-  if (!res.ok) {
-    const { code = "INTERNAL", message = "Something went wrong.", ...details } = body?.error ?? {};
-    throw new ApiError(code, message, details);
+  // Every endpoint answers { ok: true, data } or { ok: false, error: { code, message, details?, fieldErrors? } }.
+  if (!res.ok || !body?.ok) {
+    const { code = "INTERNAL", message = "Something went wrong.", details = {}, fieldErrors } = body?.error ?? {};
+    throw new ApiError(code, message, { ...details, ...(fieldErrors ? { fieldErrors } : {}) });
   }
-  return body as T;
+  return body.data as T;
 }
 
 export const postJson = <T,>(path: string, data: unknown) =>

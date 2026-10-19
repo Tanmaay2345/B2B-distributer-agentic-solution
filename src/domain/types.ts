@@ -84,6 +84,8 @@ export type IssueCode =
   | "UNIT_UNRECOGNISED"
   | "VALUE_UNCLEAR"
   | "RATE_NOT_POSITIVE"
+  | "QUANTITY_TOO_LARGE"
+  | "RATE_TOO_LARGE"
   | "DUPLICATE_PRODUCT_ROW";
 
 export type BatchStatus =
@@ -118,10 +120,14 @@ export interface EditLogEntry {
   at: string;
   revision: number;
   summary: string;
+  /** Machine-readable name of what happened (e.g. "set_row_field", "approved"). Absent before v1.0. */
+  action?: string;
   /** "correction" = a change made during review; "system" = lifecycle events. Absent on entries written before v0.6. */
   kind?: "system" | "correction";
   /** Structured before/after for field corrections (G3). */
   change?: { targetId: string; field: string; before: FieldSnapshot; after: FieldSnapshot };
+  /** Add/move/remove of a line or retailer (P-020). */
+  structural?: { kind: "row" | "group"; id: string; before: unknown; after: unknown };
 }
 
 export interface Population {
@@ -130,9 +136,44 @@ export interface Population {
   orderIds: string[];
 }
 
+/** Who is making a request. Every record is owned by an organisation (distributor). */
+export interface Actor {
+  userId: string;
+  orgId: string;
+}
+
+/** How a change was made. */
+export type ChangeVia = "manual" | "voice" | "text_command" | "system";
+
+/**
+ * Append-only audit trail entry (D-025), stored separately from the records it describes.
+ * `before`/`after` hold field snapshots or small summaries — never secrets or raw documents.
+ */
+export interface AuditEvent {
+  id: string;
+  orgId: string;
+  at: string;
+  actor: { userId: string; via: ChangeVia };
+  action: string;
+  entity: { type: "batch" | "order"; id: string };
+  batchId: string;
+  target: { kind: "group" | "row"; id: string; field?: string } | null;
+  before: unknown;
+  after: unknown;
+  summary: string;
+  revision: number | null;
+  requestId: string | null;
+  /** Hash of the request payload that produced this event (idempotency, P-018). */
+  requestFingerprint?: string | null;
+  proposalId: string | null;
+}
+
 /** One uploaded salesperson document and everything derived from it. */
 export interface Batch {
   id: string;
+  /** Owning organisation. Absent on records created before v1.0 (read as the dev organisation). */
+  orgId?: string;
+  createdBy?: string;
   createdAt: string;
   updatedAt: string;
   status: BatchStatus;
@@ -180,6 +221,7 @@ export interface DraftSource {
 
 export interface OrderDraft {
   id: string;
+  orgId?: string;
   batchId: string;
   batchRevision: number;
   retailerGroupId: string;

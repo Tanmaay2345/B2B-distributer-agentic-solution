@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ExtractionOutput } from "@/domain/extraction";
 import { JsonFileRepository, LocalDocumentStorage } from "./adapters/local";
 import { DEMO_SAMPLE, FixtureExtractor } from "./extractors/fixture";
+import type { ReviewOp } from "@/domain/review";
 import { ExtractionError, type BatchRepository, type DocumentStorage, type Extractor } from "./ports";
 import { BatchService, MAX_IMAGE_BYTES, ServiceError } from "./service";
 
@@ -37,12 +38,20 @@ class FailingExtractor implements Extractor {
 }
 
 let dir: string;
+const ACTOR = { userId: "test-user", orgId: "test-org" };
 const make = (extractor: Extractor) =>
   new BatchService({
     storage: new LocalDocumentStorage(path.join(dir, "docs")),
     repo: new JsonFileRepository(path.join(dir, "db.json")),
     extractor,
-  });
+  }).forActor(ACTOR);
+
+/** Destructive edits need a confirmed proposal (D-021): submit, confirm, return the new revision. */
+async function confirmed(s: ReturnType<typeof make>, batchId: string, op: ReviewOp, rev: number): Promise<number> {
+  const result = await s.submitEdit(batchId, op, rev);
+  if (result.status !== "proposal_created") throw new Error("expected a proposal for a destructive edit");
+  return (await s.confirmProposal(batchId, result.proposal.id)).view.batch.revision;
+}
 
 async function code(p: Promise<unknown>): Promise<string> {
   try {
@@ -142,7 +151,7 @@ describe("review, confirmation and population", () => {
     let rev = view.batch.revision;
     rev = (await s.edit(id, { op: "set_row_field", rowId: byName("Maggi 70g").id, field: "quantity", status: "present", value: "12" }, rev)).revision;
     rev = (await s.edit(id, { op: "set_row_field", rowId: byName("Surf Excel 500g").id, field: "unit", status: "present", value: "box" }, rev)).revision;
-    rev = (await s.edit(id, { op: "move_row", rowId: byName("Dettol Soap 75g").id, toGroupId: groups[1].id }, rev)).revision;
+    rev = await confirmed(s, id, { op: "move_row", rowId: byName("Dettol Soap 75g").id, toGroupId: groups[1].id }, rev);
 
     view = await s.view(id);
     expect(view.issues.filter((i) => i.severity === "blocking")).toEqual([]);
@@ -188,30 +197,28 @@ class FlakyStorage implements DocumentStorage {
   get(key: string) {
     return this.failGet ? Promise.reject(new Error("read error")) : this.inner.get(key);
   }
+  delete(key: string) {
+    return this.inner.delete(key);
+  }
 }
 
-class FlakyRepo implements BatchRepository {
+class FlakyRepo extends JsonFileRepository {
   failNextSaves = 0;
-  constructor(private inner: BatchRepository) {}
-  getBatch(id: string) { return this.inner.getBatch(id); }
-  listBatches() { return this.inner.listBatches(); }
-  findActiveBySha256(sha: string) { return this.inner.findActiveBySha256(sha); }
-  getOrders(ids: string[]) { return this.inner.getOrders(ids); }
   saveBatch(...args: Parameters<BatchRepository["saveBatch"]>) {
     if (this.failNextSaves > 0) {
       this.failNextSaves--;
       return Promise.reject(new Error("database unavailable"));
     }
-    return this.inner.saveBatch(...args);
+    return super.saveBatch(...args);
   }
 }
 
 describe("storage and database failures", () => {
   const setup = (extractor: Extractor = new FixtureExtractor(CLEAN)) => {
     const storage = new FlakyStorage(new LocalDocumentStorage(path.join(dir, "docs")));
-    const repo = new FlakyRepo(new JsonFileRepository(path.join(dir, "db.json")));
+    const repo = new FlakyRepo(path.join(dir, "db.json"));
     let clock = new Date("2026-10-18T10:00:00Z");
-    const service = new BatchService({ storage, repo, extractor, now: () => clock });
+    const service = new BatchService({ storage, repo, extractor, now: () => clock }).forActor(ACTOR);
     return { storage, repo, service, advance: (ms: number) => (clock = new Date(clock.getTime() + ms)) };
   };
 
@@ -284,7 +291,7 @@ describe("traceability", () => {
     rev = (await s.edit(up.id, { op: "set_row_field", rowId: maggi.id, field: "quantity", status: "present", value: "12" }, rev)).revision;
     rev = (await s.edit(up.id, { op: "set_row_field", rowId: maggi.id, field: "quantity", status: "present", value: "13" }, rev)).revision;
     rev = (await s.edit(up.id, { op: "set_row_field", rowId: surf.id, field: "unit", status: "present", value: "box" }, rev)).revision;
-    rev = (await s.edit(up.id, { op: "move_row", rowId: dettol.id, toGroupId: b.review!.groups[1].id }, rev)).revision;
+    rev = await confirmed(s, up.id, { op: "move_row", rowId: dettol.id, toGroupId: b.review!.groups[1].id }, rev);
 
     const view = await s.confirm(up.id, rev);
     const sharma = view.orders[0];
