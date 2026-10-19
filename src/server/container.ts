@@ -3,6 +3,7 @@ import { JsonFileRepository, LocalDocumentStorage } from "./adapters/local";
 import { ClaudeExtractor } from "./extractors/claude";
 import { DisabledExtractor } from "./extractors/disabled";
 import { FixtureExtractor } from "./extractors/fixture";
+import { GeminiExtractor } from "./extractors/gemini";
 import { SyntheticExtractor } from "./extractors/synthetic";
 import type { Extractor } from "./ports";
 import { BatchService } from "./service";
@@ -16,7 +17,9 @@ export function createExtractor(provider = process.env.EXTRACTION_PROVIDER || "d
   if (provider === "fixture") return new FixtureExtractor();
   if (provider === "synthetic") return new SyntheticExtractor();
   if (provider === "claude") return new ClaudeExtractor();
-  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "disabled", "fixture", "synthetic" or "claude")`);
+  // Server-side only: the key is read here and never passed to client code (DESIGN.md §E.11).
+  if (provider === "gemini") return new GeminiExtractor({ apiKey: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL });
+  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "disabled", "fixture", "synthetic", "gemini" or "claude")`);
 }
 
 const globalForService = globalThis as unknown as { batchService?: BatchService };

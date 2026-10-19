@@ -9,14 +9,16 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "eval": "tsx --tsconfig tsconfig.json scripts/eval.ts",
+    "eval": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/eval.ts",
     "synthetic:render": "python3 scripts/render_synthetic.py"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.135.0",
+    "@google/genai": "^2.30.0",
     "next": "^16.4.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "server-only": "^0.0.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
