@@ -17,7 +17,7 @@ const STATUS_OPTIONS: { value: Presence; label: string }[] = [
 ];
 
 /** One editable value with its presence state and provenance (DESIGN.md §D.1). */
-function FieldCell({
+export function FieldCell({
   id,
   label,
   field,
