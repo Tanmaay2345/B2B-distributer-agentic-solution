@@ -10,8 +10,46 @@ import type { DataAction } from "@/domain/actions";
 export const ALLOWED_AUDIO_TYPES = ["audio/wav", "audio/mpeg", "audio/ogg", "audio/flac", "audio/aac", "audio/mp4"] as const;
 export type AudioMimeType = (typeof ALLOWED_AUDIO_TYPES)[number];
 
-/** Gnani REST accepts up to 60 s of audio; this byte cap is a coarse server-side guard. */
+/** Coarse byte cap for uploads (the duration limit below is the real constraint). */
 export const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Gnani's docs state 60 s in the overview but 30 s in the API reference
+ * (docs.gnani.ai, read 2026-10-19); we use the stricter 30 s. The browser
+ * recorder stops at 25 s.
+ */
+export const MAX_AUDIO_SECONDS = 30;
+
+/** Duration of a PCM WAV file from its header, or null if it is not a plain RIFF/WAVE with fmt+data chunks. */
+export function wavDurationSeconds(bytes: Uint8Array): number | null {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ascii = (o: number, n: number) => String.fromCharCode(...bytes.subarray(o, o + n));
+  if (bytes.length < 12 || ascii(0, 4) !== "RIFF" || ascii(8, 4) !== "WAVE") return null;
+  let byteRate = 0;
+  for (let o = 12; o + 8 <= bytes.length; ) {
+    const id = ascii(o, 4);
+    const size = dv.getUint32(o + 4, true);
+    if (id === "fmt " && o + 20 <= bytes.length) byteRate = dv.getUint32(o + 16, true);
+    if (id === "data") return byteRate > 0 ? Math.min(size, bytes.length - o - 8) / byteRate : null;
+    o += 8 + size + (size % 2);
+  }
+  return null;
+}
+
+/**
+ * Gnani `bias_list` rules: up to 100 entries, each a single word of letters only.
+ * Builds that list from retailer/product names so they are recognised more reliably.
+ */
+export function biasVocabulary(names: string[]): string[] {
+  const words = new Set<string>();
+  for (const name of names) {
+    for (const w of name.split(/[^\p{L}]+/u)) {
+      if (w.length >= 3 && /^\p{L}+$/u.test(w)) words.add(w);
+      if (words.size >= 100) return [...words];
+    }
+  }
+  return [...words];
+}
 
 /** Languages documented for Gnani Prisma v2.5. `en-IN` accepts English–Hindi mixed speech. */
 export const SPEECH_LANGUAGES = ["en-IN", "hi-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN", "mr-IN", "pa-IN", "ta-IN", "te-IN"] as const;
@@ -41,6 +79,8 @@ export interface SpeechInput {
   language: SpeechLanguage;
   /** Our idempotency/correlation id; never contains user data. */
   requestId: string;
+  /** Words to boost (from `biasVocabulary`), e.g. product and retailer names on the open document. */
+  vocabulary?: string[];
 }
 
 export interface SpeechResult {
@@ -53,7 +93,7 @@ export interface SpeechToText {
   transcribe(input: SpeechInput): Promise<SpeechResult>;
 }
 
-export type SpeechErrorCode = "NOT_CONFIGURED" | "AUTH" | "RATE_LIMITED" | "INVALID_AUDIO" | "UNAVAILABLE" | "EMPTY_TRANSCRIPT" | "FAILED";
+export type SpeechErrorCode = "NOT_CONFIGURED" | "AUTH" | "RATE_LIMITED" | "INVALID_AUDIO" | "UNAVAILABLE" | "TIMEOUT" | "EMPTY_TRANSCRIPT" | "FAILED";
 
 /** Expected speech failures; `message` is safe to show to the employee. */
 export class SpeechError extends Error {
@@ -71,8 +111,25 @@ export interface InterpretContext {
   products: { name: string; retailer: string | null }[];
 }
 
+/** Placeholder product ref for "this product": the service swaps in the employee's selected line (validated) or asks. */
+export const FOCUSED_LINE = { id: "__focused_line__" } as const;
+
+/** Read-only questions the assistant can answer from the review issues. */
+export type CommandQuery = "needs_review" | "missing_info";
+
+/**
+ * What a command means. Only `action` can lead to a change, and only as a proposal;
+ * `undo` is planned by the service from this user's audit history; `approve` only asks
+ * the employee to approve through the normal approval step (never auto-approves).
+ */
 export type Interpretation =
-  | { kind: "action"; action: DataAction }
+  /** `notes`: things the employee should double-check, shown with the confirmation (e.g. a possibly misheard number). */
+  | { kind: "action"; action: DataAction; notes?: string[] }
+  | { kind: "query"; query: CommandQuery }
+  | { kind: "undo" }
+  | { kind: "approve" }
+  /** A multi-document task for the agent (D-034), e.g. "Process today's distributor slips…". */
+  | { kind: "task"; task: "process_documents"; day: "today" }
   | { kind: "unsupported"; reason: string };
 
 export interface CommandInterpreter {

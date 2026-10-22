@@ -280,7 +280,11 @@ export function describeConfirmation(state: ReviewState, op: AnyOp): { question:
     }
     case "set_row_field": {
       const row = state.rows.find((r) => r.id === op.rowId);
-      return { question: `Change the ${FIELD_LABELS[op.field]} of ${rowName(op.rowId)} from ${current(row?.[op.field] as Field<string | number> | undefined)} to ${show(op.status, op.value)}?`, confirmLabel: "Apply change" };
+      // Names the exact line, its retailer, the current value and the new value.
+      return {
+        question: `Change the ${FIELD_LABELS[op.field]} of ${rowName(op.rowId)} for ${groupName(rowGroup(op.rowId))} from ${current(row?.[op.field] as Field<string | number> | undefined)} to ${show(op.status, op.value)}?`,
+        confirmLabel: "Apply change",
+      };
     }
     case "set_group_field": {
       const g = state.groups.find((x) => x.id === op.groupId);

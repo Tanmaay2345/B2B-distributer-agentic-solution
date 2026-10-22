@@ -155,7 +155,8 @@ export interface AuditEvent {
   at: string;
   actor: { userId: string; via: ChangeVia };
   action: string;
-  entity: { type: "batch" | "order"; id: string };
+  /** "agent_task": a step of the voice agent (D-034); `batchId` is then the document it touched, or the task id for task-level events. */
+  entity: { type: "batch" | "order" | "agent_task"; id: string };
   batchId: string;
   target: { kind: "group" | "row"; id: string; field?: string } | null;
   before: unknown;

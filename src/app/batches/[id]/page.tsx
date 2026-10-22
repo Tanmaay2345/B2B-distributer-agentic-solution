@@ -5,6 +5,7 @@ import { use, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, STATUS_LABEL, api, postJson } from "@/components/api";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { AgentPanel, IssuesPanel, OrderForms, ReviewEditor } from "@/components/review";
+import { VoiceAssistant } from "@/components/voice-assistant";
 import type { Proposal } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
 import type { BatchView } from "@/server/service";
@@ -21,6 +22,8 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
   /** A destructive edit waiting for the employee's decision in the in-page dialog. */
   const [pending, setPending] = useState<Proposal | null>(null);
   const [askCancelUpload, setAskCancelUpload] = useState(false);
+  /** Line the employee last clicked or focused; voice commands can call it "this product". */
+  const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
   /** Control that opened a confirmation, so keyboard focus can return to it afterwards. */
   const trigger = useRef<HTMLElement | null>(null);
   const dialogOpen = Boolean(pending) || askCancelUpload;
@@ -105,6 +108,17 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
 
   const { batch, issues, proposed, orders, metrics } = view;
   const isPdf = batch.document.mimeType === "application/pdf";
+  const focusedLine = batch.review?.rows.find((r) => r.id === focusedRowId);
+  const focusedRow = focusedLine
+    ? {
+        id: focusedLine.id,
+        label: [focusedLine.productName.value ?? focusedLine.productName.raw ?? "(unnamed product)", batch.review!.groups.find((g) => g.id === focusedLine.groupId)?.retailerName.value ?? "unassigned"].join(" — "),
+      }
+    : null;
+  const trackFocus = (e: React.SyntheticEvent) => {
+    const row = (e.target as HTMLElement).closest?.("[data-row-id]");
+    if (row) setFocusedRowId(row.getAttribute("data-row-id"));
+  };
 
   return (
     <>
@@ -203,6 +217,7 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
                   setAskCancelUpload(true);
                 }}
               />
+              <VoiceAssistant batchId={id} focusedRow={focusedRow} disabled={busy} onView={setView} />
               <IssuesPanel issues={issues} />
               {batch.review.documentNotes.length > 0 && (
                 <div className="banner info">
@@ -210,7 +225,7 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
                   <ul className="small">{batch.review.documentNotes.map((n, i) => <li key={i}>{n}</li>)}</ul>
                 </div>
               )}
-              <section className="panel" aria-labelledby="review-h">
+              <section className="panel" aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
                 <h2 id="review-h" tabIndex={-1}>Review extracted information</h2>
                 <p className="small muted">
                   Click a value to correct it. <span className="tag ai">AI</span> = read from the document,{" "}

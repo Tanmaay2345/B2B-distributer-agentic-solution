@@ -137,3 +137,27 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .btn.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
 .btn.danger-solid:hover:not(:disabled) { background: #8f1c13; }
+
+/* Voice assistant (minimal; Figma refinement later) */
+.voice { border-left: 4px solid var(--accent); }
+.voice .msg { background: var(--ai-bg); padding: 8px 10px; border-radius: var(--radius); margin: 6px 0; }
+.voice .actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.voice-status { display: flex; align-items: center; gap: 6px; font-weight: 600; margin: 4px 0; }
+.voice-status .dot { width: 10px; height: 10px; border-radius: 50%; background: #9aa5b1; flex: none; }
+.voice-status .dot.listening { background: #d64545; animation: voice-pulse 1s infinite; }
+.voice-status .dot.transcribing, .voice-status .dot.understanding, .voice-status .dot.applying { background: #e0a400; }
+.voice-status .dot.clarification, .voice-status .dot.confirmation { background: #2f6fd6; }
+.voice-status .dot.done { background: #2e8540; }
+.voice-status .dot.failed { background: #b42318; }
+@keyframes voice-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .voice-status .dot.listening { animation: none; } }
+.voice-text { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.voice-text input { flex: 1 1 220px; min-width: 0; }
+.value-check { margin: 8px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.value-check label { flex-basis: 100%; font-weight: 600; }
+.value-check input { width: 8em; font-size: 1.2em; font-weight: 600; }
+.error-text { color: #b42318; flex-basis: 100%; margin: 4px 0 0; }
+.agent-task { border-left: 4px solid var(--accent); }
+.agent-task .msg { background: var(--ai-bg); padding: 8px 10px; border-radius: var(--radius); margin: 8px 0; }
+.agent-task .actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.agent-task table { margin: 8px 0; }

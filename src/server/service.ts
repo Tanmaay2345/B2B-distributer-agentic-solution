@@ -16,17 +16,23 @@ import {
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import type { ProposedAction } from "@/domain/orders";
+import { validateReview } from "@/domain/validation";
 import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
 import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft } from "@/domain/types";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { ExtractionError, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor } from "./ports";
 import {
+  FOCUSED_LINE,
   InterpreterError,
   MAX_AUDIO_BYTES,
+  MAX_AUDIO_SECONDS,
   SPEECH_LANGUAGES,
   SpeechError,
+  biasVocabulary,
   sniffAudio,
+  wavDurationSeconds,
   type CommandInterpreter,
+  type CommandQuery,
   type SpeechLanguage,
   type SpeechToText,
 } from "./voice/ports";
@@ -45,6 +51,10 @@ export type ServiceErrorCode =
   | "STALE_PROPOSAL"
   | "REVERT_NOT_POSSIBLE"
   | "UNSUPPORTED_AUDIO"
+  | "AUDIO_TOO_LONG"
+  | "TOOL_REJECTED"
+  | "TASK_ACTIVE"
+  | "INVALID_TRANSITION"
   | "FEATURE_DISABLED"
   | "SPEECH_FAILED"
   | "INTERPRETER_FAILED"
@@ -122,9 +132,9 @@ export interface BatchView {
   canRetryExtraction: boolean;
 }
 
-/** Machine-readable result of previewing or interpreting a change (for the future frontend). */
+/** Machine-readable result of previewing or interpreting a change or command. */
 export type ActionOutcome =
-  | { status: "proposal_created"; proposal: Proposal }
+  | { status: "proposal_created"; proposal: Proposal; replayed?: boolean }
   | {
       status: "clarification_required";
       slot: "retailer" | "product" | "to_retailer";
@@ -133,8 +143,43 @@ export type ActionOutcome =
       candidates: { id: string; label: string }[];
       message: string;
       transcript: string | null;
+      /** The understood action (names only), so a picked candidate can be previewed by id. */
+      action?: Action;
     }
-  | { status: "unsupported"; reason: string; transcript: string | null };
+  | { status: "unsupported"; reason: string; transcript: string | null }
+  /** Read-only answer to a question ("what needs review?"); nothing was changed. */
+  | {
+      status: "answer";
+      query: CommandQuery;
+      message: string;
+      items: { message: string; severity: Issue["severity"]; rowId?: string; groupId?: string; field?: string }[];
+      transcript: string | null;
+    }
+  /**
+   * "Approve this order": nothing is approved. The employee must approve through the
+   * normal approval step (POST /confirm with `proposed.revision`), after reading this.
+   */
+  | { status: "approval_requested"; proposed: ProposedAction; blocking: Issue[]; message: string; transcript: string | null };
+
+/** Command input: typed text or a transcription, plus what the employee has selected on screen. */
+export interface TranscribeInput {
+  audio: Uint8Array;
+  language?: string;
+  requestId?: string;
+  /** Optional open document: its retailer/product names are sent as recognition hints. */
+  batchId?: string;
+}
+
+export interface CommandInput {
+  text?: string;
+  transcriptionId?: string;
+  requestId?: string;
+  /** The line the employee has selected ("this product"); validated against the batch. */
+  context?: { focusedRowId?: string };
+}
+
+/** Corrections a user can undo by voice, by the audit action that recorded them. */
+const UNDOABLE = new Set(["set_row_field", "set_group_field", "restore_field", "move_row", "add_row", "delete_row", "add_group", "delete_group"]);
 
 export interface ProposalDecision {
   status: "applied" | "rejected";
@@ -160,6 +205,16 @@ export interface ServiceDeps {
 export type EditResult = { status: "applied"; batch: Batch; replayed: boolean } | { status: "proposal_created"; proposal: Proposal };
 
 const SYSTEM_USER = "system";
+
+/** Spoken/typed changes of a number need the employee to confirm that exact number (D-033). */
+function valueCheckOf(batch: Batch, ops: { op: string }[], via: ChangeVia, doubtful: boolean): Proposal["valueCheck"] {
+  if (via !== "voice" && via !== "text_command") return null;
+  const op = ops[0] as { op: string; rowId?: string; field?: string; status?: string; value?: string | null };
+  if (ops.length !== 1 || op.op !== "set_row_field" || (op.field !== "quantity" && op.field !== "rate") || op.status !== "present" || !op.value) return null;
+  const row = batch.review?.rows.find((r) => r.id === op.rowId);
+  const current = row?.[op.field as "quantity" | "rate"];
+  return { field: op.field, value: op.value, before: current?.value === null || current?.value === undefined ? null : String(current.value), mustRetype: doubtful };
+}
 const orgOf = (b: { orgId?: string }) => b.orgId ?? LEGACY_ORG_ID;
 
 /**
@@ -195,6 +250,8 @@ export class BatchService {
       cancelUpload: (batchId: string) => this.cancel(actor, batchId),
       confirm: (batchId: string, revision: number) => this.confirm(actor, batchId, revision),
       view: (batchId: string) => this.view(actor, batchId),
+      /** Which extractor is configured, and whether using it means an external, paid request. */
+      extractionInfo: () => this.extractionInfo(),
       list: () => this.list(actor),
       document: (batchId: string) => this.document(actor, batchId),
       extraction: (batchId: string) => this.extraction(actor, batchId),
@@ -202,11 +259,12 @@ export class BatchService {
       order: (orderId: string) => this.order(actor, orderId),
       previewAction: (batchId: string, action: unknown, via: "manual" | "voice" | "text_command" = "manual", requestId?: string) =>
         this.previewAction(actor, batchId, action, via, { requestId }),
-      confirmProposal: (batchId: string, proposalId: string) => this.confirmProposal(actor, batchId, proposalId),
+      confirmProposal: (batchId: string, proposalId: string, opts: { confirmedValue?: string } = {}) => this.confirmProposal(actor, batchId, proposalId, opts),
+      correctProposal: (batchId: string, proposalId: string, value: string) => this.correctProposal(actor, batchId, proposalId, value),
       rejectProposal: (batchId: string, proposalId: string) => this.rejectProposal(actor, batchId, proposalId),
       proposeRevert: (batchId: string, eventId: string) => this.previewAction(actor, batchId, { action: "revert_change", audit_event_id: eventId }, "manual", {}),
-      transcribe: (input: { audio: Uint8Array; language?: string; requestId?: string }) => this.transcribe(actor, input),
-      interpretCommand: (batchId: string, input: { text?: string; transcriptionId?: string; requestId?: string }) => this.interpretCommand(actor, batchId, input),
+      transcribe: (input: TranscribeInput) => this.transcribe(actor, input),
+      interpretCommand: (batchId: string, input: CommandInput) => this.interpretCommand(actor, batchId, input),
     };
   }
 
@@ -431,7 +489,7 @@ export class BatchService {
     batchId: string,
     rawAction: unknown,
     via: ChangeVia,
-    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null },
+    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; corrected?: boolean },
   ): Promise<ActionOutcome> {
     const parsed = ActionSchema.safeParse(rawAction);
     if (!parsed.success) {
@@ -446,7 +504,7 @@ export class BatchService {
     const transcript = extra.transcript ?? null;
     if (plan.kind === "invalid") throw new ServiceError("VALIDATION_FAILED", plan.message, { fieldErrors: plan.fieldErrors });
     if (plan.kind === "clarification_required") {
-      return { status: "clarification_required", slot: plan.slot, query: plan.query, reason: plan.reason, candidates: plan.candidates, message: plan.message, transcript };
+      return { status: "clarification_required", slot: plan.slot, query: plan.query, reason: plan.reason, candidates: plan.candidates, message: plan.message, transcript, action };
     }
     const now = this.now();
     const proposal: Proposal = {
@@ -463,11 +521,13 @@ export class BatchService {
       ops: plan.ops,
       preview: plan.preview,
       requiresConfirmation: plan.requiresConfirmation || action.action === "revert_change",
-      reasons: action.action === "revert_change" ? [...plan.reasons, "Reverting restores an earlier value."] : plan.reasons,
+      valueCheck: valueCheckOf(batch, plan.ops, via, Boolean(extra.notes?.length) && !extra.corrected),
+      // Interpreter notes (e.g. a possibly misheard number) come first so the employee reads them before confirming.
+      reasons: [...(extra.notes ?? []), ...(action.action === "revert_change" ? [...plan.reasons, "Reverting restores an earlier value."] : plan.reasons)],
       transcriptionId: extra.transcriptionId ?? null,
       transcript,
       requestId: extra.requestId ?? null,
-      requestFingerprint: extra.requestId ? fingerprint(action) : null,
+      requestFingerprint: extra.requestId ? (extra.requestFingerprint ?? fingerprint(action)) : null,
       appliedRevision: null,
       decidedAt: null,
       decidedBy: null,
@@ -477,12 +537,35 @@ export class BatchService {
     return { status: "proposal_created", proposal };
   }
 
-  /** Applies a pending proposal exactly once. Re-confirming an applied proposal is a no-op that returns the same result. */
-  async confirmProposal(actor: Actor, batchId: string, proposalId: string): Promise<ProposalDecision> {
+  /**
+   * Applies a pending proposal exactly once. Re-confirming an applied proposal is a no-op that returns the same result.
+   * Spoken/typed quantity or rate changes also need `confirmedValue` equal to the proposed value (D-033).
+   */
+  async confirmProposal(actor: Actor, batchId: string, proposalId: string, opts: { confirmedValue?: string } = {}): Promise<ProposalDecision> {
     const batch = await this.requireBatch(actor, batchId);
     const proposal = await this.requireProposal(actor, batchId, proposalId);
     if (proposal.status === "applied") return { status: "applied", alreadyDecided: true, proposal, view: await this.view(actor, batchId) };
     await this.assertOpen(proposal, batch);
+    const check = proposal.valueCheck;
+    if (check) {
+      const label = check.field === "quantity" ? "quantity" : "rate";
+      const confirmed = opts.confirmedValue?.trim();
+      const same = confirmed !== undefined && confirmed !== "" && Number(confirmed) === Number(check.value);
+      if (!same) {
+        const message =
+          confirmed === undefined || confirmed === ""
+            ? `Confirm the new ${label} (${check.value}) before applying. Nothing was changed.`
+            : `The ${label} you confirmed (${confirmed}) is not the proposed ${label} (${check.value}). Nothing was changed; correct the ${label} instead.`;
+        await this.deps.repo.appendAuditEvents([
+          this.event(batch, { userId: actor.userId, via: proposal.via }, "confirmation_refused", message, {
+            after: { proposed: check.value, confirmed: confirmed ?? null, field: check.field },
+            proposalId,
+            requestId: proposal.requestId,
+          }),
+        ]);
+        throw new ServiceError("CONFIRMATION_REQUIRED", message, { field: check.field, proposedValue: check.value });
+      }
+    }
 
     let next = batch;
     try {
@@ -501,6 +584,42 @@ export class BatchService {
       throw new ServiceError("CONFLICT", "The document changed while this change was being applied. Preview it again.");
     }
     return { status: "applied", alreadyDecided: false, proposal: decided, view: await this.view(actor, batchId) };
+  }
+
+  /**
+   * The employee corrects the number of a pending spoken/typed quantity or rate change
+   * ("34" → "30"). Builds a new proposal for the same line through the action layer
+   * (validated, same channel and transcript, the correction noted) and marks the old one
+   * superseded. Nothing is applied; the new proposal still needs confirmation.
+   */
+  async correctProposal(actor: Actor, batchId: string, proposalId: string, value: string): Promise<ActionOutcome> {
+    const batch = await this.requireBatch(actor, batchId);
+    const old = await this.requireProposal(actor, batchId, proposalId);
+    await this.assertOpen(old, batch);
+    const check = old.valueCheck;
+    const op = old.ops[0];
+    if (!check || !op || op.op !== "set_row_field") {
+      throw new ServiceError("VALIDATION_FAILED", "Only a spoken or typed quantity or rate change can be corrected here.");
+    }
+    const corrected = value.trim();
+    if (Number(corrected) === Number(check.value)) throw new ServiceError("VALIDATION_FAILED", `The ${check.field} is already ${check.value}.`, { fieldErrors: { value: "Unchanged" } });
+    const outcome = await this.previewAction(
+      actor,
+      batchId,
+      { action: "update_order_line", product: { id: op.rowId }, field: check.field === "quantity" ? "quantity" : "selling_rate", new_value: corrected, new_status: "present" },
+      old.via,
+      { transcript: old.transcript, transcriptionId: old.transcriptionId, notes: [`You corrected the ${check.field} from ${check.value} to ${corrected}.`], corrected: true },
+    );
+    const superseded: Proposal = { ...old, status: "superseded", decidedAt: this.now().toISOString(), decidedBy: actor.userId };
+    if (!(await this.deps.repo.saveProposal(superseded, "pending", [this.proposalEvent(batch, actor.userId, superseded, "proposal_superseded")]))) {
+      // The old proposal was decided meanwhile: withdraw the new one so two versions never coexist.
+      if (outcome.status === "proposal_created") {
+        const withdrawn: Proposal = { ...outcome.proposal, status: "rejected", decidedAt: this.now().toISOString(), decidedBy: actor.userId };
+        await this.deps.repo.saveProposal(withdrawn, "pending", [this.proposalEvent(batch, actor.userId, withdrawn, "proposal_rejected")]);
+      }
+      throw new ServiceError("PROPOSAL_CLOSED", "This proposed change was already decided; it was not corrected.");
+    }
+    return outcome;
   }
 
   async rejectProposal(actor: Actor, batchId: string, proposalId: string): Promise<ProposalDecision> {
@@ -557,7 +676,7 @@ export class BatchService {
   // -------------------------------------------------------------------------
   // Voice
 
-  async transcribe(actor: Actor, input: { audio: Uint8Array; language?: string; requestId?: string }): Promise<Transcription> {
+  async transcribe(actor: Actor, input: TranscribeInput): Promise<Transcription> {
     const speech = this.deps.speech;
     if (!speech || speech.provider === "disabled") throw new ServiceError("FEATURE_DISABLED", "Voice input is turned off on this installation.");
     const audioSha256 = sha256(input.audio);
@@ -582,23 +701,35 @@ export class BatchService {
     return this.transcribeOnce(actor, speech, input, audioSha256);
   }
 
-  private async transcribeOnce(actor: Actor, speech: SpeechToText, input: { audio: Uint8Array; language?: string; requestId?: string }, audioSha256: string): Promise<Transcription> {
+  private async transcribeOnce(actor: Actor, speech: SpeechToText, input: TranscribeInput, audioSha256: string): Promise<Transcription> {
     if (!this.limiter.take(`speech:${actor.orgId}:${actor.userId}`)) {
       throw new ServiceError("RATE_LIMITED", "Too many voice requests. Wait a minute and try again.");
     }
     if (input.audio.length === 0) throw new ServiceError("EMPTY_FILE", "The recording is empty.");
-    if (input.audio.length > MAX_AUDIO_BYTES) throw new ServiceError("FILE_TOO_LARGE", "The recording is too large. Keep voice commands under 60 seconds.");
+    if (input.audio.length > MAX_AUDIO_BYTES) throw new ServiceError("FILE_TOO_LARGE", `The recording is too large. Keep voice commands under ${MAX_AUDIO_SECONDS} seconds.`);
     const kind = sniffAudio(input.audio);
     if (kind === "webm") throw new ServiceError("UNSUPPORTED_AUDIO", "WebM recordings are not supported by the speech service. Record as OGG, M4A, MP3 or WAV.");
     if (!kind) throw new ServiceError("UNSUPPORTED_AUDIO", "Unsupported audio format. Use WAV, MP3, OGG, FLAC, AAC or M4A.");
+    if (kind === "audio/wav") {
+      const seconds = wavDurationSeconds(input.audio);
+      if (seconds === null) throw new ServiceError("UNSUPPORTED_AUDIO", "The WAV recording is damaged or not plain PCM audio. Record again.");
+      if (seconds > MAX_AUDIO_SECONDS) throw new ServiceError("AUDIO_TOO_LONG", `The recording is ${Math.round(seconds)} seconds; keep voice commands under ${MAX_AUDIO_SECONDS} seconds.`);
+    }
     const language = (input.language ?? this.deps.defaultLanguage ?? "en-IN") as SpeechLanguage;
+    // Names on the open document help recognition; the batch must belong to this organisation.
+    let vocabulary: string[] | undefined;
+    if (input.batchId) {
+      const batch = await this.requireBatch(actor, input.batchId);
+      const review = batch.review;
+      if (review) vocabulary = biasVocabulary([...review.groups.map((g) => g.retailerName.value ?? ""), ...review.rows.map((r) => r.productName.value ?? "")]);
+    }
     if (!SPEECH_LANGUAGES.includes(language)) {
       throw new ServiceError("VALIDATION_FAILED", "Unsupported language.", { fieldErrors: { language: `Use one of ${SPEECH_LANGUAGES.join(", ")}` } });
     }
     const requestId = input.requestId ?? this.newId();
     let result;
     try {
-      result = await speech.transcribe({ audio: input.audio, mimeType: kind, language, requestId });
+      result = await speech.transcribe({ audio: input.audio, mimeType: kind, language, requestId, vocabulary });
     } catch (error) {
       if (error instanceof SpeechError) throw new ServiceError("SPEECH_FAILED", error.message, { reason: error.code });
       console.error("speech provider error", error instanceof Error ? error.message : "unknown");
@@ -621,8 +752,13 @@ export class BatchService {
     return transcription;
   }
 
-  /** Interprets a typed or transcribed instruction into a proposal (never applies it). */
-  async interpretCommand(actor: Actor, batchId: string, input: { text?: string; transcriptionId?: string; requestId?: string }): Promise<ActionOutcome> {
+  /**
+   * Interprets a typed or transcribed instruction. Changes become proposals (never
+   * applied here); questions get read-only answers; "undo" is planned from this user's
+   * own last change; "approve" only returns what approval would do. Commands that are
+   * not applied (not understood, ambiguous, invalid, blocked) are audited.
+   */
+  async interpretCommand(actor: Actor, batchId: string, input: CommandInput): Promise<ActionOutcome> {
     const interpreter = this.deps.interpreter;
     if (!interpreter) throw new ServiceError("FEATURE_DISABLED", "Command interpretation is turned off on this installation.");
     let text = input.text?.trim() ?? "";
@@ -639,14 +775,24 @@ export class BatchService {
     if (text.length > 500) throw new ServiceError("VALIDATION_FAILED", "The command is too long.", { fieldErrors: { text: "At most 500 characters" } });
 
     const batch = await this.requireBatch(actor, batchId);
+    // A retried command returns the proposal it already produced (no second interpretation).
+    const fp = fingerprint({ text: input.transcriptionId ? null : text, transcriptionId, focusedRowId: input.context?.focusedRowId ?? null });
+    if (input.requestId) {
+      const existing = await this.deps.repo.findProposalByRequestId(batchId, input.requestId);
+      if (existing) {
+        if (existing.requestFingerprint !== fp) throw this.keyReused();
+        return { status: "proposal_created", proposal: existing, replayed: true };
+      }
+    }
     if (batch.status !== "in_review" || !batch.review) {
       throw new ServiceError("INVALID_STATE", `Changes are only possible while the document is in review (it is "${batch.status}").`);
     }
+    const review = batch.review;
     const context = {
-      retailers: batch.review.groups.map((g) => g.retailerName.value ?? g.retailerName.raw ?? "").filter(Boolean),
-      products: batch.review.rows.map((r) => ({
+      retailers: review.groups.map((g) => g.retailerName.value ?? g.retailerName.raw ?? "").filter(Boolean),
+      products: review.rows.map((r) => ({
         name: r.productName.value ?? r.productName.raw ?? "",
-        retailer: batch.review!.groups.find((g) => g.id === r.groupId)?.retailerName.value ?? null,
+        retailer: review.groups.find((g) => g.id === r.groupId)?.retailerName.value ?? null,
       })),
     };
     if (!this.limiter.take(`interpret:${actor.orgId}:${actor.userId}`)) {
@@ -660,8 +806,118 @@ export class BatchService {
       console.error("interpreter error", error instanceof Error ? error.message : "unknown");
       throw new ServiceError("INTERPRETER_FAILED", "The command could not be interpreted. Edit the field manually instead.");
     }
-    if (interpretation.kind === "unsupported") return { status: "unsupported", reason: interpretation.reason, transcript: text };
-    return this.previewAction(actor, batchId, interpretation.action, via, { requestId: input.requestId, transcript: text, transcriptionId });
+    const reject = (outcome: string, reason: string) => this.auditRejection(batch, actor, via, text, transcriptionId, input.requestId, outcome, reason);
+
+    switch (interpretation.kind) {
+      case "unsupported":
+        await reject("unsupported", interpretation.reason);
+        return { status: "unsupported", reason: interpretation.reason, transcript: text };
+      case "query":
+        return { ...this.answer(review, interpretation.query), transcript: text };
+      case "task": {
+        const reason = "That is a task for all of today's documents. Start it from the assistant on the documents page.";
+        await reject("unsupported", reason);
+        return { status: "unsupported", reason, transcript: text };
+      }
+      case "approve": {
+        const { issues, proposed } = reviewSummary(batch);
+        const blocking = issues.filter((i) => i.severity === "blocking");
+        if (!proposed) throw new ServiceError("INVALID_STATE", "This document cannot be approved in its current state.");
+        if (!proposed.canConfirm) await reject("approval_blocked", `${blocking.length} problem(s) must be fixed before approval.`);
+        const n = proposed.orders.length;
+        const message = proposed.canConfirm
+          ? `Ready for your approval: this creates ${n} draft order${n === 1 ? "" : "s"} (one per retailer). Nothing is invoiced, posted or charged.`
+          : `Not ready to approve: ${blocking.length} problem${blocking.length === 1 ? "" : "s"} must be fixed first.`;
+        return { status: "approval_requested", proposed, blocking, message, transcript: text };
+      }
+      case "undo":
+      case "action": {
+        let action: Action;
+        let notes: string[] = [];
+        if (interpretation.kind === "undo") {
+          const undo = await this.planUndo(actor, batch);
+          if ("reason" in undo) {
+            await reject("undo_not_possible", undo.reason);
+            return { status: "unsupported", reason: undo.reason, transcript: text };
+          }
+          action = undo.action;
+        } else {
+          action = interpretation.action;
+          notes = interpretation.notes ?? [];
+          if ("product" in action && typeof action.product === "object" && action.product.id === FOCUSED_LINE.id) {
+            const focused = input.context?.focusedRowId;
+            if (!focused || !review.rows.some((r) => r.id === focused)) {
+              const message = "Which product do you mean? Select the line first, or say the product name.";
+              await reject("clarification_required", message);
+              return { status: "clarification_required", slot: "product", query: "this product", reason: "not_found", candidates: [], message, transcript: text };
+            }
+            action = { ...action, product: { id: focused } };
+          }
+        }
+        let outcome: ActionOutcome;
+        try {
+          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes });
+        } catch (error) {
+          if (error instanceof ServiceError && (error.code === "VALIDATION_FAILED" || error.code === "REVERT_NOT_POSSIBLE")) await reject("invalid", error.message);
+          throw error;
+        }
+        if (outcome.status === "clarification_required") await reject("clarification_required", outcome.message);
+        return outcome;
+      }
+    }
+  }
+
+  /** Read-only answers built from the same validation the review screen shows. */
+  private answer(review: NonNullable<Batch["review"]>, query: CommandQuery): Omit<Extract<ActionOutcome, { status: "answer" }>, "transcript"> {
+    const issues = validateReview(review);
+    const missing = (i: Issue) => i.code.endsWith("_MISSING") || i.code === "UNASSIGNED_ROWS";
+    const picked = query === "missing_info" ? issues.filter(missing) : issues.filter((i) => i.rowId || i.code === "UNASSIGNED_ROWS");
+    const items = picked.map((i) => ({ message: i.message, severity: i.severity, rowId: i.rowId, groupId: i.groupId, field: i.field }));
+    const n = items.length;
+    const message =
+      query === "missing_info"
+        ? n === 0
+          ? "Nothing required is missing."
+          : `${n} required detail${n === 1 ? " is" : "s are"} missing.`
+        : n === 0
+          ? "No product lines need review."
+          : `${n} item${n === 1 ? " needs" : "s need"} review.`;
+    return { status: "answer", query, message, items };
+  }
+
+  /**
+   * Plans undoing this user's most recent correction on the batch. It never skips back
+   * to an older change: if the latest one cannot be undone automatically, it says why.
+   */
+  private async planUndo(actor: Actor, batch: Batch): Promise<{ action: Action } | { reason: string }> {
+    const mine = (await this.deps.repo.listAuditEvents({ batchId: batch.id })).filter((e) => e.actor.userId === actor.userId && UNDOABLE.has(e.action));
+    const last = mine[mine.length - 1];
+    if (!last) return { reason: "You have not made any change on this document yet, so there is nothing to undo." };
+    switch (last.action) {
+      case "set_row_field":
+      case "set_group_field":
+      case "restore_field":
+        return { action: { action: "revert_change", audit_event_id: last.id } };
+      case "add_row":
+        return { action: { action: "remove_order_line", product: { id: last.target!.id } } };
+      case "move_row": {
+        const from = (last.before as { groupId?: string | null } | null)?.groupId ?? null;
+        if (!from) return { reason: `Your last change ("${last.summary}") moved a line out of the unassigned list; assign it manually instead.` };
+        return { action: { action: "move_order_line", product: { id: last.target!.id }, to_retailer: { id: from } } };
+      }
+      default:
+        return { reason: `Your last change ("${last.summary}") removed data and cannot be undone automatically. Add the line or retailer again instead.` };
+    }
+  }
+
+  /** Records a command that did not lead to a change (who, what was said, why). */
+  private async auditRejection(batch: Batch, actor: Actor, via: ChangeVia, transcript: string, transcriptionId: string | null, requestId: string | undefined, outcome: string, reason: string) {
+    await this.deps.repo.appendAuditEvents([
+      this.event(batch, { userId: actor.userId, via }, "command_rejected", `Command not applied (${outcome.replace(/_/g, " ")}): ${reason}`, {
+        after: { outcome, reason, transcript, transcriptionId },
+        requestId: requestId ?? null,
+      }),
+    ]);
   }
 
   // -------------------------------------------------------------------------
@@ -704,6 +960,12 @@ export class BatchService {
     const { issues, proposed } = reviewSummary(batch);
     const orders = batch.population ? await this.deps.repo.getOrders(batch.population.orderIds) : [];
     return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()) };
+  }
+
+  extractionInfo(): { provider: string; enabled: boolean; external: boolean } {
+    const provider = this.deps.extractor.provider;
+    // Only known offline extractors count as free; anything else is treated as external and paid.
+    return { provider, enabled: provider !== "disabled", external: !["disabled", "fixture", "synthetic"].includes(provider) };
   }
 
   list(actor: Actor) {

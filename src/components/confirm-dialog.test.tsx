@@ -88,7 +88,7 @@ describe("confirmation wording", () => {
     [{ op: "move_row", rowId: "r2", toGroupId: "g1" }, 'Move the line "Lux Soap" from Raju Store to Gupta Kirana?', "Move line"],
     [{ op: "move_row", rowId: "r2", toGroupId: null }, 'Move the line "Lux Soap" from Raju Store to Unassigned?', "Move line"],
     [{ op: "delete_group", groupId: "g2" }, "Remove the retailer Raju Store? Its 1 line will become unassigned and must be assigned to a retailer before approval.", "Remove retailer"],
-    [{ op: "set_row_field", rowId: "r1", field: "quantity", status: "present", value: "5" }, 'Change the quantity of "Parle-G 70g" from "2" to "5"?', "Apply change"],
+    [{ op: "set_row_field", rowId: "r1", field: "quantity", status: "present", value: "5" }, 'Change the quantity of "Parle-G 70g" for Gupta Kirana from "2" to "5"?', "Apply change"],
   ] as const)("describes %j as a question, not as done", (op, question, label) => {
     const c = describeConfirmation(state, op as never);
     expect(c).toEqual({ question, confirmLabel: label });

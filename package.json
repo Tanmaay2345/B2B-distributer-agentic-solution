@@ -10,7 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "eval": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/eval.ts",
-    "synthetic:render": "python3 scripts/render_synthetic.py"
+    "synthetic:render": "python3 scripts/render_synthetic.py",
+    "voice-eval": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/voice-eval.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.135.0",

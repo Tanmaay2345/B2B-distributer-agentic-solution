@@ -48,12 +48,17 @@ export class GnaniSpeechToText implements SpeechToText {
     this.fetchFn = options.fetchFn ?? fetch;
   }
 
-  async transcribe({ audio, mimeType, language }: SpeechInput): Promise<SpeechResult> {
+  async transcribe({ audio, mimeType, language, vocabulary }: SpeechInput): Promise<SpeechResult> {
     if (!this.apiKey) throw new SpeechError("NOT_CONFIGURED", "Voice input is not configured: GNANI_API_KEY is not set on the server.");
     const form = new FormData();
     form.append("audio_file", new Blob([Buffer.from(audio)], { type: mimeType }), `command.${EXTENSION[mimeType]}`);
     form.append("language_code", language);
     form.append("format", "transcribe");
+    if (vocabulary && vocabulary.length > 0) {
+      // Documented word boosting: JSON array of single letter-only words + a positive bias_score.
+      form.append("bias_list", JSON.stringify(vocabulary.slice(0, 100)));
+      form.append("bias_score", "1.0");
+    }
 
     let response: Response;
     try {
@@ -64,6 +69,9 @@ export class GnaniSpeechToText implements SpeechToText {
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
     } catch (error) {
+      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+        throw new SpeechError("TIMEOUT", `The speech service did not answer within ${TIMEOUT_MS / 1000} seconds. Try again or edit manually.`);
+      }
       console.error("gnani transcription network error:", this.redact(error instanceof Error ? error.message : String(error)));
       throw new SpeechError("UNAVAILABLE", "Could not reach the speech service. Check the connection and try again.");
     }
@@ -71,7 +79,7 @@ export class GnaniSpeechToText implements SpeechToText {
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) throw new SpeechError("AUTH", "The speech service rejected the server's credentials. Check GNANI_API_KEY.");
       if (response.status === 429) throw new SpeechError("RATE_LIMITED", "The speech service is busy (rate limit). Wait a moment and try again.");
-      if (response.status === 400) throw new SpeechError("INVALID_AUDIO", "The speech service could not use this recording (format, length over 60 s, or language).");
+      if (response.status === 400) throw new SpeechError("INVALID_AUDIO", "The speech service could not use this recording (format, longer than 30 seconds, or language).");
       if (response.status >= 500) throw new SpeechError("UNAVAILABLE", `The speech service is temporarily unavailable (${response.status}). Try again.`);
       throw new SpeechError("FAILED", `The speech service returned an error (${response.status}).`);
     }

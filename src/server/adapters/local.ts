@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Proposal, Transcription } from "@/domain/actions";
+import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
 import type { AuditEvent, Batch, OrderDraft } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras, DocumentStorage } from "../ports";
@@ -43,9 +44,10 @@ interface DbShape {
   auditEvents: AuditEvent[]; // append-only
   proposals: Record<string, Proposal>;
   transcriptions: Record<string, Transcription>;
+  agentTasks: Record<string, AgentTask & { requestId?: string | null }>;
 }
 
-const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditEvents: [], proposals: {}, transcriptions: {} });
+const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditEvents: [], proposals: {}, transcriptions: {}, agentTasks: {} });
 
 /** Records created before v1.0 have no orgId; they belong to the local dev organisation. */
 export const LEGACY_ORG_ID = "dev-org";
@@ -220,6 +222,70 @@ export class JsonFileRepository implements BatchRepository {
       const db = await this.read();
       db.transcriptions[t.id] = t;
       await this.write(db);
+    });
+  }
+
+  getAgentTask(id: string) {
+    return this.exclusive(async () => {
+      const t = (await this.read()).agentTasks[id];
+      if (!t) return null;
+      const { requestId: _r, ...task } = t;
+      return task as AgentTask;
+    });
+  }
+
+  findAgentTaskByRequestId(orgId: string, userId: string, requestId: string) {
+    return this.exclusive(async () => {
+      const t = Object.values((await this.read()).agentTasks).find((x) => x.orgId === orgId && x.createdBy === userId && x.requestId === requestId);
+      if (!t) return null;
+      const { requestId: _r, ...task } = t;
+      return task as AgentTask;
+    });
+  }
+
+  listAgentTasks(orgId: string, userId: string) {
+    return this.exclusive(async () =>
+      Object.values((await this.read()).agentTasks)
+        .filter((t) => t.orgId === orgId && t.createdBy === userId)
+        .map(({ requestId: _r, ...task }) => task as AgentTask)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    );
+  }
+
+  /**
+   * The active-task check and the insert happen inside one `exclusive` section, so within this
+   * process no other request can insert between them (P1). Not safe across processes: two
+   * server processes sharing the file could both insert (single-process adapter, D-012).
+   */
+  insertAgentTask(task: AgentTask, events: AuditEvent[], requestId: string | null, now: Date) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const mine = Object.values(db.agentTasks).filter((t) => t.orgId === task.orgId && t.createdBy === task.createdBy);
+      const same = requestId ? mine.find((t) => t.requestId === requestId) : undefined;
+      if (same) return { ok: false as const, reason: "duplicate_request" as const, taskId: same.id };
+      const active = mine.find((t) => isActiveTask(t, now));
+      if (active) return { ok: false as const, reason: "active" as const, activeTaskId: active.id };
+      if (db.agentTasks[task.id]) throw new Error("Agent task id already exists");
+      db.agentTasks[task.id] = { ...task, requestId };
+      db.auditEvents.push(...events);
+      await this.write(db);
+      return { ok: true as const };
+    });
+  }
+
+  saveAgentTask(task: AgentTask, expectedRevision: number, events: AuditEvent[] = [], now?: Date) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const current = db.agentTasks[task.id];
+      if (current?.revision !== expectedRevision) return { ok: false as const, reason: "revision" as const };
+      if (now && isActiveTask(task, now)) {
+        const other = Object.values(db.agentTasks).find((t) => t.id !== task.id && t.orgId === task.orgId && t.createdBy === task.createdBy && isActiveTask(t, now));
+        if (other) return { ok: false as const, reason: "active" as const, activeTaskId: other.id };
+      }
+      db.agentTasks[task.id] = { ...task, requestId: current.requestId ?? null };
+      db.auditEvents.push(...events);
+      await this.write(db);
+      return { ok: true as const };
     });
   }
 }

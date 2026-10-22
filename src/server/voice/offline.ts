@@ -1,5 +1,7 @@
 import { ActionSchema } from "@/domain/actions";
-import { SpeechError, type CommandInterpreter, type InterpretContext, type Interpretation, type SpeechInput, type SpeechResult, type SpeechToText } from "./ports";
+import { normaliseUnit } from "@/domain/fields";
+import { describeWav, wavData } from "@/lib/wav";
+import { FOCUSED_LINE, SpeechError, type CommandInterpreter, type InterpretContext, type Interpretation, type SpeechInput, type SpeechResult, type SpeechToText } from "./ports";
 
 /**
  * Offline voice components for development and tests (no network, no cost).
@@ -23,14 +25,23 @@ export class MockSpeechToText implements SpeechToText {
   readonly provider = "mock";
   calls = 0;
   /**
-   * @param echo when true and no script entry matches, returns the text after the WAV header
-   *             (dev convenience: send "RIFF....WAVE" + the sentence you want "heard").
+   * @param echo when true and no script entry matches, returns the text in the WAV data chunk
+   *             (dev convenience: send `textAsWav("the sentence you want heard")`).
    */
   constructor(private script: Record<string, string | SpeechError> = {}, private options: { echo?: boolean } = {}) {}
 
   async transcribe({ audio }: SpeechInput): Promise<SpeechResult> {
     this.calls++;
-    const key = Buffer.from(audio).toString("utf8").replace(/^RIFF.{4}WAVE/s, "").trim();
+    const key = Buffer.from(wavData(audio) ?? audio).toString("utf8").trim();
+    // Real microphone audio is binary samples, not a text stand-in: the mock cannot "hear" it.
+    if (!this.script["*"] && /[\u0000-\u0008\u000e-\u001f\ufffd]/.test(key)) {
+      // Real microphone audio: report what arrived (a recording check), never a made-up transcript.
+      const w = describeWav(audio);
+      const facts = w
+        ? ` Received ${w.seconds.toFixed(1)} s of ${w.sampleRate / 1000} kHz ${w.channels === 1 ? "mono" : `${w.channels}-channel`} ${w.bitsPerSample}-bit audio, peak ${w.peakDbfs} dBFS, average ${w.rmsDbfs} dBFS.${w.peakDbfs < -40 ? " That is almost silent: check the microphone and its input level." : w.peakDbfs > -0.5 ? " The level reaches full scale: the recording may be clipped (too loud)." : ""}`
+        : "";
+      throw new SpeechError("EMPTY_TRANSCRIPT", `Recording check (offline test provider, no speech recognition):${facts} Type the command instead, or enable real speech recognition after approval.`);
+    }
     const entry = this.script[key] ?? this.script["*"] ?? (this.options.echo && key ? key : undefined);
     if (entry === undefined) throw new SpeechError("EMPTY_TRANSCRIPT", "No speech was recognised (mock).");
     if (entry instanceof SpeechError) throw entry;
@@ -40,6 +51,7 @@ export class MockSpeechToText implements SpeechToText {
 
 const FIELD_WORDS: Record<string, "quantity" | "unit" | "selling_rate" | "discount_or_scheme"> = {
   quantity: "quantity",
+  quantities: "quantity",
   qty: "quantity",
   unit: "unit",
   units: "unit",
@@ -48,63 +60,232 @@ const FIELD_WORDS: Record<string, "quantity" | "unit" | "selling_rate" | "discou
   discount: "discount_or_scheme",
   scheme: "discount_or_scheme",
 };
+const NUMERIC_FIELDS = new Set(["quantity", "selling_rate"]);
 
-const NUMBER_WORDS: Record<string, string> = {
-  one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8", nine: "9", ten: "10",
-  eleven: "11", twelve: "12", thirteen: "13", fourteen: "14", fifteen: "15", sixteen: "16", seventeen: "17",
-  eighteen: "18", nineteen: "19", twenty: "20", thirty: "30", forty: "40", fifty: "50", hundred: "100",
+const SMALL: Record<string, number> = {
+  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
 };
+const TENS: Record<string, number> = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+const DIGITS = /^-?\d+(?:[.,]\d+)*$/;
 
-const clean = (s: string) => s.trim().replace(/^(the|a|an)\s+/i, "").replace(/[.?!]+$/, "").trim();
-const value = (s: string) => NUMBER_WORDS[clean(s).toLowerCase()] ?? clean(s);
+/**
+ * Reads one number from the start of `words` — digits ("30", "1,000", "-3") or English
+ * number words ("thirty four", "three hundred", "one hundred and twenty") — and says how
+ * many words it used. Stops at the first word that is not part of a number, so in
+ * "thirty for Raju" the number is 30 and "for" is left for the retailer.
+ */
+export function readNumber(words: string[]): { value: string; used: number } | null {
+  if (words.length === 0) return null;
+  let i = 0;
+  let sign = "";
+  if (words[0] === "minus" || words[0] === "negative") {
+    sign = "-";
+    i = 1;
+  }
+  if (i < words.length && DIGITS.test(words[i])) return { value: (sign && !words[i].startsWith("-") ? "-" : "") + words[i], used: i + 1 };
+  let total = 0;
+  let current = 0;
+  let any = false;
+  for (; i < words.length; i++) {
+    const w = words[i];
+    const rem = current % 100;
+    // Only well-formed English numbers: "thirty four" yes; "thirty forty" or "four five" are two numbers.
+    if (w in SMALL && (rem === 0 || (rem >= 20 && rem % 10 === 0 && SMALL[w] < 10)) && !(any && rem === 0 && current === 0 && total === 0)) current += SMALL[w];
+    else if (w in TENS && rem === 0 && !(any && current === 0 && total === 0)) current += TENS[w];
+    else if (w === "hundred" && any && current > 0 && current < 100) current *= 100;
+    else if (w === "thousand" && any && current > 0) {
+      total += current * 1000;
+      current = 0;
+    } else if ((w === "a" || w === "an") && !any && words[i + 1] === "hundred") {
+      current = 1;
+      any = true;
+      continue;
+    } else if (w === "and" && any && (words[i + 1] ?? "") in { ...SMALL, ...TENS }) continue;
+    else break;
+    any = true;
+  }
+  return any ? { value: sign + String(total + current), used: i } : null;
+}
+
+const strip = (s: string) => s.trim().replace(/^(?:the|a|an)\s+/i, "").replace(/[.?!,]+$/, "").trim();
+/** "this product", "that line", "it" … → the line the employee has selected. */
+const DEICTIC = /^(?:(?:this|that|the selected|the current|selected|current)(?:\s+(?:product|line|item|row))?|it)$/i;
+const product = (s: string) => (DEICTIC.test(strip(s)) || DEICTIC.test(s.trim().replace(/[.?!]+$/, "")) ? FOCUSED_LINE : strip(s));
+const GENERIC = new Set(["store", "stores", "general", "kirana", "shop", "mart", "the", "and", "of", "traders", "provision", "brothers"]);
+const nameWords = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+
+/** True when at least half of the spoken (non-generic) words appear in one retailer name on this document. */
+function looksLikeRetailer(spoken: string, context: InterpretContext): boolean {
+  const said = nameWords(spoken).filter((w) => !GENERIC.has(w));
+  if (said.length === 0) return false;
+  return context.retailers.some((r) => {
+    const known = new Set(nameWords(r));
+    return said.filter((w) => known.has(w)).length / said.length >= 0.5;
+  });
+}
+
+type Slots = { action: Record<string, unknown>; notes: string[] } | { reason: string };
+
+/**
+ * "change/set/update/make … <field> … to <value> …" as explicit slots: product, field,
+ * value and an optional retailer, each in one place. Accepted shapes (any casing):
+ *   <P> <F> [for|at|in <R>] to <V> [for|at|in <R>]      "Change Colgate quantity to 30 for Raju General Store"
+ *   [the] <F> of <P> [for|at|in <R>] to <V> [for|… <R>]  "Set the quantity of Colgate to 30 for Raju General Store"
+ *   <P>'s <F> to <V> …  ·  the/its <F> to <V> (selected line)
+ *   <P> <F> to <V> <R>   (no "for" — only when <R> resembles a retailer on this document; flagged for checking)
+ * The value must be exactly one number for quantity/rate. Anything else is "unsupported"
+ * with a reason; names are resolved (or questioned) later by the server, never here.
+ */
+function parseUpdate(body: string, context: InterpretContext): Slots | null {
+  const fieldAlt = Object.keys(FIELD_WORDS).join("|");
+  const split = body.match(/^(.+?)\s+to\s+(.+)$/i);
+  if (!split) return null;
+  const [, left, right] = split;
+  const fieldHits = left.match(new RegExp(`\\b(${fieldAlt})\\b`, "gi")) ?? [];
+  if (fieldHits.length !== 1) return fieldHits.length === 0 ? null : { reason: "I heard more than one field to change. Change one field at a time." };
+  const field = FIELD_WORDS[fieldHits[0].toLowerCase()];
+  const notes: string[] = [];
+
+  // Left side: which line, and possibly which retailer.
+  let productText: string | null = null;
+  let retailerLeft: string | null = null;
+  const l = left.trim().replace(/^(?:the|its)\s+/i, "");
+  let m: RegExpMatchArray | null;
+  if ((m = l.match(new RegExp(`^(?:${fieldAlt})$`, "i")))) productText = null;
+  else if ((m = l.match(new RegExp(`^(?:${fieldAlt})\\s+of\\s+(.+)$`, "i")))) productText = m[1];
+  else if ((m = l.match(new RegExp(`^(.+?)(?:'s)?\\s+(?:${fieldAlt})(?:\\s+(?:for|of|at|in)\\s+(.+))?$`, "i")))) {
+    productText = m[1];
+    retailerLeft = m[2] ?? null;
+  } else return { reason: "I could not tell which product to change. Say e.g. \"Change Colgate quantity to 30 for Raju General Store\"." };
+  if (productText && !retailerLeft) {
+    const r = productText.match(/^(.+?)\s+(?:for|at|in)\s+(.+)$/i);
+    if (r) [productText, retailerLeft] = [r[1], r[2]];
+  }
+
+  // Right side: the value, then possibly the retailer.
+  let value: string;
+  let tail: string[];
+  if (NUMERIC_FIELDS.has(field)) {
+    const words = right.trim().replace(/[.?!]+$/, "").split(/\s+/);
+    const lower = words.map((w) => w.toLowerCase());
+    const n = readNumber(lower);
+    if (!n) return { reason: `I did not hear a number for the new ${field === "quantity" ? "quantity" : "rate"}. Say the number clearly, e.g. "to 30".` };
+    value = n.value;
+    tail = words.slice(n.used);
+    if (tail.length && readNumber(tail.map((w) => w.toLowerCase()))) {
+      return { reason: `I heard more than one number ("${words.slice(0, n.used + 1).join(" ")}"). Say the new ${field === "quantity" ? "quantity" : "rate"} once.` };
+    }
+    // A unit after the number ("30 boxes") is not changed by this command; say so.
+    if (tail.length && normaliseUnit(tail[0]) !== null) {
+      notes.push(`"${tail[0]}" was heard after the number; only the ${field === "quantity" ? "quantity" : "rate"} changes, not the unit.`);
+      tail = tail.slice(1);
+    }
+  } else {
+    const r = right.match(/^(.+?)\s+(?:for|at|in)\s+(.+)$/i);
+    value = strip(r ? r[1] : right);
+    tail = r ? ["for", ...r[2].split(/\s+/)] : [];
+  }
+
+  let retailerRight: string | null = null;
+  if (tail.length) {
+    if (/^(?:for|at|in|of)$/i.test(tail[0])) retailerRight = tail.slice(1).join(" ");
+    else if (looksLikeRetailer(tail.join(" "), context)) {
+      retailerRight = tail.join(" ");
+      notes.push(`No "for" was heard between ${value} and the retailer name. Check that the ${field === "quantity" ? "quantity" : "value"} is right.`);
+      if (/4$/.test(value)) notes.push(`Speech recognition can hear "thirty for …" as "34". Check that you meant ${value}.`);
+    } else return { reason: `I understood the new value as ${value}, but not "${tail.join(" ")}". Say it again, e.g. "… to ${value} for <retailer>".` };
+  }
+  if (retailerLeft && retailerRight && strip(retailerLeft).toLowerCase() !== strip(retailerRight).toLowerCase()) {
+    return { reason: `I heard two retailers ("${strip(retailerLeft)}" and "${strip(retailerRight)}"). Name one retailer.` };
+  }
+  const retailer = retailerLeft ?? retailerRight;
+  return {
+    action: {
+      action: "update_order_line",
+      product: productText === null ? FOCUSED_LINE : product(productText),
+      field,
+      new_value: value,
+      ...(retailer ? { retailer: strip(retailer) } : {}),
+    },
+    notes,
+  };
+}
 
 /**
  * Deterministic English command grammar. OFFLINE STAND-IN for the LLM interpreter:
- * it understands a few fixed sentence shapes and returns "unsupported" for anything else
- * (it never guesses). Production interpretation is the Gemini interpreter (prepared).
+ * explicit sentence rules plus the names of the retailers on the open document; it
+ * returns "unsupported" with a reason rather than guess. It only proposes: the server
+ * resolves every name against the batch, validates values and asks for confirmation.
  */
 export class RuleBasedInterpreter implements CommandInterpreter {
   readonly provider = "rules";
 
-  async interpret(text: string, _context: InterpretContext): Promise<Interpretation> {
-    const t = text.trim().replace(/\s+/g, " ").replace(/^please\s+/i, "");
-    const fields = Object.keys(FIELD_WORDS).join("|");
+  async interpret(text: string, context: InterpretContext): Promise<Interpretation> {
+    const t = text
+      .trim()
+      .replace(/\s+/g, " ")
+      .replace(/^(?:please|ok(?:ay)?|hey)[, ]+/i, "")
+      .replace(/[.?!]+$/, "")
+      // "from the order/list" names the document, not a retailer.
+      .replace(/\s+from\s+(?:the|this)\s+(?:order|list|slip|document)$/i, "");
     let m: RegExpMatchArray | null;
 
-    // "change the cooking oil quantity for Sharma Store to 12"
-    if ((m = t.match(new RegExp(`^(?:change|set|update|make)\\s+(.+?)\\s+(${fields})\\s+(?:for|of|at|in)\\s+(.+?)\\s+to\\s+(.+)$`, "i")))) {
-      return this.ok({ action: "update_order_line", product: clean(m[1]), field: FIELD_WORDS[m[2].toLowerCase()], retailer: clean(m[3]), new_value: value(m[4]) });
+    // Financial or posting requests are outside the assistant's scope, even inside other commands.
+    if (/\b(?:invoices?|billing|bills?|payments?|pay|credit|ledger|post(?:ing)?|send)\b/i.test(t)) {
+      return { kind: "unsupported", reason: "Invoices, payments, credit and posting are not handled by the assistant. It only edits and prepares draft orders for your approval." };
     }
-    // "set the Maggi quantity to 5"
-    if ((m = t.match(new RegExp(`^(?:change|set|update|make)\\s+(.+?)\\s+(${fields})\\s+to\\s+(.+)$`, "i")))) {
-      return this.ok({ action: "update_order_line", product: clean(m[1]), field: FIELD_WORDS[m[2].toLowerCase()], new_value: value(m[3]) });
+    // Agent task (D-034): "Process today's distributor slips and prepare draft orders for each retailer."
+    if (
+      /^(?:process|handle|go through|work through|prepare)\b/i.test(t) &&
+      /\b(?:slips?|documents?|uploads?|draft orders?)\b/i.test(t) &&
+      !/\b(?:yesterday|tomorrow|last|next|week|month)\b/i.test(t)
+    ) {
+      return { kind: "task", task: "process_documents", day: "today" };
+    }
+    // Undo / approve / read-only questions (no data is changed by these).
+    if (/^(?:undo|revert|reverse)\b/i.test(t)) return { kind: "undo" };
+    if (/^(?:approve|finali[sz]e|confirm)\b/i.test(t)) return { kind: "approve" };
+    if (/\bmissing\b/i.test(t) && /^(?:tell|show|list|what|which|is|are|any)\b/i.test(t)) return { kind: "query", query: "missing_info" };
+    if (/\b(?:needs?|needing|requires?)\s+(?:a\s+)?review\b|\b(?:problems|issues|to check)\b/i.test(t) && /^(?:tell|show|list|what|which|are|any)\b/i.test(t)) {
+      return { kind: "query", query: "needs_review" };
+    }
+
+    if ((m = t.match(/^(?:change|set|update|make)\s+(.+)$/i))) {
+      const slots = parseUpdate(m[1], context);
+      if (slots && "reason" in slots) return { kind: "unsupported", reason: slots.reason };
+      if (slots) return this.ok(slots.action, slots.notes);
     }
     // "move Kurkure from Laxmi Provision to Sai Krupa Mart" / "move Kurkure to Sai Krupa Mart"
     if ((m = t.match(/^move\s+(.+?)\s+from\s+(.+?)\s+to\s+(.+)$/i))) {
-      return this.ok({ action: "move_order_line", product: clean(m[1]), retailer: clean(m[2]), to_retailer: clean(m[3]) });
+      return this.ok({ action: "move_order_line", product: product(m[1]), retailer: strip(m[2]), to_retailer: strip(m[3]) });
     }
     if ((m = t.match(/^move\s+(.+?)\s+to\s+(.+)$/i))) {
-      return this.ok({ action: "move_order_line", product: clean(m[1]), to_retailer: clean(m[2]) });
+      return this.ok({ action: "move_order_line", product: product(m[1]), to_retailer: strip(m[2]) });
     }
-    // "remove Lux Soap from Sai Krupa Mart" / "remove Lux Soap"
-    if ((m = t.match(/^(?:remove|delete)\s+(.+?)\s+from\s+(.+)$/i))) {
-      return this.ok({ action: "remove_order_line", product: clean(m[1]), retailer: clean(m[2]) });
+    // "remove Lux Soap from/for Sai Krupa Mart" / "remove Lux Soap"
+    if ((m = t.match(/^(?:remove|delete)\s+(.+?)\s+(?:from|for|at)\s+(.+)$/i))) {
+      return this.ok({ action: "remove_order_line", product: product(m[1]), retailer: strip(m[2]) });
     }
     if ((m = t.match(/^(?:remove|delete)\s+(.+)$/i))) {
-      return this.ok({ action: "remove_order_line", product: clean(m[1]) });
+      return this.ok({ action: "remove_order_line", product: product(m[1]) });
     }
     // "add 5 box Lux Soap for Sai Krupa Mart"
-    if ((m = t.match(/^add\s+(\S+)\s+(\S+)\s+(?:of\s+)?(.+?)\s+(?:for|to)\s+(.+)$/i))) {
-      return this.ok({ action: "add_order_line", quantity: value(m[1]), unit: clean(m[2]), product_name: clean(m[3]), retailer: clean(m[4]) });
+    if ((m = t.match(/^add\s+(.+?)\s+(?:for|to)\s+(.+)$/i))) {
+      const words = m[1].split(/\s+/);
+      const n = readNumber(words.map((w) => w.toLowerCase()));
+      const unit = n ? words[n.used] : undefined;
+      const name = n ? words.slice(n.used + 1).join(" ").replace(/^of\s+/i, "") : "";
+      if (n && unit && name) return this.ok({ action: "add_order_line", quantity: n.value, unit: strip(unit), product_name: strip(name), retailer: strip(m[2]) });
     }
-    return { kind: "unsupported", reason: "I could not understand that as an order change. Try e.g. \"change the Maggi quantity for Sharma Store to 12\"." };
+    return { kind: "unsupported", reason: "I could not understand that as an order change. Try e.g. \"Change Colgate quantity to 30 for Raju General Store\"." };
   }
 
-  private ok(candidate: Record<string, unknown>): Interpretation {
+  private ok(candidate: Record<string, unknown>, notes: string[] = []): Interpretation {
     const parsed = ActionSchema.safeParse(candidate);
     if (!parsed.success || parsed.data.action === "revert_change") {
       return { kind: "unsupported", reason: "The command was understood but is not a permitted change." };
     }
-    return { kind: "action", action: parsed.data };
+    return notes.length ? { kind: "action", action: parsed.data, notes } : { kind: "action", action: parsed.data };
   }
 }

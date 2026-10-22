@@ -1,6 +1,6 @@
 # DESIGN.md — Conversational AI Agent for Distributor Operations
 
-> **Status of this document:** v1.3 (2026-10-19). In-page confirmation dialog verified in the browser (§J.0.4); review findings P-015–P-026 resolved; Backend-first phase implemented and verified offline (§E.12); frontend deferred (D-020). Gemini chosen as extraction provider (D-019); adapter prepared but **not active** (§E.11). Primary scope = First Use Case (§A.0); its workflow runs end to end on synthetic documents (§E.0). Workflow 1 first slice implemented and verified locally (§E.0). Extraction provider decision **pending** (D-014, §I.1).
+> **Status of this document:** v1.15 (2026-10-22). Agent Phase 2 document workflow implemented as a single-process prototype (§E.16, D-035); Phase 3 not started; voice stays disabled by default. Gnani key configured (not yet used). Gnani voice assistant implemented and verified offline with the mock provider (§E.13, §J.0.5); Gnani itself never called. In-page confirmation dialog verified in the browser (§J.0.4); review findings P-015–P-026 resolved; Backend-first phase implemented and verified offline (§E.12); frontend deferred (D-020). Gemini chosen as extraction provider (D-019); adapter prepared but **not active** (§E.11). Primary scope = First Use Case (§A.0); its workflow runs end to end on synthetic documents (§E.0). Workflow 1 first slice implemented and verified locally (§E.0). Extraction provider decision **pending** (D-014, §I.1).
 > This file is the persistent source of truth for product, design, architecture and implementation decisions. Read it before any significant change; update it after.
 >
 > **Legend used throughout**
@@ -348,6 +348,7 @@ Display rules:
 - Languages: Hindi, English, Hinglish, and regional languages per pilot [OPEN-Q5] — subject to Gnani's verified language support.
 - Agent replies in text always; spoken (TTS) reply optional [OPEN, depends on Gnani capabilities].
 - Fallback: if Gnani unavailable, text chat continues to work.
+- **Implemented 2026-10-19 (§E.13):** push-to-talk (click to start, click to stop, auto-stop at 25 s), transcript shown before anything changes, request-worded confirmation for every change, typed fallback. Spoken replies (TTS) and continuous listening are not built.
 
 ### D.5 Form population by agent
 - The agent never writes directly to the database. It emits **structured proposed operations** (e.g., `set_field`, `add_line`, `update_line`, `remove_line`, `select_retailer`) that the backend validates and the UI applies.
@@ -460,9 +461,9 @@ Extraction provider is chosen by `EXTRACTION_PROVIDER` (see `.env.example`); **d
 - Backend validates each operation (existence of product/retailer IDs within org, unit validity, rules) before applying.
 - Model provider and model selection are [OPEN-Q7]. If Claude is used, prefer current Claude models with structured tool use.
 
-### E.6 Gnani integration [OPEN-Q4]
+### E.6 Gnani integration [verified from docs 2026-10-19 — see §E.12 item 5 and §E.13]
 - Intended role: speech-to-text (and possibly TTS / voice-agent features) for Indian languages.
-- **No endpoints, SDKs, auth methods, streaming vs. batch modes, latency, or language lists are assumed.** These will be recorded here only after reading the documentation actually available to the project.
+- Endpoint, auth, formats, languages and errors were verified from docs.gnani.ai on 2026-10-19 (§E.12 item 5). Pricing, limits and data retention are still open (OPEN-Q28…Q31).
 - Integration must be server-mediated (API keys never exposed to browser) unless Gnani documents a supported client-token flow.
 
 ### E.7 Document extraction
@@ -612,8 +613,8 @@ Speech recognition and LLM interpretation never touch storage; only `ActionServi
 | Manual correction by IDs | `POST /api/batches/:id/edits` `{ op, expectedRevision, requestId? }` → field edits applied (`status: "applied"`, `replayed`); destructive ops (delete/move line, remove retailer) → `status: "proposal_created"` (confirm via proposals endpoint); same `requestId` + different op → 409 `IDEMPOTENCY_KEY_REUSED` |
 | Preview a structured action (manual or voice) | `POST /api/batches/:id/actions/preview` `{ action, via }` → proposal / clarification / validation error |
 | Confirm or reject a proposal | `POST /api/batches/:id/proposals/:proposalId/confirm` · `/reject` |
-| Transcribe voice audio | `POST /api/voice/transcriptions` (multipart `audio`, `language?`, `requestId?`) → `{ transcription }` |
-| Interpret a command (text or transcription) | `POST /api/batches/:id/commands` `{ text } | { transcriptionId }` → proposal / clarification / unsupported |
+| Transcribe voice audio | `POST /api/voice/transcriptions` (multipart `audio`, `language?`, `requestId?`, `batchId?` — names on that document become recognition hints) → `{ transcription }`; WAV > 30 s → 413 `AUDIO_TOO_LONG` |
+| Interpret a command (text or transcription) | `POST /api/batches/:id/commands` `{ text } | { transcriptionId }`, `requestId?`, `context?: { focusedRowId? }` → `proposal_created` (`replayed` on retry) / `clarification_required` (with the understood `action`) / `unsupported` / `answer` / `approval_requested` |
 | Approve corrected data → drafts per retailer | `POST /api/batches/:id/confirm` `{ revision }` |
 | Order with audit history | `GET /api/orders/:id` |
 | Batch audit history | `GET /api/batches/:id/audit` |
@@ -624,7 +625,7 @@ Speech recognition and LLM interpretation never touch storage; only `ActionServi
 
 **5. Gnani — verified from docs.gnani.ai (2026-10-19)**
 - Product: Gnani **Speech APIs** (Prisma v2.5 STT). Separate from Gnani **Agent Builder** (telephony voice agents) — not used; STT is not a conversational agent, interpretation is ours.
-- REST STT: `POST https://api.vachana.ai/stt/v3`, `multipart/form-data`, header `X-API-Key-ID: <key>`; fields `audio_file` (WAV, MP3, OGG, FLAC, AAC, M4A; 8–44.1 kHz; ≤ 60 s, ideal ≤ 30 s), `language_code` (10 languages incl. `en-IN` which accepts English-Hindi mixed audio, `hi-IN`), `format` (`verbatim` | `transcribe` = inverse text normalisation: spoken numbers → digits), optional `bias_list` (≤ 100 single letter-only words) + `bias_score`. Response `{ success, request_id, timestamp, transcript }` — **no confidence score**. Errors 400 / 429 / 500 / 503. Realtime WebSocket (`wss://api.vachana.ai/stt/v3/stream`, PCM16 8/16 kHz) and Batch exist; not needed now. Only a Python SDK exists → our adapter uses documented REST via `fetch`.
+- REST STT: `POST https://api.vachana.ai/stt/v3`, `multipart/form-data`, header `X-API-Key-ID: <key>`; fields `audio_file` (WAV, MP3, OGG, FLAC, AAC, M4A; 8–44.1 kHz; ≤ 60 s per the overview but **≤ 30 s per the API reference** — we enforce 30 s (OPEN-Q38)), `language_code` (10 languages incl. `en-IN` which accepts English-Hindi mixed audio, `hi-IN`), `format` (`verbatim` | `transcribe` = inverse text normalisation: spoken numbers → digits), optional `bias_list` (≤ 100 single letter-only words) + `bias_score`. Response `{ success, request_id, timestamp, transcript }` — **no confidence score**. Errors 400 / 429 / 500 / 503. Realtime WebSocket (`wss://api.vachana.ai/stt/v3/stream`, PCM16 8/16 kHz) and Batch exist; not needed now. Only a Python SDK exists → our adapter uses documented REST via `fetch`.
 - Credentials: one Gnani API key (`GNANI_API_KEY`, server-side). The older `asr.gnani.ai` interface (token + access key + certificate) seen on GitHub differs — confirm which applies to your account.
 - **Unresolved (OPEN-Q28…Q31):** pricing; rate/concurrency limits; data retention and training use of audio/transcripts; key format/how to obtain; browser recording format (Chrome records WebM, which is **not** supported — frontend must record OGG/M4A/WAV or convert).
 
@@ -649,10 +650,165 @@ Speech recognition and LLM interpretation never touch storage; only `ActionServi
 | Voice: STT port + Gnani REST adapter (**prepared, never called**) + mock; interpreter port + rule-based (offline, default) + Gemini interpreter (**prepared, never called**) | Implemented & tested with fakes | `src/server/voice/*` |
 | Endpoints (17 API routes) | Built; live smoke test on dev server (synthetic slip, separate test org) passed | `src/app/api/**` |
 | Draft orders: per retailer, carry `orgId`, audit `draft_order_created` | Implemented & tested | existing + service |
-| Not built (deliberately): frontend for voice/proposals; editing drafts after approval; Supabase adapters/RLS; real auth; retailer master data; audio storage; Gnani realtime/batch; TTS | — | — |
+| Not built (deliberately): full frontend redesign (a minimal voice panel exists, §E.13); editing drafts after approval; Supabase adapters/RLS; real auth; retailer master data; audio storage; Gnani realtime/batch; TTS | — | — |
 
 Live smoke test (dev server, org `smoke-org`, synthetic s02): upload → job state `in_review` → extraction record → typed command "Change the surf excel quantity for Annapurna Stores to 12" → `proposal_created` with the exact structured action and `requiresConfirmation: true` → disallowed field `credit_limit` → 422 `VALIDATION_FAILED` → other org confirm → 404 → confirm → applied; second confirm → `alreadyDecided: true` → voice transcription → 503 `FEATURE_DISABLED` (default) → approval → 3 drafts (2/3/1 lines) → order audit and batch audit with actor/channel.
 
+### E.13 Gnani voice assistant (implemented 2026-10-19, offline-verified; Gnani **not called**)
+**Pipeline (reuses §E.12, nothing rebuilt):** browser records WAV (D-028) → `POST /api/voice/transcriptions` (Gnani adapter or mock; org-scoped, rate-limited, idempotent per `requestId` + audio hash) → `POST /api/batches/:id/commands` with `transcriptionId` and the selected line → interpreter (rules offline by default; Gemini prepared) → **intent** → server validation and target resolution → proposal / clarification / answer / approval request → employee confirms in the existing dialog → existing `/proposals/:id/confirm` or `/confirm` applies → screen updated from the server's response.
+
+**Intents** (`Interpretation` in `src/server/voice/ports.ts`):
+| Brief command | Intent | Server behaviour |
+|---|---|---|
+| "Change cooking oil quantity to 12 for Sharma Store." | `action` update_order_line | Resolve retailer then line; validate bounds; proposal (always confirmed) |
+| "Show all products that need review." | `query` needs_review | Read-only list from `validateReview` (line issues + unassigned) |
+| "Move Tata Salt to Sharma Store." | `action` move_order_line | Proposal; confirmation explains from/to |
+| "Remove this product from the order." | `action` remove_order_line with the **focused line** | Selected line id checked against the batch, else clarification |
+| "Undo my last change." | `undo` | D-029: revert / move back / remove added line, as a proposal |
+| "Tell me which information is missing." | `query` missing_info | Read-only list of missing required values |
+| "Approve this order." | `approve` | D-029: `approval_requested` only; never approves |
+Invoices, billing, payments, credit, posting or "send" are refused (`unsupported`) even inside another command. Ambiguous or unknown names → `clarification_required` with candidates; the employee picks one (D-030).
+
+**Safety mapping:** server validation on every action (allowlist + zod + bounds) · org boundary on transcription, batch hint, command, proposal · clarification instead of guessing · every voice/text change and every approval needs explicit confirmation · retries: transcription and command `requestId` replay, exactly-once confirm · audit: applied changes (with `via: "voice"`, transcript, proposal id) and **rejections** (`command_rejected` with outcome `unsupported` / `clarification_required` / `invalid` / `undo_not_possible` / `approval_blocked`, plus `proposal_rejected`) · separate draft per retailer unchanged · no finalisation, invoices, payments or credit · provider timeout (30 s) / 429 / 5xx / network / empty transcript → `SPEECH_FAILED` with a reason, nothing stored, nothing changed.
+
+**Gnani adapter** (`src/server/voice/gnani.ts`, server-only, used only with `SPEECH_PROVIDER=gnani`): documented REST call; `format=transcribe` (digits); `bias_list` = up to 100 single letter-only words from the open document's retailer/product names (`bias_score` 1.0); 30 s timeout → `TIMEOUT`; key only in `X-API-Key-ID`, redacted from logs, never returned. `.env.local` has empty `SPEECH_PROVIDER`, `GNANI_API_KEY`, `SPEECH_LANGUAGE`, `COMMAND_INTERPRETER` lines for the user to fill in; `.env.example` documents them.
+
+**UI** (`src/components/voice-assistant.tsx`, minimal; Figma later): states Ready to listen · Listening · Transcribing · Understanding the command · Clarification required · Confirmation required · Applying the change · Completed successfully · Failed — retry available. Shows the transcript ("Heard: …") and a one-line explanation; typed-command fallback; "Try again" resends with the same `requestId`; selected line shown as "this product". The screen changes only when the server returns the updated view after a confirm; cancel rejects the proposal; failures leave the screen as it was.
+
+**Limits:** English rule grammar only (Hindi/Hinglish needs the Gemini interpreter, OPEN-Q34); no spoken reply (TTS); no streaming; real microphone and real Gnani untested (OPEN-Q37, OPEN-Q40).
+
+### E.14 Browser audio pipeline and how to test it (verified 2026-10-20)
+**Actual pipeline (code: `src/components/voice-assistant.tsx` `startMicRecording`, `src/lib/wav.ts`, `src/server/service.ts` `transcribeOnce`):**
+| Step | What happens | Measured / verified |
+|---|---|---|
+| 1. Capture | `getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })`; the browser's own automatic gain control stays at its default (on in Chrome) | Browser processing: echo cancellation, noise suppression and AGC can alter speech; not yet measured with a real voice |
+| 2. Sample rate | Web Audio `AudioContext` runs at the **device rate** (44.1 kHz on this Mac, often 48 kHz) | 44,100 Hz observed in the built-in browser |
+| 3. Buffering | `ScriptProcessorNode` (4,096 frames, ≈ 93 ms at 44.1 kHz), channel 0 only (mono), float samples collected in memory | Recording starts only after the microphone opens and "Listening…" shows; words spoken before that are lost |
+| 4. Resampling | `encodeWav`: average of the input samples per output sample (box filter) → **16 kHz** | Tone tests: 300–3,000 Hz within 0.5 dB; 6 kHz −2 dB; 7.5 kHz −3 dB; content above 8 kHz is **folded back** (aliased) at only −6 dB (10 kHz) to −10 dB (12 kHz). Weakness: sibilants ("s", "sh") can leak as noise into the band; a proper low-pass filter is a possible improvement (OPEN-Q42) |
+| 5. Encoding | 16-bit signed PCM, clipped to ±1, 44-byte RIFF/WAVE header, mono | Level preserved: −20 dBFS tone in → −20 dBFS peak / −23.1 dBFS average measured by the server |
+| 6. Length | Auto-stop at 25 s; "Discard recording" cancels without sending | 24.9 s auto-stop observed (v1.5); discard sent nothing (v1.11) |
+| 7. Upload | `multipart/form-data` to `/api/voice/transcriptions` with `requestId` and `batchId` | — |
+| 8. Server | Type sniffed from bytes (WebM refused), WAV header parsed, > 30 s refused, **no transcoding**; bytes passed unchanged to the speech provider with `format=transcribe`, `language_code=en-IN`, optional `bias_list` | Audio is never stored |
+
+**What caused the Stage A/B errors — evidence, not assumption:** the Stage A and B clips were generated by macOS `say` directly as 16 kHz mono WAV and sent by the script; they **never passed through the browser recorder or a microphone**, and they were clean (peak −1 to −6 dBFS, `npm run voice-eval -- --check`). So "30 for" → "34", "colagate", "ashirvad attack" and the dropped words came from Gnani's recognition of synthetic speech (and possibly the synthetic voices' speed), not from the browser pipeline. Whether real microphone audio does better or worse is **unknown** until Stage C.
+
+**Testing your own microphone without paid calls:**
+1. Start the app with the offline mock (does not change `.env.local`): `SPEECH_PROVIDER=mock npm run dev`
+2. Open `http://localhost:3000` in your normal Chrome or Edge (the Claude app's built-in browser blocks the microphone), upload a synthetic slip (e.g. `eval/synthetic/images/s02-three-stores.png`), allow the microphone when asked.
+3. Press "Speak a command", say a command, press "Stop and send". The mock does not recognise speech; it replies with a **recording check**: duration, sample rate, channels, bit depth, peak and average level, and warns if the recording is almost silent or clipped. Nothing is changed.
+4. In development the panel shows "download to listen": the exact WAV that would be sent. Listen to it to judge clipping, noise, echo suppression artefacts and cut-off words.
+5. Typed commands still work in this mode and exercise everything after transcription (parsing, confirmation, quantity check, undo).
+No external request is made in these steps.
+
+**Stage C procedure (prepared, NOT executed; needs your approval because it calls Gnani):**
+1. Using steps 1–4 above, record the ten sentences in `eval/voice/cases.json` (exact wording; v10 in Hindi), download each recording and save it as `eval/private/voice-own/v01.wav` … `v10.wav` (git-ignored; never committed).
+2. Offline check, no request: `npm run voice-eval -- --own --check` (format, length 0.5–30 s, not silent, not clipped).
+3. Only after approval: `npm run voice-eval -- --own --allow-paid --max-calls 20 --compare-bias` → at most 20 requests, ≈ 25–60 s of audio, ≈ ₹0.50 at the quoted rate (≤ ₹10 if billed per minute). Same four-layer scoring as Stage B, so results are directly comparable (synthetic voice vs your voice through the browser pipeline).
+4. Your voice is personal data: the recordings stay on this machine in a git-ignored folder; delete them afterwards if you prefer. Gnani's retention of submitted audio is still unknown (OPEN-Q30).
+
+### E.15 Deterministic voice agent — Phase 1 (implemented 2026-10-22, offline-verified; D-034)
+**Scope of Phase 1:** one task type, "Process today's distributor slips and prepare draft orders for each retailer", run by fixed orchestration code. No model plans or chooses tools: the rules interpreter only recognises the request (`{ kind: "task", task: "process_documents", day: "today" }`). Phase 2 (deeper document-workflow integration) and Phase 3 (real microphone and speech provider) are not started.
+
+**Layers (files):**
+| Layer | File | Responsibility |
+|---|---|---|
+| Speech-to-text | existing `src/server/voice/*`, `/api/voice/transcriptions` | unchanged; the agent accepts a `transcriptionId` |
+| Intent | `src/server/voice/offline.ts` (rules), `gemini-interpreter.ts` (prepared) | new `task` intent; the single-document assistant redirects it |
+| Task model + state machine | `src/domain/agent.ts` (pure) | states, allowed transitions, `transition()` (throws on anything else), task/document/pending types, `dayIn()` |
+| Orchestration | `src/server/agent/orchestrator.ts` (`AgentService`) | fixed steps, questions, checkpoints, claims, cancellation, retry, recovery, final report |
+| Tools | `src/server/agent/tools.ts` | closed allowlist, strict argument schemas, known-id guard, backed by `BatchService.forActor` |
+| Existing services | `src/server/service.ts` | org scoping, action layer (proposals), D-033 number confirmation, extraction, approval, audit — unchanged except `extractionInfo()` and the `task` intent case |
+| Persistence | `ports.ts`, `adapters/local.ts` | `agentTasks` collection; revision-checked insert/update with audit events in the same write |
+| API | `src/app/api/agent/tasks/**` | start/list, get, plan, answer, change, approve, cancel, retry |
+| UI | `src/components/agent-panel.tsx` on the documents page | shows state, documents, retailers, plan, questions, changes, approval, outcome, activity log |
+
+**States:** `interpreting → gathering → planning → awaiting_plan_confirmation → executing → (awaiting_clarification ⇄ awaiting_change_confirmation) → awaiting_approval → approving → completed | partially_completed | failed`; `cancelled` from any non-terminal state; `failed`/`partially_completed → gathering` = retry. Working states hold a 2-minute lease; a working task whose lease expired is shown as **interrupted** and can be retried (it first records `failed (interrupted)`, then re-gathers).
+
+**Steps:**
+1. **Gather** (`list_documents`): this organisation's documents uploaded on today's date in Asia/Kolkata (D-034). If none but earlier documents are still open, it asks "Process those instead? yes/no".
+2. **Plan**, shown before anything runs: which documents need reading and with which reader, whether that is paid, which documents are checked, which are skipped (already approved or cancelled) and why, and that approval comes last.
+3. **Execute:**
+   - Reading uses `extract_document`, only for documents that need it. With reading disabled (the default), a document is listed for manual entry and its status is not changed. A paid reader runs only when the plan confirmation carries `allowPaidExtraction: true`.
+   - Each document is then checked with `read_document`, recording its retailers, lines and blocking issues.
+4. **Clarify:** one question per answerable blocking issue (quantity, unit, product name, retailer name).
+   - The answer is validated (one number for quantities).
+   - A valid answer becomes `propose_change`: an id-only action through the shared action layer.
+   - The employee then confirms with the exact number (D-033) or declines.
+   - "skip", a declined change, or 3 invalid answers leave the item for manual review.
+5. **Approve:** only documents with no blocking issues are offered, each with the revision shown. The employee selects documents and confirms in a dialog. Each document goes through the existing approval (`approve_document` → `confirm(batchId, revision)`): one draft per retailer, never combined; a document that changed meanwhile is refused.
+6. **Report:** the outcome is built only from backend-confirmed document states: approved (draft counts), needs attention (manual entry, unresolved issues, not selected) and failed (reading or approval).
+
+**Tool contracts** (all arguments strict; ids must have been returned to this task earlier):
+| Tool | Arguments | Backed by | Changes data? |
+|---|---|---|---|
+| `list_documents` | `{}` | `list()` | no |
+| `read_document` | `{ batchId }` | `view()` | no |
+| `extract_document` | `{ batchId }` | `runExtraction()` (existing status guard) | document extraction state |
+| `propose_change` | `{ batchId, action: update_order_line {product:{id}, field, new_value} \| update_retailer {retailer:{id}, field: retailer_name, new_value}, requestId }` | `previewAction()` | creates a proposal only |
+| `confirm_change` | `{ batchId, proposalId, confirmedValue? }` | `confirmProposal()` (D-033 exact number) | yes, after the employee's decision |
+| `reject_change` | `{ batchId, proposalId }` | `rejectProposal()` | closes the proposal |
+| `approve_document` | `{ batchId, revision }` | `confirm()` (existing approval) | creates drafts, after the employee's approval |
+
+**Security controls:**
+- Every tool runs as the requesting user through the existing org scoping, and another organisation's ids return NOT_FOUND.
+- Tasks are visible only to their creator.
+- Refused before running, and audited as `agent_tool_rejected`: unknown tool names, malformed or extra arguments, name-based targets, and ids not returned earlier.
+- One active task per user.
+- No finalisation, invoices, payments or credit: the financial guard still applies to the request.
+- The client never chooses tools: it can only answer, confirm, decline, approve, cancel or retry.
+
+**Reliability:**
+- Every request carries the task revision it saw; a stale one gets `STALE_REVISION` and leaves the task unchanged.
+- **One active task per user** is enforced inside the storage lock on every write: on insert (P-035) and whenever an update would make a task active again, e.g. a retry (P-037). **Single server process only** — see "Concurrency boundary" below.
+- A working task renews its 2-minute lease at every checkpoint (P-037); only a task that stopped saving for 2 minutes is treated as interrupted.
+- Before any tool runs, each step saves its move into a working state with a 2-minute lease (`begin`, the **claim**, revision-checked), so of two concurrent requests only one runs, and the work in progress is visible.
+- **Cancellation is deterministic (P-036):** cancelling a working task records a request; the worker finishes the operation in progress, starts nothing new and closes the task with what it actually did. Cancelling a waiting task closes it at once. Cancelling an interrupted task re-reads the documents first. Every report lists each document's completed work (`done`).
+- `requestId` makes retried starts and steps return the same task without acting twice.
+- Progress is saved after every document.
+- Cancelling withdraws an open proposal (also when the worker closes a requested cancellation).
+- Retry re-reads the documents: approved ones are skipped and approval is idempotent per revision.
+- An unexpected error is saved on the task as `failed` with the reason.
+
+**Concurrency boundary (verified 2026-10-22):** the JSON adapter serialises every read-modify-write through an in-memory promise queue (`exclusive`) **inside one Node.js process**; it has no file lock, no transaction and no database constraint. Within one process the rules above hold (tested with simultaneous requests and with forced overlaps). **Across processes there is no guarantee:** in a test with two processes inserting a task into the same file at the same moment, *both were told "ok" and only one task remained* in all 5 rounds — the later write silently replaced the earlier one. So running two server processes on one data file can lose any write (tasks, audit events, batches), not only break the one-active-task rule. Enforcing the rules across processes needs a real database: a transaction (or row lock) around check-and-write, a partial unique index such as one active task per (org, user), and conditional updates on `revision` — e.g. the planned Supabase/Postgres adapter. Until then: **run exactly one server process per data directory.**
+
+**Known residual behaviour (documented, not changed):**
+- A cancel arriving while the task waits for a change confirmation withdraws the proposal *before* its own save is confirmed; if a worker claims the task at that moment, the worker's confirmation finds the proposal closed and reports "not changed" (consistent, no data applied).
+- A cancellation requested while the *last* document is being approved ends the task as `cancelled` although all its work finished; the report lists every completed step and nothing as "not done".
+- A worker slower than 2 minutes inside a single tool call (a very slow real extraction) can still be treated as interrupted; Phase 2's background reading addresses this.
+
+**Audit:** in the same append-only trail as everything else:
+- `agent_task_started`, then `agent_state_changed` (from, to, detail) at each transition.
+- `agent_tool_called` (tool, ok, error code) for every tool call; on a document these also appear in that document's own audit.
+- `agent_tool_rejected` for refused calls.
+- The underlying services still write their own events: extraction, proposals, the D-033 refusals, field changes, `draft_order_created`.
+
+**Limitations (Phase 1):**
+- Steps run inside the request (no background worker): long real extractions would block the request (Phase 2).
+- Answers are typed or come from separate commands. Spoken answers mid-task and spoken replies are not built.
+- Only the answerable blocking issues are asked about. Unassigned lines, duplicate retailers and similar issues are reported for manual review.
+- No product or retailer master data (OPEN-Q19), so names are checked only against the slip itself.
+- The same retailer on two slips gets two drafts. This is flagged by neither the agent nor approval yet (OPEN-Q43).
+- The orchestrator holds the task in one process (local JSON adapter); a shared database is needed for several server instances.
+
+### E.16 Agent Phase 2 — document-processing workflow (implemented 2026-10-22, offline-verified; D-035)
+**Prototype only.** Single server process, local JSON storage, offline/mock readers. Not production-ready (see limits below).
+
+| Stage | Implementation | Where |
+|---|---|---|
+| 1 List & select | The plan lists every gathered document with its action (`read` / `wait` / `check` / `skip`) and a note; the employee ticks documents; plan confirmation carries `batchIds`. Refused (task unchanged): empty, duplicate, unknown, another organisation's, or already finished ids. Unselected documents are not touched and are reported "Not selected" | `plan()`, `confirmPlan()`, plan route |
+| 2 What needs reading | uploaded / previously failed / stuck → read; **already being read by another operation → wait for it (polling, no second read)**; already read or corrected → check only; approved / cancelled → skip | `plan()`, `execute()`, `waitForReading()` |
+| 3 Read & track | Existing `runExtraction` via the `extract_document` tool. Per-document status: `pending → reading → ready / needs_review / extraction_failed / needs_manual_entry`, later `approved` / `approval_failed`. In the app, steps that read run **in the background** after the request has claimed the task (D-035); the panel polls every 2 s | `fork()`, `readDocument()`, container `background: true` |
+| 4 Failed documents | Per document, without restarting the task: **Retry reading** (if the document was read meanwhile, the result is used — never read twice; still being read → wait) and **Enter manually** (existing `startManualEntry`, new `start_manual_entry` tool). The source file is kept; the failure reason is shown. Re-opening a finished task respects the one-active-task rule | `recoverDocument()`, `/documents/:batchId` route |
+| 5 Review | Review data per retailer: product, quantity, unit, rate, scheme, delivery, line ids, link to the document. Questions: missing/unclear quantity, unit, product or retailer name (blocking); **line not linked to a retailer** (answer must match a retailer on that slip — none invented; → move proposal); **unrecognised unit** (warning: "keep" or a known unit); **duplicate line** (warning: "keep" or "remove" → remove proposal) | `reviewDocument()`, `next()`, `answerField()` |
+| 6 Corrections | Questions' answers → `propose_change` (ids only); **typed corrections** for a chosen document → `run_command` → the existing per-document command parser. Always a proposal; quantities need the exact number (D-033), possibly-misheard ones must be typed; replies that are not a change are shown as a notice and change nothing; stale proposals are refused by the existing rules | `correct()`, `/correct` route |
+| 7 Approve | Unchanged mechanism: only documents without blocking issues are offered; the employee confirms in a dialog; each goes through `confirm(batchId, revision)` (blocking validations re-run, changed documents refused, idempotent per revision) | `approve()` |
+| 8 Report | `outcome.documents[]`: per document `result` (approved / needs_attention / failed / not_selected / skipped), `read` (by this task), `corrections`, `orderIds`, `reason`, `link`. Drafts keep `source.batchId` | `reportRows()`; panel "Result per document" |
+
+**Background processing (D-035):** no queue or durable worker existed. Smallest viable implementation, no new infrastructure: the agent service runs the reading step in the same process after the request has saved the task in a working state (the claim). While it runs, a **heartbeat renews the lease** (every 30 s, lease 2 min), also during one long read; progress is saved after each document; a read longer than **3 min** is reported as timed out (the extraction may still finish; "Retry reading" then uses its result); any error is recorded on the task (`failed` with the reason). **Guarantees:** within one live process, work is not duplicated (claims, revision checks, the extraction status guard) and never disappears silently. **Not guaranteed:** durability — if the process stops, the work stops; the task then shows "Interrupted" and cancel/retry re-read the real document states (no corrupted data, but the user must act). A durable queue needs a database (Postgres/Supabase job table with row locks, or a queue service) — not built without approval.
+
+**Extraction provider used:** the offline **synthetic** reader (answer keys of the 5 synthetic slips, `EXTRACTION_PROVIDER=synthetic`) and test **mock/fixture** readers. These are **not** real reading. Real reading (Gemini) remains prepared, unapproved and disabled; the plan refuses paid reading unless explicitly allowed.
+
+**Remaining limits:** single process only (JSON storage, in-memory background work); not durable across restarts; English rule parser; no product/retailer master data (names come only from the slip); repeated retailers across slips stay separate and unflagged (OPEN-Q43); possible duplicate retailers within a slip are reported, not asked; manual entry hands over to the document page (the agent does not collect lines itself); no spoken answers mid-task; P3 (a request refused after its claim records its requestId) still open.
 ### E.11 Environment configuration and secrets (2026-10-19)
 **Purpose of `.env.local`:** machine-specific server configuration and secrets for local development. Next.js loads it on the server; `npm run eval` loads it via `node --env-file-if-exists`. It is git-ignored (`.gitignore`: `.env*.local`), has never been committed (checked `git log --all`), and is created with owner-only permissions (`600`). `.env.example` (committed) documents the same variables with no values.
 
@@ -684,6 +840,7 @@ No other variables are read by the application (verified by searching `process.e
 If a key is ever pasted somewhere public (chat, commit, screenshot): revoke/rotate it in Google AI Studio / Cloud console immediately.
 
 **Current state (2026-10-19, re-checked v0.9):** `GEMINI_API_KEY` **is set** in `.env.local` by the user (verified without displaying it: non-empty, 30–60 characters, no quotes/whitespace, URL-safe characters). `.env.local` is git-ignored, untracked, never committed, permissions `600`. `GEMINI_MODEL` empty → default `gemini-3.8-flash`. No `GOOGLE_API_KEY`/`GEMINI_API_KEY` in the shell environment (the SDK would otherwise auto-detect them; `GOOGLE_API_KEY` takes precedence) — the adapter passes the key explicitly anyway. Active provider on this machine = `synthetic` (offline); application default = `disabled`; **Gemini: configured, never called, not active.**
+**Gnani key (2026-10-19, v1.5):** `GNANI_API_KEY` **is set** in `.env.local` by the user (checked without displaying it: one line, no duplicates, 134 characters, letters/digits/underscore only, no quotes or whitespace, different from the Gemini key). `SPEECH_PROVIDER` is empty, so the app uses `disabled` and Gnani cannot be called. Offline check with a fake network: selecting `gnani` builds the Gnani adapter, the key is sent only as `X-API-Key-ID` to `https://api.vachana.ai/stt/v3`, and error messages/logs never contain it. The key value is absent from `src`, `DESIGN.md` and the build output. Validity can only be proven by the approved controlled test (OPEN-Q40).
 Key-format note: the key does not start with `AIza` (classic Google API key prefix). Google's key docs (read 2026-10-19) describe newer service-account-bound "authorization keys" and state that **unrestricted standard keys are rejected**. Validity can only be proven by a real call; a rejection surfaces as "Gemini rejected the server's credentials" (HTTP 401/403 mapping).
 
 **Steps required before the first real Gemini call**
@@ -781,6 +938,14 @@ Explicit human confirmation required for: submission to billing software; deleti
 | D-025 | 2026-10-19 | Where history lives | In-batch log only; separate audit store | Separate append-only `auditEvents` written in the same atomic save as the change (actor, via, action, entity, target, before, after, revision, requestId, proposalId, time). In-batch `edits` remain as the domain change log for the existing UI | Security audit independent of business records; rollback needs structured before/after | Two histories with different purposes (documented) | **accepted** |
 | D-026 | 2026-10-19 | How the review UI asks for confirmation of destructive changes | Browser-native `confirm()`; in-page dialog | **In-page `ConfirmDialog`** (role `alertdialog`, focus starts on the safe choice, Escape cancels, focus trapped and returned) with server-provided wording (`preview.question`, `preview.confirmLabel`) phrased as a request, never past tense. Also used for "Cancel upload" (buttons "Keep upload" / "Cancel upload") | Native dialog showed past-tense text ("Deleted …") and could not be accepted by browser automation, so the confirm path was untestable end to end; accessibility and wording control | Small component to maintain; future frontend reuses the same `preview.question` | **accepted** |
 | D-027 | 2026-10-19 | What "Cancel upload" does (documenting verified behaviour) | Hard delete; soft cancel | **Soft cancel**: status → `cancelled` (terminal); review data, stored file, extraction record and audit trail are kept; no orders exist; edits, commands and approval are refused (409 `INVALID_STATE`); repeating the cancel is an idempotent success (`alreadyCancelled: true`, no change, no second audit event — P-026); the same file may be uploaded again as a new document. One `cancelled` audit event | Traceability (nothing silently deleted); matches the dialog text | Cancelled documents stay in storage (retention policy for documents not yet defined) | **accepted** |
+| D-028 | 2026-10-19 | How the browser records voice for Gnani (which rejects WebM) | MediaRecorder WebM + server conversion (needs ffmpeg); MediaRecorder OGG/MP4 (browser-dependent); Web Audio raw samples → WAV | Web Audio → 16 kHz mono 16-bit WAV in the browser (`src/lib/wav.ts`), stop at 25 s; server checks the WAV header and refuses > 30 s (`AUDIO_TOO_LONG`) before any provider call | Works the same in every modern browser, no new dependency, documented Gnani format | ~0.5 MB for 15 s; deprecated `ScriptProcessorNode` (fine for short clips; AudioWorklet later) | **implemented** |
+| D-029 | 2026-10-19 | Meaning of "undo", "approve" and questions by voice | Generic history rollback; approve by voice | Questions = read-only answers from the same validation as the screen. Undo = this user's **own latest** correction only (field → exact restore; move → move back; added line → remove); if that one cannot be undone it says so and never skips to an older change. "Approve" never approves: it returns what approval would do (or what blocks it) and the employee approves through the normal `/confirm` with the shown revision | Safe, predictable, reuses existing approval and audit | Undo of a delete is not automatic (add the line again) | **implemented** |
+| D-030 | 2026-10-19 | How "this product" and clarification answers become exact targets | Let the interpreter guess; send ids to the interpreter | The UI sends the selected line id as `context.focusedRowId`; the server checks it belongs to the batch, otherwise asks. A picked clarification candidate is previewed by id through `/actions/preview` (recorded as a manual choice) | The interpreter never sees ids; every target is server-validated | The final change of a clarified command is audited as `manual`, the original command as `command_rejected` (clarification) | **implemented** |
+| D-031 | 2026-10-19 | Audio for the first real Gnani test | Record the user; record staff; synthetic speech | macOS system voices (Indian English, Hindi) speaking fictional commands, sent by a guarded script before any in-app use | Free, repeatable, no personal data, no microphone needed | Synthetic voices are cleaner than real office speech; Stage C (real voice) is still needed | **proposed — awaiting approval** |
+| D-032 | 2026-10-20 | How the offline parser reads update commands | More regex sentence shapes; LLM only | Explicit slots: split at "to"; exactly one field word on the left; product from "<P> <field>" or "<field> of <P>"; retailer after for/at/in on either side; for quantity/rate exactly one number (digits or well-formed number words) and nothing ambiguous after it; words after the number without "for" accepted as a retailer **only** if they resemble a retailer on the open document, and then flagged. The interpreter may attach **notes** (e.g. "thirty for" heard as "34") that the server puts first in the confirmation. Names are still resolved only by the server against the batch | Deterministic, testable, refuses rather than guesses; uses the authorized document context | English only; unusual phrasing is refused (Gemini interpreter remains the route for free speech, OPEN-Q34) | **implemented** |
+| D-033 | 2026-10-20 | How spoken/typed quantities are confirmed | A generic Apply click; read-back by voice; typed only | Proposals for a spoken/typed quantity or rate carry `valueCheck {field, value, before, mustRetype}`. The server applies them only with `confirmedValue` equal to the proposed number (else 409 `CONFIRMATION_REQUIRED`, audited as `confirmation_refused`). The dialog shows the number in a field; when the interpreter flagged it as possibly misheard the field is empty and must be typed. A different number goes through `POST …/proposals/:id/correct` (validated, same channel and transcript, old proposal superseded), then is confirmed with that number. Manual edits, moves, removals and undo are unchanged | The number is the risky part (Stage B: "30 for" → "34" twice); server-enforced so no client can skip it | One more field to look at in the dialog | **implemented** |
+| D-034 | 2026-10-22 | How the voice agent decides what to do | LLM planner choosing tools; deterministic orchestration | Deterministic orchestration (§E.15): fixed steps, closed tool allowlist backed by existing services, the interpreter only recognises the request. Defaults chosen because the review questions were not answered: one approval confirmation listing several documents with a separate result per document; "today" = Asia/Kolkata; same retailer on two slips stays two drafts; paid reading always needs explicit permission in the plan | Predictable, testable, no invented actions or ids; reuses every existing safeguard | Less flexible than a model-driven agent; new task types need code | **implemented (Phase 1)** — defaults open for your review |
+| D-035 | 2026-10-22 | How long agent steps (reading documents) run | Inside the request (Phase 1); in-process background; durable queue/worker (needs a database) | In-process background run owned by the agent service, started after the claim; lease heartbeat, per-document checkpoints, read timeout, failures recorded on the task; durable queue deferred | No new infrastructure; requests return immediately; never silent | Not durable: a process stop interrupts the work (shown as "Interrupted"; cancel/retry reconcile); single process only | **implemented (prototype)** |
 | D-015 | 2026-10-18 | Prevent duplicate orders on repeated approval / re-upload | Disable button only; DB unique constraint; idempotency key | Server-side idempotency: populate is keyed by `(batchId, reviewRevision)`; a batch can be populated once per revision and re-approval returns existing orders. File SHA-256 detects re-upload of the same document. | Client-side guards are not sufficient | Re-population after edits requires a new revision and explicit replace confirmation (not yet built) | **accepted** |
 | D-016 | 2026-10-18 | How the "conversational confirmation" works before Gnani/LLM chat exists | LLM-generated chat; deterministic agent messages from a proposed-action object | Backend builds a structured `ProposedAction` (what will be created) and a deterministic plain-language message from it; user replies via Approve / Request correction / Cancel. Later voice/LLM layers will produce and consume the same `ProposedAction`. | Accurate, testable, no hallucinated summaries; voice can be layered on later | Less natural phrasing for now | **accepted** |
 | D-006 | 2026-10-18 | How the agent changes data | Free-form LLM writes; structured tool-call operations validated by backend | Whitelisted structured operations, backend-validated, audited | Prevents hallucinated writes; enables undo and provenance | More upfront schema work | **proposed** |
@@ -820,6 +985,17 @@ Explicit human confirmation required for: submission to billing software; deleti
 | P-024 | 2026-10-19 | After closing the confirmation dialog, keyboard focus was lost (went to the page body) | Focus returns to the control that opened it | **Confirmed** in browser: the trigger button was disabled while the request ran, so it had already lost focus | — | **Resolved:** the page remembers the trigger and restores focus once the dialog closes and work finishes; falls back to the review heading if that control no longer exists | Browser: Escape-cancel returned focus to the Delete button; delete-confirm moved focus to the review heading |
 | P-025 | 2026-10-19 | Native `confirm()` used past-tense wording and its OK could not be exercised by the test browser (any key resolved as Cancel) | Clear question; full browser test of cancel and confirm | **Confirmed** in browser | Keep native + stub in tests; in-page dialog | **Resolved** by D-026 | `confirm-dialog.test.tsx` (12 tests) + browser runs §J.0.4 |
 | P-026 | 2026-10-19 | A retried "Cancel upload" request returned 409 `INVALID_STATE` instead of an idempotent success | Retry reports "already cancelled" as success | **Confirmed** by API check | Return error with a special code; return success with a flag | **Resolved 2026-10-19:** `cancel` returns `{ status: "cancelled", alreadyCancelled }`; a repeat (sequential or concurrent — a lost write race is re-read) changes nothing and writes no second audit event; cancelling after approval is still refused | `review-fixes.test.ts` P-026 (4 tests; mutation check: removing the guard fails 2); live API: 2 sequential + 3 concurrent repeats → 200, one `cancelled` event |
+| P-027 | 2026-10-19 | Existing voice tests used a fake WAV ("RIFF" + 4 zero bytes + "WAVE" + text), which the new duration check correctly rejects | Test audio is valid WAV | **Confirmed** by the test run (10 failures) | Relax the check for unknown WAV (rejected: weakens the real guard) | Shared `src/lib/wav.ts`; tests use `textAsWav` (valid PCM header, text in the data chunk); the mock provider reads the data chunk | voice/backend/review-fixes tests |
+| P-028 | 2026-10-19 | "Change Surf Excel … for Raju General Store" said "not found on this document" although Surf Excel is on the document (under Annapurna Stores) | Say where it is and let the employee pick it | **Confirmed** in browser | — | Resolver re-checks the whole document and offers the line with its retailer; the UI previews the picked line by id (retailer dropped) | `assistant.test.ts` "a product named under the wrong retailer" |
+| P-029 | 2026-10-19 | After a voice confirmation dialog closed, keyboard focus went to the page body | Focus returns to the command box | **Confirmed** in browser: the text box was disabled while the request ran (same cause as P-024) | — | The panel refocuses the command box once the request finishes | browser check (§J.0.5 #3) |
+| P-030 | 2026-10-19 | Dev server kept serving old command logic after code edits | New code after save | **Confirmed**: the service instance is cached across hot reloads (dev only) | — | Restart the dev server after server-side changes (no production impact) | — |
+| P-031 | 2026-10-19 | With microphone permission denied the panel showed the raw browser text "Permission denied Nothing was changed." | Plain guidance | **Confirmed** in browser | — | `microphoneMessage()` maps NotAllowed/NotFound/NotReadable (and related) errors to plain sentences; explanation punctuation fixed | `voice-assistant.test.tsx` "microphone problems" |
+| P-032 | 2026-10-19 | The offline mock echoed real microphone samples as an 88,000-character "transcript" | Mock refuses audio it cannot read | **Confirmed** in browser (synthetic tone) | — | Mock throws `EMPTY_TRANSCRIPT` ("cannot recognise real speech") for binary audio; text-encoded test WAVs still work | `voice.test.ts` "mock speech provider with real audio" |
+| P-033 | 2026-10-20 | Gnani Stage A transcript "change colagate quantity to 34 raju general store" was not understood; "Set the quantity of Colgate to 30 for Raju General Store" was mis-slotted | Each part in its own slot; unclear input refused or questioned | **Confirmed** by probing the old rules: (1) the value was "everything after *to*", so without "for" it became "34 raju general store"; (2) the first rule treated "of" as a retailer preposition, giving product "the", retailer "Colgate", value "30 for Raju General Store"; (3) compound number words ("thirty four") stayed text; (4) the parser ignored the document's retailer names. The server would have refused all of these values, so no wrong data was possible, but the employee got no useful answer | — | Slot parser (D-032) | `parser.test.ts` |
+| P-034 | 2026-10-20 | Gaps found in the safety review after Stage B: (1) a spoken quantity was applied by a generic "Apply" click — the server did not check that the employee confirmed that number; (2) a misheard number could only be cancelled and re-spoken, not corrected; (3) a recording could not be discarded while listening; (4) with the offline mock, real recordings gave no information about the audio | Explicit number confirmation, correction, discard, diagnosable recordings | **Confirmed** by code review | — | D-033: server-enforced `confirmedValue`, `/correct` endpoint, number field in the dialog (empty when possibly misheard), "Discard recording", mock recording check, development download | `quantity-safety.test.ts`, `voice-assistant.test.tsx`, `voice.test.ts` |
+| P-035 | 2026-10-22 | **P1 (audit):** two simultaneous agent starts both succeeded — two active tasks for one user | Exactly one active task per user | **Confirmed** by probe and code: `start()` listed the user's tasks, then inserted in a separate step; storage only checked the task id | Check-then-insert in the service (not atomic) | Storage-level atomic insert `insertAgentTask(task, events, requestId, now)`: the active-task check (`isActiveTask`: not finished, not interrupted) and the insert with its audit event happen in one `exclusive` section; refused inserts write nothing; a concurrent start with the same requestId returns that task. **Limit:** the JSON adapter serialises within one server process only — two processes sharing the file are not protected (needs a database constraint/transaction) | `agent-concurrency.test.ts` "P1"; HTTP: 5 simultaneous starts → one 200, four 409, one task, one start event |
+| P-036 | 2026-10-22 | **P2 (audit):** cancelling while a document was being read reported "Nothing further was done" although the read completed (document `in_review`) | The outcome lists what was actually done | **Confirmed** by probe and code: (1) cancel built its outcome from its own earlier snapshot and saved first; the worker's next save then failed, so its progress was never stored; (2) a step's first save (the claim) persisted the *waiting* state, so a cancel during the step could not see that work was running | Changing the message only (rejected: the state was wrong too) | Each step now saves its move into a working state with a lease **before** any tool runs (`begin`). Cancel on a working task records `cancelRequested` (`agent_cancel_requested`); the worker finishes the operation in progress, starts nothing new, merges what it did into the stored task and closes it as `cancelled` (approving → cancelled added to the state machine). Every report uses per-document `done` entries (read, changed, drafts created). Cancel while waiting → immediate, with the same accurate report; cancel of an interrupted task re-reads the documents first; a cancel after the work finished is refused and the result stands | `agent-concurrency.test.ts` "P2"; UI test for "Cancelling…" → final outcome |
+| P-037 | 2026-10-22 | Found in the final P1/P2 verification: (R1) **retrying an old task while a newer task was active left two active tasks** — the one-active-task rule was enforced only on insert, not when a retry re-activated a task (a plain sequence, not only a race; an existing test even asserted it); (R5) the lease was set only on state changes, so a long run that kept saving (≈ 4.5 min in the probe) was shown as **interrupted** and could be taken over by a retry, cancel or new start; (R2) when the worker closed a requested cancellation, the "cancellation requested" note was missing from the task's activity log (the audit event was present) | Invariant holds on every write; a working task is never mistaken for an interrupted one; log matches audit | **Confirmed** by probes (2 active tasks; `interrupted: true` while working) | — | `saveAgentTask(…, now)` refuses, inside the storage lock, to save a task that would be active while the owner has another active task (`TASK_ACTIVE`, nothing written); every checkpoint of a working task renews its lease; the worker adds the cancel-request note when merging. The test that asserted two active tasks was corrected | `agent-concurrency.test.ts` "found in final verification"; mutants M7–M9 fail without each fix |
 
 ---
 
@@ -896,6 +1072,13 @@ Goal: test real handwriting and layout **without exposing real retailer data**. 
 | OPEN-Q34 | Hindi/Hinglish voice commands: the offline rule grammar is English-only; production interpretation needs the Gemini interpreter (approval + testing on synthetic commands) | Voice in Hindi | User |
 | OPEN-Q35 | ~~Manual destructive edits~~ **Answered 2026-10-19: server-side confirmation required** (implemented, P-016). Original: Manual destructive edits (delete/move line, remove retailer) from the review UI: require a server-side proposal + confirmation like voice, or treat the UI click as the confirmation and record it? D-021 currently says confirmation is required, but `/edits` does not enforce it (P-016) | P-016 fix | User |
 | OPEN-Q36 | ~~Roles~~ **Answered 2026-10-19: every organisation member may approve for now** (revisit with real auth, OPEN-Q32). Original: Roles inside an organisation: may every member approve drafts, or only designated approvers? No roles exist yet | Authorization | User |
+| OPEN-Q37 | Real microphone test: record a few commands in Chrome/Edge/Safari on the target office PCs (quiet and noisy) and check WAV size/duration and permission prompts. Needs a person speaking; no provider call needed with `SPEECH_PROVIDER=mock` (transcript will be meaningless), so it is best combined with the approved Gnani test | Voice | User |
+| OPEN-Q38 | Gnani maximum audio length: docs say 60 s (overview) and 30 s (API reference). We enforce 30 s server-side and stop recording at 25 s. Confirm with Gnani or in the controlled test | Voice | Gnani / controlled test |
+| OPEN-Q39 | "Undo" twice re-applies the change (undoing the undo). Acceptable, or should undo walk further back through history? | Voice UX | User |
+| OPEN-Q40 | Controlled Gnani test: Stages A–B done (§J.0.6) — key works, latency fine, but "30 for" → "34" is reproducible, end to end 5/9, one wrong proposal with boosting. Decide next step (OPEN-Q41) before Stage C | Voice | User approval |
+| OPEN-Q41 | ~~How to make spoken quantities safe~~ **Partly answered 2026-10-20 (D-033):** every spoken/typed number must be confirmed or typed, and can be corrected before applying. Still open: test real voices (Stage C) to separate synthetic-voice effects from Gnani errors; add spelling variants to `bias_list` (e.g. "Ashirvad") | Voice safety | User |
+| OPEN-Q42 | Browser resampling uses a simple average (box filter): content above 8 kHz aliases into the band at −6 to −10 dB. Replace with a proper low-pass (windowed-sinc) before decimation? Measure first with real recordings (Stage C) | Voice audio quality | Decide after Stage C |
+| OPEN-Q43 | Agent: should the same retailer on two slips of the same day be flagged (or combined) before approval? Currently two separate drafts, not flagged | Agent Phase 2 | User |
 
 ---
 
@@ -979,6 +1162,209 @@ Synthetic set (`eval/synthetic/cases.json`, images via `npm run synthetic:render
 
 **Limitations:** buttons were reached by coordinates/keyboard in the built-in browser (not a scripted end-to-end suite — no Playwright yet); one screenshot did not show the dimmed backdrop although its computed style and click-blocking were verified (later screenshots show it); only Chromium-based browser tested.
 
+### J.0.5 Voice assistant tests and verification (v1.4, 2026-10-19; offline, outbound network blocked)
+Automated (242 tests in 14 files at v1.4; 246 at v1.5, all passing; `tsc` and `next build` pass; no Gnani/Gemini key text in `.next/static`):
+| Required scenario | Where |
+|---|---|
+| Whole flow with the mock provider: audio (valid WAV) → transcription → interpretation → proposal → confirm → change, for all seven brief commands | `src/server/voice/assistant.test.ts` "the seven supported commands" |
+| Quantity update by voice, audited with `via: "voice"` and the proposal id; nothing changes before confirmation | same, test 1 |
+| Ambiguous retailer ("Sharma Store") and product ("oil"), unknown product, product named under the wrong retailer (offers where it is), "this product" with no / foreign selection | same, "ambiguity…" and "a product named under the wrong retailer" |
+| Invalid quantities (negative, zero, text, too large) → `VALIDATION_FAILED`, `command_rejected` audit, no change | same |
+| Destructive command cancelled → proposal rejected (audited), data unchanged, later confirm refused | same, test 4 |
+| Undo: own field change, own move; another user's change is never undone | same, tests 5 and 5b |
+| "Approve this order": blocked document explained (audited), clean document waits for the normal approval step; one draft per retailer | same, test 7 |
+| Financial / posting requests refused | same |
+| Retries: same transcription `requestId` → one provider call; same command `requestId` → same proposal, no second interpretation; key reused for another command → 409; double confirm applies once | same, "retries…" |
+| Other organisation: transcription, document (incl. `batchId` hint) and proposal → `NOT_FOUND` | same |
+| WAV over 30 s refused before the provider is called; provider timeout / unavailable / empty → `SPEECH_FAILED` with reason | same, "audio and provider failures" |
+| Gnani adapter: documented fields, key only in `X-API-Key-ID`, `bias_list`, timeout message, key never in errors | same, "Gnani adapter" |
+| Phrasing variants for the seven commands; unsupported sentences | `src/server/voice/voice.test.ts` |
+| WAV encoding (16 kHz mono PCM16, clipping), duration parsing, bias list rules | `src/lib/wav.test.ts` |
+| UI: states shown, screen updated **only** with the server's view after a confirmed change; cancel → reject, no update; failure → retry with the same `requestId`; recording → transcription → command with selected line; clarification pick → preview by id; answers; approval through `/confirm` | `src/components/voice-assistant.test.tsx` |
+
+Browser (built-in browser, dev server with `SPEECH_PROVIDER=mock` and a scratch `DATA_DIR`, synthetic slip s02; values checked through the API after each step):
+| # | Flow | Observed |
+|---|---|---|
+| 1 | Typed "Change Colgate quantity to 30 for Raju General Store" | Dialog "Change the quantity of "Colgate 100g" from "24" to "30"?"; API still 24 while open; Apply → 30, "Completed successfully", audit `proposal_created` + `set_row_field` |
+| 2 | Click a line, then "Remove this product from the order." | Panel shows the selected line; dialog names "Dettol Soap 75g" at Raju General Store; Cancel → 6 lines, revision unchanged, `proposal_rejected` audited |
+| 3 | "Undo my last change." | Dialog "Undo the change to the quantity of "Colgate 100g": restore "24""; Apply → 24 with source back to AI; focus returns to the command box |
+| 4 | Audio through the API (mock provider, WAV with the text as data): move, wrong-retailer product, invalid quantity, two questions, approve, invoice request, "this product" without selection | Proposal / clarification / `VALIDATION_FAILED` / answers / `approval_requested` / unsupported / clarification; revision unchanged throughout |
+| 5 | Product under the wrong retailer → candidate button → dialog → Cancel | Candidate "Surf Excel 1kg — Annapurna Stores"; dialog for that line; nothing changed |
+| 6 | "Approve this order." → dialog → Cancel | Dialog says draft orders only, nothing invoiced/posted/paid; status stays `in_review`, 0 orders |
+| 7 | 375 px width | No horizontal page scroll; controls wrap |
+
+**v1.5 additions (2026-10-19):**
+| # | Flow | Observed |
+|---|---|---|
+| 8 | Built-in browser microphone | Device present, permission **denied** by the browser pane → panel shows "Microphone access is blocked… type the command instead. Nothing was changed." (P-031) |
+| 9 | Real recorder with a synthetic 440 Hz tone in place of the microphone, stopped by hand after ~3 s | WAV `audio/wav`, RIFF/WAVE, 16 kHz, mono, 16-bit, 2.9 s, 92 KB, expected amplitude; upload carried `batchId` and `requestId`; states Listening → Transcribing → Understanding → Failed (mock cannot read real audio, P-032) |
+| 10 | Same, not stopped | Recording stopped itself; uploaded WAV 24.9 s; server accepted it; mock refused real audio with a clear message; revision unchanged |
+| 11 | Text-encoded WAV through the API: "Set Good Day quantity to 3" | Transcribed by mock → proposal (quantity still 2) → retry returned the same proposal → confirm → 3; second confirm `alreadyDecided`; audit `proposal_created` and `set_row_field` with `via: voice` |
+
+**Not verified:** real microphone capture (browser automation cannot speak; the recorder is covered by unit tests of the encoder and an injected recorder in UI tests) — OPEN-Q37; any real Gnani or Gemini call (not approved).
+
+### J.0.6 Controlled Gnani test — Stage A (1 call) and Stage B (20 calls) done; Stage B FAILED the pass criteria; Stage C not run
+**Goal:** prove the key works and measure, on fictional commands only: transcript accuracy (word error rate) for product/retailer names, whether `bias_list` helps, whether the seven brief commands are understood after transcription, latency, error behaviour, and real cost.
+
+**Test material (prepared, offline):** `eval/voice/cases.json` + `eval/voice/clips/v01–v10.wav` — 10 commands generated with macOS voices Rishi, Tara, Aman (Indian English) and Lekha (Hindi), 16 kHz mono WAV, 1.0–4.6 s each, **21.6 s in total**. Each command lists its expected entities (exact quantity, product, retailer as on the slip) and the words that must be heard. Quantities covered: 30 (v01), 300 spoken as "three hundred" (v08), 13 (v09). v08 and v09 were re-generated on 2026-10-20 to cover 300 and 13; v01 is unchanged, so its real Stage A transcript (`eval/voice/known-transcripts.json`) can be replayed offline. Names come from synthetic slip s02 (fictional). No person is recorded; no real customer data. Listen with `afplay eval/voice/clips/v01.wav`.
+
+**Stage A — one call (key check).** You set nothing in `.env.local` (`SPEECH_PROVIDER` stays empty). Command:
+`npm run voice-eval -- --allow-paid --max-calls 1 --case v01`
+→ 1 request, 3.5 s of audio. Stop here if the result is `AUTH` (key rejected) or anything unexpected.
+
+**Stage B — full set, with and without word boosting.**
+`npm run voice-eval -- --allow-paid --max-calls 20 --compare-bias`
+→ 20 requests (10 clips × 2), 43.3 s of audio (see "Final Stage B plan" below).
+
+**Stage C (optional, separate approval) — your own voice in the app.** Set `SPEECH_PROVIDER=gnani` in `.env.local`, restart the dev server, open a synthetic document in your normal Chrome/Edge at `http://localhost:3100`, allow the microphone, speak at most 5 commands (≤ 5 requests, each ≤ 25 s). Then switch off (below).
+
+**Expected cost:** Gnani publishes no official price list for this API (OPEN-Q28). A Gnani blog quotes STT at **₹30 per audio hour** (unverified for your account). A + B = 45.4 s of audio ≈ **₹0.40**; worst case if every request is billed as a full minute: 21 minutes ≈ **₹10.50**. Stage C adds at most 5 requests (≤ ₹2.50 worst case). Check your Gnani dashboard balance before and after Stage A to learn the real billing unit.
+
+**Safeguards:** the script refuses to run without `--allow-paid`; `--max-calls` (default 1, maximum 20) is checked before anything is sent; it stops at the first `AUTH`, `RATE_LIMITED`, `UNAVAILABLE` or `TIMEOUT` (no retries); only the 10 synthetic clips can be sent; the key is read from `GNANI_API_KEY`, sent only as `X-API-Key-ID`, never printed or saved; results go to `eval/results/voice/real/` (git-ignored) and contain transcripts, timings and Gnani request ids only. The app itself stays `disabled` during Stages A–B.
+
+**Scoring (v1.9, `src/eval/voice-score.ts`)** — four layers per clip, reported separately for baseline and word boosting on the **same audio bytes**:
+| Layer | Measures | Counts as an error |
+|---|---|---|
+| 1. Transcription | WER against the reference text; exact transcript; **quantity heard exactly** (the only number in the transcript equals the expected one); **product words heard**; **retailer words heard** | "34" for "30", two numbers, "colagate" for "Colgate", a different retailer |
+| 2. Parsing | intent and slots from the rule parser | wrong intent, wrong quantity slot, "this product" not recognised |
+| 3. Entity resolution | parsed names resolved against the slip (pure `planAction`/`resolveRetailer` on an in-memory copy): product line, retailer, proposed quantity | clarification, wrong line or retailer, wrong proposed value |
+| 4. End to end | the app would propose exactly the intended change (or answer the intended question) | any of the above that changes the proposal |
+| Strict | end to end **and** every number and name heard exactly | a misspelling rescued by fuzzy matching ("hide and sik") |
+A command the parser accepts is **not** a success unless it also resolves to the intended line, retailer and quantity: replaying Stage A's "change colagate quantity to 34 raju general store" scores quantity ✗, product ✗, retailer ✓, parsed ✓, resolution "clarification (product, not_found)", end to end ✗. Also recorded per request: latency, errors, Gnani request id. v10 (Hindi) is scored on transcription only (OPEN-Q34).
+
+**Pass criteria (proposed, per mode):** key accepted; quantity heard exactly 3/3; end to end ≥ 8/9; no wrong proposal (a proposal whose product, retailer or quantity differs from the intended one — clarifications are acceptable, wrong proposals are not); no request over 5 s. Word boosting is worth enabling if it improves product/retailer words heard without lowering any other score. A fail does not block the offline features — it decides whether to tune `bias_list`, use the Gemini interpreter, or revisit the provider.
+
+**Stage A result (run 2026-10-19 17:17 UTC, approved by the user; exactly 1 request, no bias list):**
+| Clip | Reference | Gnani transcript | Latency | WER | Interpreter |
+|---|---|---|---|---|---|
+| v01 (Rishi, en-IN, 3.5 s) | "Change Colgate quantity to 30 for Raju General Store." | "change colagate quantity to 34 raju general store" | 1.9 s | 33% | Wrong: `new_value` = "34 raju general store" |
+Findings: (1) **key accepted** — the credential and request format work; (2) "thirty for" was heard as **"34"** — a wrong number that looks plausible, which confirms that every voice change must be shown and confirmed before it applies (D-021); here the server would have refused the value anyway (not a plain number → `VALIDATION_FAILED`, audited); (3) "Colgate" → "colagate" (brand name without `bias_list`); "colagate" still matches nothing, so the employee would be asked; (4) dropping "for" broke the rule grammar's retailer pattern. Cost: to be read from the Gnani dashboard (≈ ₹0.03 at the quoted ₹30/hour; ₹0.50 if billed per minute). Result file: `eval/results/voice/real/2026-10-19T17-17-49-450Z.json` (git-ignored). **Stage B not run** (awaits approval).
+
+**Final Stage B plan (v1.9, 2026-10-20) — awaiting approval:**
+- Command: `npm run voice-eval -- --allow-paid --max-calls 20 --compare-bias`
+- Requests: exactly **20** = 10 clips × (baseline, word boosting). The script refuses to start if the run would need more than `--max-calls`; the hard maximum is 20; it stops at the first credential, rate-limit, service or timeout error (no retries).
+- Audio: only the 10 synthetic WAV files in `eval/voice/clips` (macOS synthetic voices, fictional names), 21.6 s per pass, **43.3 s in total**. No microphone, no real person, no customer data; the app stays `SPEECH_PROVIDER` = disabled.
+- Word boosting: `bias_list` = 19 letter-only words from the slip's retailer and product names, `bias_score` 1.0.
+- Cost: ≈ **₹0.36** at the quoted ₹30/audio hour; worst case if each request is billed as a full minute: 20 min ≈ **₹10**. Check the Gnani dashboard after Stage A for the real billing unit.
+- Offline checks done: dry run 9/9 end to end on the reference text; replay of the real Stage A transcript gives end to end 8/9 with the v01 quantity and product errors counted (in a replay both modes use the same recorded transcript, so the bias comparison is only meaningful in the real run).
+
+**Stage B result (run 2026-10-20 09:03 UTC, approved by the user; exactly 20 requests, 43.3 s of synthetic audio, 0 errors, latency 0.33–1.27 s; file `eval/results/voice/real/2026-10-20T09-03-37-873Z.json`, git-ignored):**
+| Clip | Baseline transcript | Boosted transcript | End to end (base / boost) |
+|---|---|---|---|
+| v01 Colgate → 30, Raju General Store | "change colagate quantity to 34 raju general store" | "change colgate quantity to 34 raju general store" | ✗ clarification / ✗ **wrong proposal: Colgate 100g, Raju General Store, 34** |
+| v02 needs review | exact | exact | ✓ / ✓ |
+| v03 move Hide and Seek → Annapurna | "move hide stores" | "move hide stores" | ✗ / ✗ (words lost) |
+| v04 remove this product | exact | exact | ✓ / ✓ |
+| v05 undo | exact | exact | ✓ / ✓ |
+| v06 missing information | "information is missing" | same | ✗ / ✗ (start lost) |
+| v07 approve | exact | exact | ✓ / ✓ |
+| v08 Aashirvaad Atta → 300, New Bharat Kirana | "set ashirvad attack quantity to 300 for new bharat kirana" | same | ✗ / ✗ (product not found → clarification) |
+| v09 Dettol Soap → 13, Raju General Store | "… detole soap to 13 …" | exact | ✓ (rescued, not strict) / ✓ strict |
+| v10 Hindi | "कोलगेट की क्वांटिटी 30 कर दो" (तीस → 30) | same | transcript only |
+
+| Layer (correct/applicable) | Baseline | Boosted |
+|---|---|---|
+| Mean WER | 20.2% | 18.2% |
+| Transcript exact | 4/10 | 5/10 |
+| Quantity heard exactly | 2/3 | 2/3 |
+| Product words heard | 0/4 | 2/4 |
+| Retailer words heard | 3/4 | 3/4 |
+| Intent parsed | 7/9 | 7/9 |
+| Product resolved | 1/4 | 2/4 |
+| Retailer resolved | 3/4 | 3/4 |
+| Quantity proposed | 1/3 | 1/3 |
+| End to end | 5/9 | 5/9 |
+| Strict | 4/9 | 5/9 |
+
+**Against the pass criteria: FAIL.** Key accepted ✓; latency < 5 s ✓; quantity heard 3/3 ✗ (2/3: "30 for" → "34" again in both modes); end to end ≥ 8/9 ✗ (5/9); **no wrong proposal ✗** — with boosting, v01 produced a proposal for the right line and retailer with quantity **34**. That proposal would still need the employee's confirmation, and its dialog would show "from 24 to 34" plus the two warnings ("No 'for' was heard…", "'thirty for' as '34'"); nothing is applied without that click. Findings: (1) word boosting helped product names (0/4 → 2/4: Colgate, Dettol) and lowered no score, but did not fix "Aashirvaad" ("ashirvad attack" — the boosted spelling differs from how it is heard); (2) "30 for" → "34" is reproducible, so it cannot be treated as a one-off; (3) v03 and v06 lost words in both modes — **hypothesis, not confirmed**: these are the fastest synthetic clips (1.2–1.3 s for 4–7 words), so the synthetic voice speed may be the cause rather than Gnani; (4) spoken numbers came back as digits, including Hindi तीस → 30. Cost: ≈ ₹0.36 at the quoted rate (≤ ₹10 if billed per minute) — to be confirmed in the Gnani dashboard. Stage C not run.
+
+**How to switch it off:** (1) leave or set `SPEECH_PROVIDER=` empty in `.env.local` and restart the dev server — the app then refuses all voice transcription (`FEATURE_DISABLED`); (2) the script never runs without `--allow-paid`; (3) to remove access entirely, delete the `GNANI_API_KEY` value from `.env.local` and revoke/rotate the key in the Gnani console.
+
+### J.0.7 Parser regression tests after Gnani Stage A (v1.8, 2026-10-20; offline, network blocked)
+`src/server/voice/parser.test.ts` (67 tests) + 1 UI test + updated expectations — **314 tests in 15 files pass**; `tsc` and `next build` pass; `npm run voice-eval -- --dry-run` 9/9 intents.
+| Area | Covered |
+|---|---|
+| Phrasing | "<P> quantity to N for R", "the quantity of P to N for R", "<P> quantity for R to N", "the quantity of P for R to N", "P's quantity … at R", rate and unit fields, selected line ("the quantity to N", "the quantity of this product") |
+| The real Gnani transcript | "change colagate quantity to 34 raju general store" → slots filled, two warnings; through the service "colagate" matches no product → clarification; with "colgate" → proposal whose question reads `Change the quantity of "Colgate 100g" for Raju General Store from "24" to "34"?` with the warnings first |
+| Numbers | 13, 30, 34, 300, 1,000, 2.5, -3, "minus 3", "thirteen", "thirty", "thirty four", "three hundred", "a hundred", "one hundred and twenty", "two thousand five hundred"; "thirty for Raju" reads 30; "thirty forty", "four five", "thirty thirteen", "fourteen five" are **not** merged |
+| Multi-word names | "Aashirvaad Atta" / "New Bharat Kirana", "Hide and Seek" ↔ "Hide & Seek 120g" |
+| Refused, not guessed | no number, two numbers, two retailers, two fields, words after the number that are not a retailer on this document, no field |
+| Clarified | product on two orders without a retailer, ambiguous retailer ("Raju" → Raju General Store / Raju Traders), unknown retailer, misspelled product |
+| Validation (existing rules) | negative, zero, over 100,000, malformed ("3.5.1") → `VALIDATION_FAILED` |
+| No mutation from parsing | 13 mixed commands interpreted in a row → review data, revision, status identical; no orders; no change/approval audit events |
+| UI | warning and exact line/retailer/old/new value shown in the dialog; Cancel rejects, no confirm request, screen not updated |
+Browser (scratch data, mock speech): the Gnani-style sentence produced exactly that dialog; Cancel → quantity stayed 24.
+
+### J.0.8 Spoken-quantity safety and recording pipeline (v1.11, 2026-10-20; offline, network blocked)
+**362 tests in 17 files pass**; `tsc` and `next build` pass; no provider key/host text in browser bundles; the development recording link is stripped from the production build.
+| Requirement | Test |
+|---|---|
+| 30 vs 34 | `quantity-safety.test.ts`: Stage B transcript → proposal with `valueCheck {34, before 24, mustRetype}`; bare Apply → `CONFIRMATION_REQUIRED`; confirming 30 for a 34 proposal → refused; correct to 30 → new proposal, old superseded and no longer confirmable; confirm 30 → applied once; retry no-op; full audit chain incl. two `confirmation_refused`; undo → 24 |
+| 13, 300 | digits and words ("thirteen", "three hundred") → exact `valueCheck`; wrong confirmation refused; 13 corrected to 30 |
+| Ambiguous / invalid | "30 40", "thirty forty", "lots" → refused before any proposal; corrections to 0, −5, abc, 1,000,000, 3.5.1 → `VALIDATION_FAILED`, original proposal stays open |
+| Scope | moves and manual changes have no number check; only spoken/typed quantity/rate changes can be corrected |
+| Cancellation | reject → unchanged, closed for confirm and correct, audited; nothing to undo afterwards |
+| Authorization | another organisation cannot confirm or correct |
+| UI | misheard number not pre-filled, Apply disabled until typed; typing 30 → correct then confirm with 30; clear number pre-filled and confirmed as shown; impossible correction keeps the dialog open with the reason; Cancel never confirms; number field inside the keyboard focus cycle; "Discard recording" stops the microphone and sends nothing |
+| Recording check | mock reports format and levels; warns when almost silent or clipped |
+
+Browser (built-in browser, scratch data, mock speech): Gnani-style sentence → dialog with empty number field, Apply disabled, server still 24 → typed 30 → `correct` + `confirm` → 30, table "EDITED", audit created/superseded/applied → undo → 24 with source "extracted" → microphone replaced by a generated −20 dBFS tone (real microphone is blocked in the built-in browser): discard sent nothing; 3 s recording at device rate 44.1 kHz → 16 kHz mono 16-bit WAV, server measured −20 dBFS peak / −23.1 dBFS average; development download link present.
+**Not verified:** a real microphone and a real voice (needs your browser; procedure in §E.14).
+
+### J.0.9 Agent Phase 1 tests and verification (2026-10-22; offline, network blocked)
+**390 tests in 19 files pass**; `tsc` and `next build` pass (8 new agent routes); no provider key/host text in browser bundles; `.env.local` untouched.
+| Area | Tests (`src/server/agent/agent.test.ts`, 22; `src/components/agent-panel.test.tsx`, 6) |
+|---|---|
+| State machine | only defined transitions; no self-transitions; terminal states final; "today" in Asia/Kolkata across the UTC boundary |
+| Happy path | 2 synthetic slips → plan (offline reader, no cost) → nothing changed before confirmation → read + checked → approval offered → no drafts before approval → 1 + 3 drafts, one per retailer, names as on the slips; outcome from backend results |
+| Clarification | missing quantity → question; "lots" and "0" refused with reasons; "twelve" → proposal through the action layer; confirm without the number refused (D-033), with 12 applied; "skip" and "decline" → manual review, proposal rejected |
+| Extraction safety | reading disabled → manual entry, document not modified; paid reader not called unless `allowPaidExtraction`, then called once |
+| Scope | no documents today → yes/no question; invalid answer re-asked; "yes" includes earlier documents; nothing at all → completed with that message |
+| Reliability | stale revision refused and task unchanged; replayed start/plan/approve act once (1 draft, not 2); two concurrent confirmations → one runs; one active task per user; partial failure (document edited after it was shown) → other document approved, failure reported; retry finishes without approving twice; interrupted task shown and retried; cancel withdraws the open proposal, is idempotent, blocks further steps |
+| Authorization and tools | other user / organisation → NOT_FOUND for get, plan and cancel; tasks gather only their organisation's documents; unknown tool, extra arguments, invented id, name instead of id, wrong argument type refused; another organisation's known id refused by the service |
+| Intent, voice, audit | non-task request reported "Not started" and not retryable; start from a mock-speech transcription; audit has start, each transition, each tool call, and document-level correlation |
+| UI | plan shown before anything runs; revision and paid flag sent; a possibly misheard quantity must be typed; approval needs a dialog listing documents and retailer counts; refusals show the server's reason and reload; interrupted → Retry, not Cancel |
+
+Browser (built-in browser, scratch data, synthetic reader, mock speech; synthetic slips s01 and s04): Start → plan (check 2 documents) → Confirm → s01 ready; s04 question about the unclear Fortune Oil quantity → "10" → change shown (from unclear to "10"), Apply → next question, missing unit → "box" → Apply → both ready → approval dialog listing both documents with retailer counts, server still `in_review` while it was open → Create → server: s01 → Shree Ganesh Kirana (4 lines); s04 → Om Sai Traders (2 lines), Gupta Brothers (1 line); panel "Completed", 3 drafts reported. Second run → both skipped ("already has draft orders"), completed. "Create an invoice…" → "Not started", nothing done. Malformed body → 400; unknown task → 404.
+
+### J.0.10 P1/P2 fixes — regression results (2026-10-22; offline, network blocked)
+Baseline before editing: HEAD `222ab94`, 43 uncommitted paths (earlier phases), **390/390 tests passing**, typecheck clean.
+After: **405 tests in 20 files pass** (+14 in `src/server/agent/agent-concurrency.test.ts`, +1 UI test); typecheck and production build pass; no provider key/host text in browser bundles; `.env.local` untouched.
+| Defect | Tests (real services and JSON storage; extraction/approval held at a gate for deterministic timing) |
+|---|---|
+| P1 | 2 and 5 simultaneous starts → exactly one succeeds, the rest `TASK_ACTIVE` naming the winner; one task stored, one `agent_task_started` event; same requestId concurrently → same task; storage refuses a second active insert directly; other users / other org start independently with org isolation intact; a new start works after cancel, after a finished task, and over an interrupted task; `isActiveTask` truth table |
+| P2 | cancel while reading → recorded as a request (state still `executing`, label "Cancelling…"), repeated cancel no-op; the read completes, the second document is not read (extractor called once); outcome "Cancelled. Completed before stopping: s01.png: read (now in review). Not done: s01.png: not checked; s02.png: not read."; stored task, document states and audit (`agent_cancel_requested` → extract → `cancelled`) agree. Cancel while approving → document in progress approved and reported, next not started. Cancel while waiting after a confirmed change → change listed, kept. Nothing done → "did not change anything". Cancel after completion refused, result stands. Interrupted task reconciled from real document states. Interrupted-while-cancelling → only cancel possible; the late worker cannot overwrite the closed task |
+| UI | panel shows the server's "Cancelling…" and then the server's final outcome (polling), never its own guess |
+HTTP (dev server, scratch data, synthetic slip): 5 simultaneous starts → one 200, four 409; one task; one start event; cancel while waiting → accurate "did not change anything"; start afterwards → 200.
+**Still open:** P3 (a request refused after its claim records its requestId; now narrower, because validation runs before the claim in every step) — not in scope of this fix.
+### J.0.11 Final P1/P2 verification (2026-10-22; offline, network blocked)
+Commands and results (re-run after the P-037 fixes):
+| Command | Result |
+|---|---|
+| `npm test` (vitest run, outbound network blocked) | **411 passed, 0 failed** (20 files) |
+| `npx tsc --noEmit` | 0 errors |
+| lint | not configured (no ESLint config, no `lint` script) |
+| `npx next build` | compiled successfully |
+| `npx vitest run src/server/agent/agent-concurrency.test.ts src/server/agent/agent.test.ts src/components/agent-panel.test.tsx` | **49 passed** (20 concurrency/cancellation, 22 agent, 7 UI) |
+**Deterministic overlap:** P2 tests hold extraction or approval at a promise gate and cancel while the worker is inside it; P1 tests fire starts with `Promise.all` against the real storage lock.
+**Mutation checks** (each protection removed in an isolated copy of the code; the working tree was not touched): M1 no active check in storage → 5 tests fail; M2 check-then-insert outside the lock → 5 fail; M3 working state not saved before tools → 4 fail; M4 worker ignores the cancel request → 2 fail; M5 report ignores completed work → 4 fail; M6 cancel closes a working task immediately → 3 fail; M7 no active check on update → 3 fail; M8 no lease renewal → 1 fails; M9 cancel note dropped → 1 fails. **9/9 mutants detected.**
+**Multi-process probe:** two Node processes, one JSON file, released together: both inserts reported ok, one task survived (5/5 rounds) — the limitation above.
+**What passing tests do and do not establish:** they show the rules hold for the scenarios and interleavings tested, in one process. They do not prove every possible interleaving, multi-process safety, or behaviour under real-provider timing.
+### J.0.12 Agent Phase 2 tests and verification (2026-10-22; offline, network blocked)
+Baseline before Phase 2: HEAD `222ab94`, 43 uncommitted paths, **411/411** tests (agent 42). After: **462 tests in 22 files pass**; `tsc` 0 errors; `next build` passes (11 agent routes); lint not configured.
+| Area | Tests |
+|---|---|
+| Selection (`src/server/agent/phase2.test.ts`) | plan lists actions per document; subset processed, others untouched and reported; unknown / duplicate / empty / other organisation's / already approved ids refused with the task unchanged |
+| Reading & status | background request returns at once, per-document `reading → ready`; already-read document not re-read; a reading in progress elsewhere is waited for (one read only) and, past the limit, reported "still being read"; independent statuses (one fails, one ready, task continues); slow read keeps the lease alive (not interrupted, not retryable by others); read timeout reported while the extraction later completes; unexpected background error recorded as `failed`; cancel during background reading keeps and reports the read |
+| Recovery | retry reading recovers only the failed document; after a timeout, retry uses the finished result (no second read); manual entry keeps the source file; refused for documents not in the task / not recoverable; re-opening a finished task blocked while another task is active |
+| Review questions | review data fields; unlinked line → retailer from the slip only (names not on it refused, none created) → move after confirmation; missing retailer name; unrecognised unit kept or corrected (unknown replacement refused by existing rules); duplicate line removed after confirmation or kept |
+| Corrections | typed quantity needs the exact number, approval re-offered at the new revision, old revision refused; misheard phrasing must be retyped; invalid / unsupported / unknown-product corrections change nothing (notice); ambiguous retailer asked back; stale proposal not applied; corrections refused outside review |
+| Approval | blocked document not offered and refused; blocking issue added after review → that approval fails, the other succeeds; replayed approval and later task create no second drafts |
+| Report | one row per selected document: approved (3 drafts, link), needs attention (corrected 1, reason), failed (reason, not read), not selected; drafts keep `source.batchId` |
+| HTTP routes (`src/app/api/agent/agent-routes.test.ts`, real handlers + container) | full flow via routes with background reading; other user (same org) and other organisation → 404 on all 9 task routes and empty list; second active task 409, same requestId → same task, other org unaffected; bad body 400, invented document 422, stale revision 409, task unchanged; approval owner-only, revision-checked, replay creates no second drafts |
+| UI (`agent-panel.test.tsx`, 13) | plan checkboxes (finished documents disabled, only chosen sent); live status by polling; Retry reading / Enter manually per failed document; typed correction and its notice; slip-only retailer choices; per-document report table |
+| Phase 1 regressions | all 42 Phase 1 agent tests (concurrency, isolation, cancellation) pass; two existing tests were updated for deliberate changes only (an allowed new transition; renamed panel labels) |
+Browser (built-in browser, scratch data, synthetic reader): 3 slips → s01 unticked → s03 and s04 processed in the background → s03's unlinked line assigned to "Sai Krupa Mart" (choices from the slip) and confirmed → s04 unclear quantity skipped, then corrected by typing "Change Fortune Oil quantity to 12 for Om Sai Traders" with the number confirmed → missing unit skipped → only s03 offered → approved: server created 2 drafts (Laxmi Provision, Sai Krupa Mart) → report: s01 not selected, s03 approved (1 correction, 2 drafts), s04 needs attention ("Unit is missing…"), each linked to its document.
 ### J.1.1 Workflow 1 automated tests (47 passing on 2026-10-18 incl. 6 UI regression tests; first 27 listed below, additions in §J.0)
 | Required scenario (brief §7.8) | Tests |
 |---|---|
@@ -1030,3 +1416,15 @@ Manual browser verification (demo data): upload → review → inline validation
 | 2026-10-19 | v1.1: Fixed review findings P-015–P-021 and P-022 (found during the live check): conditional proposal confirm, shared value bounds, server-side confirmation for destructive manual edits (OPEN-Q35), unique document hash on insert, payload-bound idempotency keys, exact-state rollback, structural + proposal audit events, transcription dedupe, early size refusal, retention purge, per-user rate limits, 400 for malformed uploads. Every org member may approve (OPEN-Q36). 168 tests (network blocked, 0 attempts), build, offline eval, live API check passing. UI confirm dialog for destructive edits not clicked through in a browser. Not committed. | Claude Code |
 | 2026-10-19 | v1.2: Replaced native confirm dialogs with an accessible in-page confirmation using server-provided request wording (D-026); verified delete/move cancel and confirm, Keep upload and Cancel upload in the browser with data/audit checks (§J.0.4); documented soft-cancel behaviour (D-027); fixed page overflow (P-023) and focus loss (P-024); P-025 resolved; P-026 open (low). 180 tests (network blocked, 0 attempts), typecheck, build and offline eval passing. Not committed. | Claude Code |
 | 2026-10-19 | v1.3: P-026 resolved — repeated/concurrent Cancel upload is an idempotent success (`alreadyCancelled`), no duplicate audit event; D-027 updated; 4 regression tests; browser + API re-verification. 184 tests (network blocked), typecheck, build, eval passing. Not committed. | Claude Code |
+| 2026-10-19 | v1.4: Gnani voice assistant (§E.13, D-028–D-030). Gnani adapter hardened (timeout → `TIMEOUT`, `bias_list` from document names, 30 s limit with server-side WAV duration check). Interpreter covers the seven brief commands (change, needs-review query, move, remove "this product", undo, missing-info query, approve-request) plus a financial-request guard. Service: `answer` and `approval_requested` outcomes, undo of own last change, focused-line context, command retry replay, `command_rejected` audit. Minimal voice panel on the review page (WAV recorder, typed fallback, nine states, confirmations through the existing dialog). P-027–P-030. 242 tests passing with outbound network blocked; typecheck and build pass; browser-verified text path and API audio path with the offline mock. No Gnani or Gemini call made; nothing committed. | Claude Code |
+| 2026-10-19 | v1.5: Gnani key saved by the user in `.env.local`; verified offline without displaying it (§E.11). Recording verified in the browser with a synthetic tone (built-in browser denies microphone access): WAV format, 25 s auto-stop, states, upload. Plain-language microphone errors (P-031); mock provider refuses real audio (P-032). 246 tests passing with network blocked; typecheck and build pass. No Gnani or Gemini call; nothing committed. | Claude Code |
+| 2026-10-19 | v1.6: Controlled Gnani test plan written for approval (§J.0.6, D-031): 10 synthetic clips spoken by macOS system voices (`eval/voice`), guarded `npm run voice-eval` (refuses without `--allow-paid`, hard cap 20 calls, stops at first credential/rate/service error), offline dry run passing with network blocked. **No Gnani call made.** | Claude Code |
+| 2026-10-19 | v1.7: Stage A of the controlled Gnani test run with user approval: exactly 1 request (clip v01, no bias list). Key accepted, 1.9 s latency; transcript "change colagate quantity to 34 raju general store" (WER 33%, number misheard, intent wrong, would have been refused by validation). Stage B not run. | Claude Code |
+| 2026-10-20 | v1.8: Command parser fixed after Gnani Stage A (P-033, D-032): explicit slot rules for update commands, compound number words, missing-"for" handling checked against the document's retailers, misheard-number warnings shown in the confirmation, retailer named in every quantity confirmation. 68 new regression tests (parser, numbers, service, UI); 314 tests passing with network blocked; typecheck and build pass; browser-checked. No Gnani/Gemini call; `.env.local` untouched; nothing committed. | Claude Code |
+| 2026-10-20 | v1.9: Voice evaluation scored in four separate layers (transcription incl. exact quantity, product and retailer words; parsing; entity resolution against the slip; end to end, plus strict) for baseline vs word boosting on the same audio (`src/eval/voice-score.ts`, rewritten `scripts/voice-eval.ts`). Expected entities added to the cases; v08/v09 re-generated to cover 300 and 13; real Stage A transcript replayable offline (30→34 counted as a quantity error, "colagate" fails end to end although parsed). 21 scorer tests; 335 tests passing with network blocked; typecheck and build pass. Final Stage B plan: 20 requests, synthetic audio only, ≈ ₹0.36 (≤ ₹10 worst case). No Gnani/Gemini call; `.env.local` untouched; nothing committed. | Claude Code |
+| 2026-10-20 | v1.10: Stage B of the controlled Gnani test run with user approval: exactly 20 requests (10 synthetic clips × baseline/boosted), 0 errors, latency 0.33–1.27 s. End to end 5/9 in both modes; boosting improved product words heard (0/4 → 2/4) and strict (4/9 → 5/9); "30 for" → "34" reproduced, giving one wrong proposal (still needing confirmation). Pass criteria not met; Stage C not run. | Claude Code |
+| 2026-10-20 | v1.11: Spoken-quantity safety (D-033, P-034): server-enforced number confirmation, correction endpoint and dialog field (empty when possibly misheard), recording discard, mock recording check, development-only recording download, `voice-eval --own/--check`. Browser audio pipeline inspected and measured (§E.14): device rate → 16 kHz mono PCM16, level preserved, box-filter resampling aliases above 8 kHz (OPEN-Q42); Stage A/B clips never used the browser pipeline. Own-microphone test without paid calls and a Stage C procedure documented (not executed). 362 tests passing with network blocked; typecheck and build pass; browser-verified. No Gnani/Gemini call; `.env.local` untouched; voice disabled by default; nothing committed. | Claude Code |
+| 2026-10-22 | v1.12: Deterministic voice agent Phase 1 (D-034, §E.15): task state machine, persisted org-scoped tasks with revision-checked writes and claims, allowlisted typed tools over existing services, plan confirmation (paid reading only with explicit permission), clarification through the shared action layer with D-033 number confirmation, approval via the existing per-document approval (one draft per retailer), cancel/retry/interrupted-task recovery, audit of transitions and tool calls, 8 API routes, minimal panel on the documents page. 28 new tests; 390 passing with network blocked; typecheck and build pass; browser-verified with synthetic slips. No Gnani/Gemini call; `.env.local` untouched; nothing committed. | Claude Code |
+| 2026-10-22 | v1.13: Fixed audit defects P1 (P-035: atomic one-active-task insert in storage) and P2 (P-036: deterministic cancellation with accurate reports; working state persisted before any tool runs; approving → cancelled). 15 regression tests; 405 passing with network blocked; typecheck and build pass; HTTP-verified. No paid calls; `.env.local` untouched; nothing committed. | Claude Code |
+| 2026-10-22 | v1.14: Final verification of P1/P2: confirmed the fixes with 9/9 mutation checks; found and fixed P-037 (retry could create a second active task; lease not renewed at checkpoints; cancel note missing from the log); documented the single-process boundary with a two-process probe (lost writes) and the residual behaviours. 411 tests passing with network blocked; typecheck and build pass; lint not configured. No paid calls; `.env.local` untouched; nothing committed. | Claude Code |
+| 2026-10-22 | v1.15: Agent Phase 2 (§E.16, D-035): document selection, per-document reading decisions incl. waiting for a reading in progress, in-process background reading with heartbeat and timeout, per-document retry reading / manual entry, review questions for unlinked lines, unrecognised units and duplicate lines, typed corrections through the existing parser, structured per-document report; HTTP route tests. 462 tests passing with network blocked; typecheck and build pass; browser-verified with synthetic slips. Prototype only. No paid calls; `.env.local` untouched; nothing committed. | Claude Code |

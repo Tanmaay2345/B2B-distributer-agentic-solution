@@ -1,5 +1,6 @@
 import type { ExtractionOutput, ExtractionRecord } from "@/domain/extraction";
 import type { Proposal, Transcription } from "@/domain/actions";
+import type { AgentTask } from "@/domain/agent";
 import type { AllowedMimeType, AuditEvent, Batch, OrderDraft } from "@/domain/types";
 
 /** Private document storage (D-012). Implementations must never expose files publicly. */
@@ -62,6 +63,22 @@ export interface BatchRepository {
   getTranscription(id: string): Promise<Transcription | null>;
   findTranscriptionByRequestId(orgId: string, requestId: string): Promise<Transcription | null>;
   saveTranscription(t: Transcription): Promise<void>;
+  getAgentTask(id: string): Promise<AgentTask | null>;
+  findAgentTaskByRequestId(orgId: string, userId: string, requestId: string): Promise<AgentTask | null>;
+  listAgentTasks(orgId: string, userId: string): Promise<AgentTask[]>;
+  /**
+   * Inserts a new task only if its owner has no active task (`isActiveTask` at `now`) and no task
+   * with the same requestId, in ONE atomic step with its audit events (P1). Refused inserts write
+   * nothing. In SQL this is a transaction (or a partial unique index on the owner's active task).
+   */
+  insertAgentTask(task: AgentTask, events: AuditEvent[], requestId: string | null, now: Date): Promise<{ ok: true } | { ok: false; reason: "active"; activeTaskId: string } | { ok: false; reason: "duplicate_request"; taskId: string }>;
+  /**
+   * Updates a task only if its stored revision still equals `expectedRevision` (optimistic
+   * concurrency). With `now`, it is also refused if the saved task would be active while the
+   * owner has ANOTHER active task (one-active-task rule on every write, e.g. a retry, not only
+   * on insert). `events` are appended in the same atomic step; a refused save writes nothing.
+   */
+  saveAgentTask(task: AgentTask, expectedRevision: number, events?: AuditEvent[], now?: Date): Promise<{ ok: true } | { ok: false; reason: "revision" } | { ok: false; reason: "active"; activeTaskId: string }>;
 }
 
 export interface ExtractorInput {

@@ -154,7 +154,7 @@ function RowsTable({
       </thead>
       <tbody>
         {rows.map((row, i) => (
-          <tr key={row.id}>
+          <tr key={row.id} data-row-id={row.id}>
             <td>{i + 1}</td>
             {ROW_COLUMNS.map((c) => (
               <td key={c.key}>

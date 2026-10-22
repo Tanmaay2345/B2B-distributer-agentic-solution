@@ -10,6 +10,7 @@ import { GnaniSpeechToText } from "./voice/gnani";
 import { DisabledSpeechToText, MockSpeechToText, RuleBasedInterpreter } from "./voice/offline";
 import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type SpeechToText } from "./voice/ports";
 import type { Extractor } from "./ports";
+import { AgentService } from "./agent/orchestrator";
 import { BatchService } from "./service";
 
 /**
@@ -47,7 +48,13 @@ function speechLanguage(): SpeechLanguage {
   return v as SpeechLanguage;
 }
 
-const globalForService = globalThis as unknown as { batchService?: BatchService };
+const globalForService = globalThis as unknown as { batchService?: BatchService; agentService?: AgentService; repo?: JsonFileRepository };
+
+function getRepo(): JsonFileRepository {
+  const dataDir = path.join(/*turbopackIgnore: true*/ process.cwd(), process.env.DATA_DIR ?? ".data");
+  globalForService.repo ??= new JsonFileRepository(path.join(dataDir, "db.json"));
+  return globalForService.repo;
+}
 
 /** One service per server process (survives dev hot reloads). */
 export function getService(): BatchService {
@@ -55,7 +62,7 @@ export function getService(): BatchService {
     const dataDir = path.join(/*turbopackIgnore: true*/ process.cwd(), process.env.DATA_DIR ?? ".data");
     globalForService.batchService = new BatchService({
       storage: new LocalDocumentStorage(path.join(dataDir, "documents")),
-      repo: new JsonFileRepository(path.join(dataDir, "db.json")),
+      repo: getRepo(),
       extractor: createExtractor(),
       speech: createSpeech(),
       interpreter: createInterpreter(),
@@ -63,4 +70,11 @@ export function getService(): BatchService {
     });
   }
   return globalForService.batchService;
+}
+
+/** The deterministic agent (D-034): same repository and services, rules interpreter by default. */
+export function getAgentService(): AgentService {
+  // Background mode: documents are read after the request returns (single process; see DESIGN.md §E.16).
+  globalForService.agentService ??= new AgentService({ batches: getService(), repo: getRepo(), interpreter: createInterpreter(), background: true });
+  return globalForService.agentService;
 }

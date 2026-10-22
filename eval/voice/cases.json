@@ -1,0 +1,36 @@
+{
+  "about": "Synthetic voice commands for the controlled Gnani test (D-031, §J.0.6). Spoken by macOS system voices; fictional retailers/products from synthetic slip s02. No real people or customer data.",
+  "slip": "s02-three-stores",
+  "cases": [
+    {
+      "id": "v01", "voice": "Rishi", "language": "en-IN",
+      "text": "Change Colgate quantity to 30 for Raju General Store.",
+      "expect": { "kind": "action", "action": "update_order_line", "quantity": "30", "product": "Colgate 100g", "retailer": "Raju General Store" },
+      "heard": { "product": ["colgate"], "retailer": ["raju", "general", "store"] }
+    },
+    { "id": "v02", "voice": "Tara", "language": "en-IN", "text": "Show all products that need review.", "expect": { "kind": "query", "query": "needs_review" } },
+    {
+      "id": "v03", "voice": "Aman", "language": "en-IN",
+      "text": "Move Hide and Seek to Annapurna Stores.",
+      "expect": { "kind": "action", "action": "move_order_line", "product": "Hide & Seek 120g", "to_retailer": "Annapurna Stores" },
+      "heard": { "product": ["hide", "seek"], "to_retailer": ["annapurna"] }
+    },
+    { "id": "v04", "voice": "Rishi", "language": "en-IN", "text": "Remove this product from the order.", "expect": { "kind": "action", "action": "remove_order_line", "selectedLine": true } },
+    { "id": "v05", "voice": "Tara", "language": "en-IN", "text": "Undo my last change.", "expect": { "kind": "undo" } },
+    { "id": "v06", "voice": "Aman", "language": "en-IN", "text": "Tell me which information is missing.", "expect": { "kind": "query", "query": "missing_info" } },
+    { "id": "v07", "voice": "Rishi", "language": "en-IN", "text": "Approve this order.", "expect": { "kind": "approve" } },
+    {
+      "id": "v08", "voice": "Tara", "language": "en-IN",
+      "text": "Set Aashirvaad Atta quantity to three hundred for New Bharat Kirana.",
+      "expect": { "kind": "action", "action": "update_order_line", "quantity": "300", "product": "Aashirvaad Atta 5kg", "retailer": "New Bharat Kirana" },
+      "heard": { "product": ["aashirvaad", "atta"], "retailer": ["bharat", "kirana"] }
+    },
+    {
+      "id": "v09", "voice": "Aman", "language": "en-IN",
+      "text": "Set the quantity of Dettol Soap to 13 for Raju General Store.",
+      "expect": { "kind": "action", "action": "update_order_line", "quantity": "13", "product": "Dettol Soap 75g", "retailer": "Raju General Store" },
+      "heard": { "product": ["dettol", "soap"], "retailer": ["raju", "general", "store"] }
+    },
+    { "id": "v10", "voice": "Lekha", "language": "hi-IN", "text": "कोलगेट की क्वांटिटी तीस कर दो", "expect": { "kind": "transcript_only" } }
+  ]
+}

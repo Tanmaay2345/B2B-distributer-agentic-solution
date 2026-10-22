@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { textAsWav } from "@/lib/wav";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -31,7 +32,7 @@ const SLIP: ExtractionOutput = {
 
 const A = { userId: "anita", orgId: "org-a" };
 const B = { userId: "bharat", orgId: "org-b" };
-const wav = (text: string) => new Uint8Array(Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WAVE"), Buffer.from(text)]));
+const wav = textAsWav;
 const PNG = (n: number) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, n]);
 
 let dir: string;
@@ -104,7 +105,7 @@ describe("valid voice command → proposal → confirmation → change", () => {
     expect(before.revision).toBe(batch.revision);
     expect(row$(before, "Fortune Oil 1L", "Sharma General Store").quantity.value).toBe(6);
 
-    const decided = await a.confirmProposal(batch.id, p.id);
+    const decided = await a.confirmProposal(batch.id, p.id, { confirmedValue: p.valueCheck!.value });
     expect(decided.status).toBe("applied");
     const after = decided.view.batch;
     expect(row$(after, "Fortune Oil 1L", "Sharma General Store").quantity.value).toBe(12);
@@ -124,7 +125,7 @@ describe("valid voice command → proposal → confirmation → change", () => {
     const p = proposalOf(await a.interpretCommand(batch.id, { text: "set the maggi quantity to 5" }));
     expect(p.via).toBe("text_command");
     expect(p.requiresConfirmation).toBe(true);
-    const done = await a.confirmProposal(batch.id, p.id);
+    const done = await a.confirmProposal(batch.id, p.id, { confirmedValue: p.valueCheck!.value });
     expect(row$(done.view.batch, "Maggi 70g", "Sharma General Store").quantity.value).toBe(5);
   });
 });

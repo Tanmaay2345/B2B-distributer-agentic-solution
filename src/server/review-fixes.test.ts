@@ -1,4 +1,5 @@
 import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { textAsWav } from "@/lib/wav";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -27,7 +28,7 @@ const slip = (saltQty = "20"): ExtractionOutput => ({
 });
 const A = { userId: "u1", orgId: "org-a" };
 const PNG = (n: number) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, n]);
-const wav = (t: string) => new Uint8Array(Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WAVE"), Buffer.from(t)]));
+const wav = textAsWav;
 
 /** Repository whose proposal-carrying batch writes can be paused, to force race interleavings. */
 class GatedRepo extends JsonFileRepository {

@@ -106,6 +106,18 @@ export interface Proposal {
   /** `question`/`confirmLabel`: what the confirmation shows, worded as a request (never past tense). */
   preview: { summary: string; question: string; confirmLabel: string; changes: PreviewChange[] };
   requiresConfirmation: boolean;
+  /**
+   * Spoken/typed quantity or rate changes: the employee must confirm this exact value
+   * (sent back on confirm) or correct it; a bare "Apply" is refused (D-033). Absent on
+   * manual changes and on proposals stored before v1.11.
+   */
+  valueCheck?: {
+    field: "quantity" | "rate";
+    value: string;
+    before: string | null;
+    /** The number may have been misheard (interpreter warnings): the employee must type it, not just accept it. */
+    mustRetype?: boolean;
+  } | null;
   reasons: string[];
   transcriptionId: string | null;
   transcript: string | null;
@@ -305,6 +317,24 @@ export function planAction(state: ReviewState, action: DataAction, via: ChangeVi
   };
   const lineOf = (product: Ref, retailerId: string | null): { id: string } | PlanResult => {
     const res = resolveLine(state, product, retailerId);
+    if (res.kind === "not_found" && retailerId !== null && typeof product === "string") {
+      // Say where it is instead of a bare "not found" when it exists under another retailer.
+      const g = state.groups.find((x) => x.id === retailerId)!;
+      const elsewhere = resolveLine(state, product, null);
+      const plan = clarify("product", product, res);
+      if (plan.kind === "clarification_required") {
+        plan.message =
+          elsewhere.kind === "not_found"
+            ? `No product matching "${product}" was found for ${groupLabel(g)}.`
+            : `"${product}" is not on the order for ${groupLabel(g)}. Which line did you mean?`;
+        if (elsewhere.kind === "resolved") {
+          const owner = state.groups.find((x) => x.id === state.rows.find((r) => r.id === elsewhere.id)!.groupId);
+          plan.candidates = [{ id: elsewhere.id, label: `${elsewhere.label} — ${owner ? groupLabel(owner) : "unassigned"}` }];
+        }
+        if (elsewhere.kind === "ambiguous") plan.candidates = elsewhere.candidates;
+      }
+      return plan;
+    }
     if (res.kind !== "resolved") return clarify("product", product, res);
     if (!res.exact) reasons.push(`"${product as string}" was matched to product "${res.label}".`);
     return { id: res.id };

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 
 /**
  * In-page confirmation for changes that remove or move order data (replaces the
@@ -14,8 +14,10 @@ export function ConfirmDialog({
   confirmLabel,
   cancelLabel = "Cancel",
   busy,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
+  children,
 }: {
   question: string;
   details?: string[];
@@ -23,13 +25,18 @@ export function ConfirmDialog({
   /** Label of the safe choice; change it when "Cancel" would be ambiguous (e.g. "Keep upload"). */
   cancelLabel?: string;
   busy: boolean;
+  /** Keeps the confirm button disabled (e.g. until a required value is entered). */
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
+  /** Extra content between the question and the buttons (e.g. a value the employee must check). */
+  children?: ReactNode;
 }) {
   const titleId = useId();
   const descId = useId();
   const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -42,15 +49,18 @@ export function ConfirmDialog({
       e.preventDefault();
       if (!busy) onCancel();
     } else if (e.key === "Tab") {
-      // Keep focus on the two buttons while the dialog is open.
+      // Keep focus inside the dialog: cycle through its enabled controls.
+      const items = [...(boxRef.current?.querySelectorAll<HTMLElement>("input, button") ?? [])].filter((el) => !(el as HTMLButtonElement).disabled);
+      if (items.length === 0) return;
       e.preventDefault();
-      (document.activeElement === cancelRef.current ? confirmRef.current : cancelRef.current)?.focus();
+      const i = items.indexOf(document.activeElement as HTMLElement);
+      items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
     }
   }
 
   return (
     <div className="dialog-backdrop">
-      <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descId} onKeyDown={onKeyDown}>
+      <div ref={boxRef} className="dialog" role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descId} onKeyDown={onKeyDown}>
         <h2 id={titleId}>Confirm change</h2>
         <p id={descId} className="dialog-question">{question}</p>
         {details.length > 0 && (
@@ -60,12 +70,13 @@ export function ConfirmDialog({
             ))}
           </ul>
         )}
+        {children}
         <p className="small muted">Nothing changes unless you choose “{confirmLabel}”.</p>
         <div className="dialog-actions">
           <button ref={cancelRef} className="btn" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </button>
-          <button ref={confirmRef} className="btn danger-solid" onClick={onConfirm} disabled={busy}>
+          <button ref={confirmRef} className="btn danger-solid" onClick={onConfirm} disabled={busy || confirmDisabled}>
             {busy ? "Working…" : confirmLabel}
           </button>
         </div>

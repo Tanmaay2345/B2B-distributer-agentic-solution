@@ -4,7 +4,8 @@ import { ServiceError } from "@/server/service";
 import { MAX_AUDIO_BYTES } from "@/server/voice/ports";
 
 /**
- * Transcribe a short voice command (multipart: audio, language?, requestId?).
+ * Transcribe a short voice command (multipart: audio, language?, requestId?, batchId?).
+ * With batchId (must belong to the caller's organisation), names on that document are sent as recognition hints.
  * Returns { transcription }; the audio itself is not stored.
  */
 export async function POST(request: Request) {
@@ -17,10 +18,12 @@ export async function POST(request: Request) {
     if (audio.size > MAX_AUDIO_BYTES) throw new ServiceError("FILE_TOO_LARGE", "The recording is too large.");
     const language = form.get("language");
     const requestId = form.get("requestId");
+    const batchId = form.get("batchId");
     const transcription = await service.transcribe({
       audio: new Uint8Array(await audio.arrayBuffer()),
       language: typeof language === "string" && language ? language : undefined,
       requestId: typeof requestId === "string" && requestId ? requestId.slice(0, 80) : undefined,
+      batchId: typeof batchId === "string" && batchId ? batchId.slice(0, 80) : undefined,
     });
     return { transcription };
   });

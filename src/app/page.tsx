@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { AgentPanel } from "@/components/agent-panel";
 import { ApiError, STATUS_LABEL, api } from "@/components/api";
 
 interface BatchSummary {
@@ -53,6 +54,7 @@ export default function HomePage() {
 
   return (
     <>
+      <AgentPanel onChanged={load} />
       <section className="panel" aria-labelledby="upload-h">
         <h2 id="upload-h">Upload a salesperson&apos;s paper record</h2>
         <p className="muted small">

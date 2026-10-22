@@ -1,0 +1,6 @@
+{
+  "about": "Real transcripts already returned by Gnani, replayed offline by `npm run voice-eval -- --dry-run --replay-known` so the scoring of known failures can be checked without new requests.",
+  "transcripts": {
+    "v01": { "transcript": "change colagate quantity to 34 raju general store", "source": "Gnani Stage A, 2026-10-19 17:17 UTC, no bias list (eval/results/voice/real/2026-10-19T17-17-49-450Z.json)" }
+  }
+}

@@ -3,7 +3,7 @@ import { ApiError, GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { ActionSchema, EDITABLE_LINE_FIELDS } from "@/domain/actions";
 import { DEFAULT_GEMINI_MODEL, type GeminiClient } from "../extractors/gemini";
-import { InterpreterError, type CommandInterpreter, type InterpretContext, type Interpretation } from "./ports";
+import { FOCUSED_LINE, InterpreterError, type CommandInterpreter, type InterpretContext, type Interpretation } from "./ports";
 
 /**
  * Turns one spoken/typed instruction into ONE structured action using Gemini
@@ -19,17 +19,24 @@ Allowed actions:
 - move_order_line: move a product line to another retailer (to_retailer).
 - remove_order_line: delete a product line.
 - add_order_line: add a product line (product_name, quantity, unit) for a retailer.
-- unsupported: anything else (questions, approving, invoicing, payments, credit, deleting retailers, several changes at once).
+- query_needs_review: the user asks which products/lines need review or have problems.
+- query_missing_info: the user asks what information is missing.
+- undo: the user wants to undo their last change.
+- approve: the user wants to approve the order (this only opens the approval step; it never approves by itself).
+- process_documents: the user wants today's uploaded slips/documents processed and draft orders prepared (a multi-step task that is planned and confirmed step by step).
+- unsupported: anything else (invoicing, payments, credit, deleting retailers, several changes at once).
 Rules:
+- If the user means the line they have selected ("this product", "this line", "it"), set product to "@selected".
 - Copy retailer and product names as the user said them; do not correct them to the closest name in the list — matching is done later.
 - Leave retailer null if the user did not name one. Never invent values. Numbers as digits.
 - If the instruction is unclear or asks for more than one change, return unsupported with a short reason.`;
 
+const INTENTS = ["update_order_line", "move_order_line", "remove_order_line", "add_order_line", "query_needs_review", "query_missing_info", "undo", "approve", "process_documents", "unsupported"] as const;
 const NULLABLE_STRING = { type: ["string", "null"] } as const;
 const RESPONSE_SCHEMA = {
   type: "object",
   properties: {
-    action: { type: "string", enum: ["update_order_line", "move_order_line", "remove_order_line", "add_order_line", "unsupported"] },
+    action: { type: "string", enum: [...INTENTS] },
     retailer: NULLABLE_STRING,
     product: NULLABLE_STRING,
     field: { type: ["string", "null"], enum: [...EDITABLE_LINE_FIELDS, null] },
@@ -45,7 +52,7 @@ const RESPONSE_SCHEMA = {
 } as const;
 
 const Flat = z.object({
-  action: z.enum(["update_order_line", "move_order_line", "remove_order_line", "add_order_line", "unsupported"]),
+  action: z.enum(INTENTS),
   retailer: z.string().nullable(),
   product: z.string().nullable(),
   field: z.enum(EDITABLE_LINE_FIELDS).nullable(),
@@ -101,13 +108,19 @@ export class GeminiCommandInterpreter implements CommandInterpreter {
       throw new InterpreterError("The command service returned an invalid result. Try again or edit manually.");
     }
     if (flat.action === "unsupported") return { kind: "unsupported", reason: flat.reason ?? "That instruction is not a supported order change." };
+    if (flat.action === "query_needs_review") return { kind: "query", query: "needs_review" };
+    if (flat.action === "query_missing_info") return { kind: "query", query: "missing_info" };
+    if (flat.action === "undo") return { kind: "undo" };
+    if (flat.action === "approve") return { kind: "approve" };
+    if (flat.action === "process_documents") return { kind: "task", task: "process_documents", day: "today" };
+    const product = flat.product === "@selected" ? FOCUSED_LINE : flat.product;
 
     // Rebuild a strict action from the flat fields; the allowlist schema is the final gate.
     const candidate =
       flat.action === "update_order_line"
-        ? { action: flat.action, retailer: flat.retailer ?? undefined, product: flat.product, field: flat.field, new_value: flat.new_value }
+        ? { action: flat.action, retailer: flat.retailer ?? undefined, product, field: flat.field, new_value: flat.new_value }
         : flat.action === "move_order_line"
-          ? { action: flat.action, retailer: flat.retailer ?? undefined, product: flat.product, to_retailer: flat.to_retailer }
+          ? { action: flat.action, retailer: flat.retailer ?? undefined, product, to_retailer: flat.to_retailer }
           : flat.action === "remove_order_line"
             ? { action: flat.action, retailer: flat.retailer ?? undefined, product: flat.product }
             : { action: flat.action, retailer: flat.retailer, product_name: flat.product_name, quantity: flat.quantity, unit: flat.unit };

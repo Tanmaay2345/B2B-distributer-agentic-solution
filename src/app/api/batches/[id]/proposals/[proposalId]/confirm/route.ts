@@ -1,8 +1,19 @@
+import { z } from "zod";
 import { handle } from "@/server/http";
 import { scoped, type Params } from "@/server/route";
 
-/** Apply a pending proposal exactly once (retries return the same result). */
+const Body = z.object({ confirmedValue: z.string().trim().min(1).max(20).optional() }).strict();
+
+/**
+ * Apply a pending proposal exactly once (retries return the same result).
+ * Spoken/typed quantity or rate changes need `confirmedValue` equal to the proposed value
+ * (otherwise 409 CONFIRMATION_REQUIRED, nothing changes). Body is optional for other proposals.
+ */
 export async function POST(request: Request, { params }: Params<"id" | "proposalId">) {
   const { id, proposalId } = await params;
-  return handle(() => scoped(request).confirmProposal(id, proposalId));
+  return handle(async () => {
+    const raw = await request.text();
+    const body = Body.parse(raw.trim() ? JSON.parse(raw) : {});
+    return scoped(request).confirmProposal(id, proposalId, body);
+  });
 }

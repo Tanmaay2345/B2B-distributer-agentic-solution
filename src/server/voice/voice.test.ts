@@ -4,7 +4,7 @@ import { createInterpreter, createSpeech } from "../container";
 import type { GeminiClient } from "../extractors/gemini";
 import { GeminiCommandInterpreter } from "./gemini-interpreter";
 import { GNANI_STT_URL, GnaniSpeechToText } from "./gnani";
-import { RuleBasedInterpreter } from "./offline";
+import { MockSpeechToText, RuleBasedInterpreter } from "./offline";
 import { InterpreterError, SpeechError, sniffAudio, type SpeechInput } from "./ports";
 
 /** Voice adapter tests: fake network / fake client only — no Gnani or Gemini calls, no key needed. */
@@ -112,7 +112,34 @@ describe("rule-based interpreter (offline stand-in)", () => {
     if (out.kind === "action") expect(out.action).toMatchObject(expected);
   });
 
-  it.each(["approve the order", "what is the total?", "create an invoice for Sharma", ""])("returns unsupported for %j", async (text) => {
+  it.each([
+    ["Change cooking oil quantity to 12 for Sharma Store.", { action: "update_order_line", product: "cooking oil", retailer: "Sharma Store", field: "quantity", new_value: "12" }],
+    ["Change cooking oil quantity to twelve for Sharma Store", { action: "update_order_line", new_value: "12", retailer: "Sharma Store" }],
+    ["Move Tata Salt to Sharma Store.", { action: "move_order_line", product: "Tata Salt", to_retailer: "Sharma Store" }],
+    ["Remove this product from the order.", { action: "remove_order_line", product: { id: "__focused_line__" } }],
+    ["delete it", { action: "remove_order_line", product: { id: "__focused_line__" } }],
+    ["change the quantity to 7", { action: "update_order_line", product: { id: "__focused_line__" }, new_value: "7" }],
+    ["move this line to Gupta Kirana", { action: "move_order_line", product: { id: "__focused_line__" }, to_retailer: "Gupta Kirana" }],
+  ])("parses the assistant phrasing %j", async (text, expected) => {
+    const out = await r.interpret(text, CONTEXT);
+    expect(out.kind).toBe("action");
+    if (out.kind === "action") expect(out.action).toMatchObject(expected);
+  });
+
+  it.each([
+    ["Show all products that need review.", { kind: "query", query: "needs_review" }],
+    ["Which lines have problems?", { kind: "query", query: "needs_review" }],
+    ["Tell me which information is missing.", { kind: "query", query: "missing_info" }],
+    ["what is missing", { kind: "query", query: "missing_info" }],
+    ["Undo my last change.", { kind: "undo" }],
+    ["undo", { kind: "undo" }],
+    ["Approve this order.", { kind: "approve" }],
+    ["please approve", { kind: "approve" }],
+  ])("recognises %j", async (text, expected) => {
+    expect(await r.interpret(text, CONTEXT)).toEqual(expected);
+  });
+
+  it.each(["approve the order and post the invoice", "what is the total?", "create an invoice for Sharma", ""])("returns unsupported for %j", async (text) => {
     expect((await r.interpret(text, CONTEXT)).kind).toBe("unsupported");
   });
 
@@ -162,5 +189,25 @@ describe("Gemini command interpreter (prepared; fake client only)", () => {
 
   it("refuses to run without a key", async () => {
     await expect(new GeminiCommandInterpreter({ apiKey: "" }).interpret("x", CONTEXT)).rejects.toThrow(/GEMINI_API_KEY is not set/);
+  });
+});
+
+describe("mock speech provider with real audio", () => {
+  it("refuses real microphone samples instead of echoing them as a transcript", async () => {
+    const { encodeWav } = await import("@/lib/wav");
+    const tone = encodeWav(new Float32Array(16_000).map((_, i) => 0.5 * Math.sin(i / 5)), 16_000);
+    const e: { message: string } = await new MockSpeechToText({}, { echo: true }).transcribe({ audio: tone, mimeType: "audio/wav", language: "en-IN", requestId: "t" }).then(() => ({ message: "no error" }), (x: Error) => x);
+    expect(e).toMatchObject({ code: "EMPTY_TRANSCRIPT" });
+    expect(e.message).toBe("Recording check (offline test provider, no speech recognition): Received 1.0 s of 16 kHz mono 16-bit audio, peak -6 dBFS, average -9 dBFS. Type the command instead, or enable real speech recognition after approval.");
+  });
+
+  it.each([
+    [0.003, /almost silent/],
+    [1.2, /may be clipped/],
+  ])("warns about a recording with amplitude %s", async (amp, warning) => {
+    const { encodeWav } = await import("@/lib/wav");
+    const wav = encodeWav(new Float32Array(16_000).map((_, i) => amp * Math.sin(i / 5)), 16_000);
+    const e: { message: string } = await new MockSpeechToText({}, { echo: true }).transcribe({ audio: wav, mimeType: "audio/wav", language: "en-IN", requestId: "t" }).then(() => ({ message: "no error" }), (x: Error) => x);
+    expect(e.message).toMatch(warning);
   });
 });
