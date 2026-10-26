@@ -99,6 +99,12 @@ export function errorResponse(error: unknown): NextResponse {
     console.error("server configuration error:", error.message); // names settings, never their values
     return fail("NOT_CONFIGURED", "This server is not fully set up yet (data storage or sign-in). Ask your administrator.", 503);
   }
+  // The database rejected the configured login (wrong password, or the pooler does not know the user): a setup
+  // problem, not a bug. Logged without any credential; the target description never includes the password.
+  if (isDatabaseLoginRefused(error)) {
+    console.error("database login refused:", (error as { code?: string }).code ?? "unknown", "—", describeDatabaseTarget(process.env.DATABASE_URL));
+    return fail("NOT_CONFIGURED", "This server is not fully set up yet (data storage or sign-in). Ask your administrator.", 503);
+  }
   if (isBackendUnavailable(error)) {
     const code = (error as { code?: string }).code ?? (error instanceof Error ? error.name : "unknown");
     console.error("storage backend unavailable", code);
@@ -117,4 +123,12 @@ const UNAVAILABLE_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "EC
 function isBackendUnavailable(error: unknown): boolean {
   const code = (error as { code?: string } | null)?.code;
   return (code !== undefined && UNAVAILABLE_CODES.has(code)) || (error instanceof Error && error.name === "StorageError");
+}
+
+/** PostgreSQL 28P01/28000 (password or role refused) or Supavisor's unknown tenant/user. */
+export function isDatabaseLoginRefused(error: unknown): boolean {
+  const e = error as { code?: unknown; message?: unknown } | null;
+  if (!e || typeof e !== "object") return false;
+  if (e.code === "28P01" || e.code === "28000") return true;
+  return typeof e.message === "string" && /tenant or user not found/i.test(e.message);
 }

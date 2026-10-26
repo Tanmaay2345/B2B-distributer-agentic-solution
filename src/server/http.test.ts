@@ -77,3 +77,20 @@ describe("misconfigured server", () => {
   });
 });
 
+
+describe("refused database login (wrong password or unknown pooler user)", () => {
+  afterEach(() => vi.restoreAllMocks());
+  it("answers 503 NOT_CONFIGURED and logs where the connection points, never the password", async () => {
+    const logged: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void logged.push(a.map(String).join(" ")));
+    vi.stubEnv("DATABASE_URL", "postgresql://postgres.ref:s3cretPassw0rd@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres");
+    for (const error of [Object.assign(new Error('password authentication failed for user "postgres"'), { code: "28P01" }), new Error("Tenant or user not found")]) {
+      const res = errorResponse(error);
+      expect(res.status).toBe(503);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("NOT_CONFIGURED");
+    }
+    expect(logged.join("\n")).toMatch(/database login refused: 28P01 — host "aws-0-ap-northeast-1\.pooler\.supabase\.com" port 6543/);
+    expect(logged.join("\n")).not.toContain("s3cretPassw0rd");
+    vi.unstubAllEnvs();
+  });
+});
