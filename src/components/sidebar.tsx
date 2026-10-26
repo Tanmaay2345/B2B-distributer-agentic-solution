@@ -1,12 +1,13 @@
 "use client";
 
 import Link from "next/link";
+import { UPLOAD_HREF } from "./opening";
 import { usePathname } from "next/navigation";
 
 /** Sidebar navigation [Figma 442:4]. Icons are the design's own assets, exported to /public/figma. */
 const ITEMS: { label: string; icon: string; href?: string; match?: (path: string) => boolean; unavailable?: string }[] = [
   // The review screen is drawn with "Upload Doc" selected (442:2), so it belongs to this item.
-  { label: "Upload Doc", icon: "/figma/document.png", href: "/", match: (p) => p === "/" || p.startsWith("/batches/") },
+  { label: "Upload Doc", icon: "/figma/document.png", href: UPLOAD_HREF, match: (p) => p === "/" || p.startsWith("/batches/") },
   { label: "Documents", icon: "/figma/folder.png", href: "/documents", match: (p) => p.startsWith("/documents") || p.startsWith("/orders/") },
   // No backend yet (no order list endpoint, no retailer master data, voice disabled) — shown, not usable.
   { label: "Order", icon: "/figma/purchase-order.png", unavailable: "Not available yet: there is no order list on the server. Draft orders open from their document's page." },

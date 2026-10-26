@@ -1,8 +1,9 @@
 "use client";
 
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useMemo, useState } from "react";
-import { api, postForm, postJson } from "@/components/api";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import { ApiError, api, postForm, postJson } from "@/components/api";
+import { UPLOAD_HREF, openingDocument, type ListedDocument } from "@/components/opening";
 import { UploadPanel, type DocumentStatus, type UploadDeps } from "@/components/upload";
 import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
 
@@ -32,7 +33,7 @@ function UploadPage() {
         deps={deps}
         initialBatchId={doc}
         readRequest={readRequest}
-        onUploaded={(id) => router.replace(id ? `/?doc=${encodeURIComponent(id)}` : "/", { scroll: false })}
+        onUploaded={(id) => router.replace(id ? `/?doc=${encodeURIComponent(id)}` : UPLOAD_HREF, { scroll: false })}
       />
       {/* The assistant (typed or spoken, D-046). "Read this document" refers to the document shown above. */}
       <WorkspaceCommand
@@ -45,10 +46,48 @@ function UploadPage() {
   );
 }
 
+/**
+ * Opening the app at `/` (D-059): go to the newest document waiting for review — the Figma 442:2 Starting Screen —
+ * or show the upload area when nothing waits, when the person chose Upload Doc (`?upload=1`) or is tracking an
+ * upload (`?doc=`). If the documents cannot be loaded, the upload area is shown with the reason.
+ */
+function OpeningScreen() {
+  const router = useRouter();
+  const params = useSearchParams();
+  const direct = params.has("upload") || params.has("doc");
+  const [state, setState] = useState<"checking" | "upload" | { error: string }>(direct ? "upload" : "checking");
+  useEffect(() => {
+    if (direct) return setState("upload");
+    let cancelled = false;
+    api<{ batches: ListedDocument[] } | ListedDocument[]>("/api/batches")
+      .then((data) => {
+        if (cancelled) return;
+        const target = openingDocument(Array.isArray(data) ? data : data.batches);
+        if (target) router.replace(`/batches/${encodeURIComponent(target)}`);
+        else setState("upload");
+      })
+      .catch((e: ApiError) => !cancelled && setState({ error: e.message }));
+    return () => {
+      cancelled = true;
+    };
+  }, [direct, router]);
+  if (state === "checking") return <p className="muted">Loading…</p>;
+  return (
+    <>
+      {typeof state === "object" && (
+        <div className="banner error" role="alert">
+          Your documents could not be loaded: {state.error}
+        </div>
+      )}
+      <UploadPage />
+    </>
+  );
+}
+
 export default function HomePage() {
   return (
     <Suspense fallback={<p className="muted">Loading…</p>}>
-      <UploadPage />
+      <OpeningScreen />
     </Suspense>
   );
 }
