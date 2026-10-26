@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { describeDatabaseTarget } from "./database-target";
 import { ZodError } from "zod";
 import { ServiceError, type ServiceErrorCode } from "./service";
 
@@ -99,7 +100,12 @@ export function errorResponse(error: unknown): NextResponse {
     return fail("NOT_CONFIGURED", "This server is not fully set up yet (data storage or sign-in). Ask your administrator.", 503);
   }
   if (isBackendUnavailable(error)) {
-    console.error("storage backend unavailable", (error as { code?: string }).code ?? (error instanceof Error ? error.name : "unknown"));
+    const code = (error as { code?: string }).code ?? (error instanceof Error ? error.name : "unknown");
+    console.error("storage backend unavailable", code);
+    // Where the database connection points (never the password), so a wrong host or format is visible in the logs.
+    if (code === "ENOTFOUND" || code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EHOSTUNREACH" || code === "ENETUNREACH") {
+      console.error("database target:", describeDatabaseTarget(process.env.DATABASE_URL));
+    }
     return fail("STORAGE_UNAVAILABLE", "The database or file storage could not be reached. Please retry in a moment — a retry is not applied twice.", 503);
   }
   console.error("unhandled API error", error instanceof Error ? error.message : "unknown");
