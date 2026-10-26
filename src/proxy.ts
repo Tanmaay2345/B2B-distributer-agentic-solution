@@ -1,6 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { isLocalRequest, syntheticSessionEmail } from "./server/synthetic-session";
+import { fallbackSessionEmail } from "./server/synthetic-session";
 
 /**
  * Supabase session upkeep for page requests (AUTH_MODE=supabase only; otherwise a no-op).
@@ -30,8 +30,8 @@ export async function proxy(request: NextRequest) {
   const { data } = await supabase.auth.getClaims();
   const signedIn = Boolean(data?.claims?.sub);
   const path = request.nextUrl.pathname;
-  // Local synthetic test session (D-053, development only): pages open; the API resolves the synthetic user.
-  if (!signedIn && path !== "/login" && !(syntheticSessionEmail() && isLocalRequest(request.url))) {
+  // Local test session (D-053) or Preview demo session (D-058): pages open; the API resolves the synthetic user.
+  if (!signedIn && path !== "/login" && !fallbackSessionEmail(request.url)) {
     const login = request.nextUrl.clone();
     login.pathname = "/login";
     login.search = `?next=${encodeURIComponent(path + request.nextUrl.search)}`;

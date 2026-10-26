@@ -11,6 +11,15 @@
  * Never active when NODE_ENV is "production" (next build / next start) or on Vercel, never for a request
  * that does not come to localhost, never for an address that is not a synthetic test address, and never
  * when a real signed-in session is present (the real session wins). Pure: safe to import in the proxy.
+ *
+ * PREVIEW DEMO SESSION (D-058) — the same mechanism for a Vercel Preview, with its own switch:
+ *
+ *   PREVIEW_DEMO_SESSION=kirana-synthetic-b@example.com   (Vercel → Environment Variables → Preview only)
+ *
+ * Active only when Vercel reports VERCEL_ENV=preview (set by the platform, not by a visitor), AUTH_MODE=supabase,
+ * and the address is a synthetic test address whose membership is in a SYNTHETIC TEST organisation. Never in Production (VERCEL_ENV=production), never locally, never with the
+ * local switch. Vercel Deployment Protection is what keeps strangers out of the Preview; this only removes the
+ * sign-in screen for people who can already open it, and only ever for synthetic data.
  */
 export const SYNTHETIC_ORG_PREFIX = "SYNTHETIC TEST";
 const SYNTHETIC_EMAIL = /^kirana-synthetic-[a-z0-9-]{1,32}@example\.com$/;
@@ -34,4 +43,26 @@ export function isLocalRequest(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** The synthetic user's address when the Preview demo session is switched on and allowed here; otherwise null. */
+export function previewDemoEmail(env: Env = process.env): string | null {
+  const value = env.PREVIEW_DEMO_SESSION?.trim();
+  if (!value) return null;
+  if (env.VERCEL_ENV !== "preview") return null;
+  if (env.AUTH_MODE !== "supabase") return null;
+  return SYNTHETIC_EMAIL.test(value) ? value : null;
+}
+
+/**
+ * The synthetic account a request without a sign-in session may act as: the local test session (localhost only)
+ * or the Preview demo session (a Vercel Preview only). Null everywhere else, including Production. The request's
+ * host is not used for the Preview: behind Vercel it is not reliably the public address, and VERCEL_ENV already is.
+ */
+export function fallbackSessionEmail(url: string, env: Env = process.env): { email: string; kind: "local" | "preview" } | null {
+  const local = syntheticSessionEmail(env);
+  if (local && isLocalRequest(url)) return { email: local, kind: "local" };
+  const preview = previewDemoEmail(env);
+  if (preview) return { email: preview, kind: "preview" };
+  return null;
 }

@@ -1,6 +1,6 @@
 import type { Actor } from "@/domain/types";
 import { ServiceError } from "./service";
-import { isLocalRequest, syntheticSessionEmail } from "./synthetic-session";
+import { fallbackSessionEmail } from "./synthetic-session";
 
 /**
  * Who is calling (D-023, D-042). Decided on the server for every request:
@@ -44,11 +44,11 @@ export async function getActor(request: Request, supabase?: () => AuthContext): 
     const { identity, memberships } = supabase();
     const userId = await identity.verifiedUserId(request);
     if (!userId) {
-      // Development only, explicitly switched on, localhost only, synthetic organisation only (D-053).
-      const email = syntheticSessionEmail();
-      if (email && isLocalRequest(request.url) && memberships.syntheticMember) {
-        const actor = await memberships.syntheticMember(email);
-        if (!actor) throw new ServiceError("FORBIDDEN", `The local test session needs ${email} to be a member of a SYNTHETIC TEST organisation (npm run supabase:synthetic-accounts).`);
+      // Local test session (D-053) or Vercel Preview demo session (D-058): explicitly switched on, synthetic organisation only.
+      const fallback = fallbackSessionEmail(request.url);
+      if (fallback && memberships.syntheticMember) {
+        const actor = await memberships.syntheticMember(fallback.email);
+        if (!actor) throw new ServiceError("FORBIDDEN", `The ${fallback.kind === "preview" ? "Preview demo" : "local test"} session needs ${fallback.email} to be a member of a SYNTHETIC TEST organisation (npm run supabase:synthetic-accounts).`);
         return actor;
       }
       throw new ServiceError("UNAUTHENTICATED", "Sign in to continue.");

@@ -1,7 +1,8 @@
 import type { Metadata } from "next";
 import { Lexend } from "next/font/google";
 import { Sidebar } from "@/components/sidebar";
-import { syntheticSessionEmail } from "@/server/synthetic-session";
+import { Suspense } from "react";
+import { SessionBadge } from "@/components/session-badge";
 import "./globals.css";
 
 /** [Figma] Lexend Regular/Medium/SemiBold; self-hosted by next/font at build time. */
@@ -20,12 +21,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <Sidebar />
           <main className="main">{children}</main>
         </div>
-        {/* Fixed corner badge, outside the layout, so the Figma screens keep their geometry (D-053). */}
-        {syntheticSessionEmail() && (
-          <div className="test-session-badge" role="status">
-            Local test session: synthetic account {syntheticSessionEmail()} (no sign-in; development server only)
-          </div>
-        )}
+        <Suspense fallback={null}>
+          <SessionBadge />
+        </Suspense>
       </body>
     </html>
   );
