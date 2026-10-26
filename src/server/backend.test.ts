@@ -275,6 +275,45 @@ describe("duplicate requests and retries", () => {
     expect((await a.audit(batch.id)).filter((e) => e.requestId === "req-12345678")).toHaveLength(1);
   });
 
+  it("returns the same proposal for a command retried with the same requestId, and refuses the key for another command or user", async () => {
+    const { a, core } = setup();
+    const batch = await reviewed(a);
+    const first = proposalOf(await a.interpretCommand(batch.id, { text: "change the tata salt quantity for Gupta Kirana to 21", requestId: "cmd-12345678" }));
+    const again = proposalOf(await a.interpretCommand(batch.id, { text: "change the tata salt quantity for Gupta Kirana to 21", requestId: "cmd-12345678" }));
+    expect(again.id).toBe(first.id);
+    expect((await a.openProposals(batch.id)).proposals).toHaveLength(1);
+    expect(await code(a.interpretCommand(batch.id, { text: "change the tata salt quantity for Gupta Kirana to 22", requestId: "cmd-12345678" }))).toBe("IDEMPOTENCY_KEY_REUSED");
+    const colleague = core.forActor({ ...A, userId: "someone-else" });
+    expect(await code(colleague.interpretCommand(batch.id, { text: "change the tata salt quantity for Gupta Kirana to 21", requestId: "cmd-12345678" }))).toBe("IDEMPOTENCY_KEY_REUSED");
+  });
+
+  it("a retried command that overlaps the first returns the same proposal (P-052)", async () => {
+    // The retry's early check runs before the first request has stored its proposal (the race window),
+    // so the retry reaches the proposal step and finds it there. It must be recognised as the same request.
+    class RaceWindowRepo extends JsonFileRepository {
+      missNext = false;
+      override async findProposalByRequestId(batchId: string, requestId: string) {
+        if (this.missNext) {
+          this.missNext = false;
+          return null;
+        }
+        return super.findProposalByRequestId(batchId, requestId);
+      }
+    }
+    const repo = new RaceWindowRepo(path.join(dir, "db.json"));
+    const a = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor: new FixtureExtractor(SLIP), interpreter: new RuleBasedInterpreter(), now: () => clock }).forActor(A);
+    const batch = await reviewed(a);
+    const cmd = { text: "change the tata salt quantity for Gupta Kirana to 21", requestId: "cmd-race-0001" };
+    const first = proposalOf(await a.interpretCommand(batch.id, cmd));
+    repo.missNext = true;
+    const again = proposalOf(await a.interpretCommand(batch.id, cmd));
+    expect(again.id).toBe(first.id);
+    expect((await a.openProposals(batch.id)).proposals).toHaveLength(1);
+    // A different command with that key is still refused.
+    repo.missNext = true;
+    expect(await code(a.interpretCommand(batch.id, { ...cmd, text: "change the tata salt quantity for Gupta Kirana to 22" }))).toBe("IDEMPOTENCY_KEY_REUSED");
+  });
+
   it("does not transcribe (and bill) the same recording twice for a retried requestId", async () => {
     const { a } = setup(undefined, { "*": "set the maggi quantity to 5" });
     const first = await a.transcribe({ audio: wav("x"), requestId: "rec-12345678" });

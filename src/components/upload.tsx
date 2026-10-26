@@ -1,0 +1,411 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { BatchStatus } from "@/domain/types";
+import { ACCEPT, checkFile, formatSize } from "@/domain/upload";
+import type { ApiError } from "./api";
+import { ConfirmDialog } from "./confirm-dialog";
+import { StatusStepper } from "./status";
+import { recoveryHint } from "./workflow";
+
+/** What the upload screen needs from the backend (the page passes the real API calls). */
+export interface UploadDeps {
+  /** POST /api/batches (multipart "file"); `onProgress` gets 0–1 of the file sent. */
+  upload(file: File, onProgress?: (fraction: number) => void): Promise<unknown>;
+  /** GET /api/batches/:id — the document's real processing state. */
+  status(batchId: string): Promise<DocumentStatus>;
+  /**
+   * POST /api/batches/:id/extract — read the document (first time, or again after a failed or
+   * stuck read). Rejects with PAID_CONFIRMATION_REQUIRED when the reader is a paid service and
+   * `allowPaid` was not given; nothing is read then.
+   */
+  read(batchId: string, opts?: { allowPaid?: boolean }): Promise<unknown>;
+  /** POST /api/batches/:id/manual — continue by typing the order in. */
+  manual(batchId: string): Promise<unknown>;
+}
+
+/** The subset of GET /api/batches/:id this screen uses. */
+export interface DocumentStatus {
+  batch: {
+    id: string;
+    status: BatchStatus;
+    document: { originalName: string; sizeBytes: number };
+    extraction: { error: string | null; demo: boolean; provider: string } | null;
+    edits: { action?: string }[];
+  };
+  canRetryExtraction: boolean;
+}
+
+type Failure = { code?: string; message: string; batchId?: string };
+/** No answer reached the browser, so the server may have stored the file anyway. */
+const UNCONFIRMED = new Set(["NETWORK", "MALFORMED"]);
+type State =
+  | { step: "empty"; problem?: Failure }
+  | { step: "selected"; file: File }
+  | { step: "uploading"; file: File; progress: number | null }
+  | { step: "upload_failed"; file: File; error: Failure }
+  | { step: "tracking"; batchId: string; doc: DocumentStatus | null; pollError: Failure | null; recovered?: boolean };
+
+/** Being read right now. "uploaded" is NOT processing: an upload does not start reading (DESIGN.md §E.24). */
+const PROCESSING = new Set<BatchStatus>(["extracting"]);
+
+/**
+ * Upload Doc screen [layout from Figma 442:2; upload states are not drawn in the
+ * design and use its palette]. Every state shown comes from the backend: nothing is
+ * marked uploaded before POST /api/batches answers, nothing is marked processed
+ * before GET /api/batches/:id says so.
+ */
+export function UploadPanel({
+  deps,
+  initialBatchId = null,
+  onUploaded,
+  pollMs = 1500,
+  readRequest = 0,
+}: {
+  deps: UploadDeps;
+  /** Continue tracking a document after a reload (the page keeps its id in the URL). */
+  initialBatchId?: string | null;
+  onUploaded?: (batchId: string | null) => void;
+  pollMs?: number;
+  /** Increases when the assistant's "read this document" offer was accepted: the card reads (same checks as its button). */
+  readRequest?: number;
+}) {
+  const [state, setState] = useState<State>(initialBatchId ? { step: "tracking", batchId: initialBatchId, doc: null, pollError: null } : { step: "empty" });
+  const [over, setOver] = useState(false);
+  const [acting, setActing] = useState(false);
+  const inFlight = useRef(false); // blocks a second submission before React re-renders
+  const input = useRef<HTMLInputElement>(null);
+
+  // Follow the URL (reload, sidebar link, browser back) without discarding a file the user just chose.
+  useEffect(() => {
+    setState((s) => {
+      if (initialBatchId) return s.step === "tracking" && s.batchId === initialBatchId ? s : { step: "tracking", batchId: initialBatchId, doc: null, pollError: null };
+      return s.step === "tracking" ? { step: "empty" } : s;
+    });
+  }, [initialBatchId]);
+
+  const choose = (file: File | undefined | null) => {
+    if (!file || inFlight.current) return;
+    const check = checkFile(file);
+    setState(check.ok ? { step: "selected", file } : { step: "empty", problem: { code: check.code, message: `${file.name}: ${check.message}` } });
+  };
+
+  async function send(file: File) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    // A retry after an unanswered attempt may find that attempt's stored copy (duplicate).
+    const retryOfUnconfirmed = state.step === "upload_failed" && state.file === file && UNCONFIRMED.has(state.error.code ?? "");
+    setState({ step: "uploading", file, progress: null });
+    try {
+      const data = (await deps.upload(file, (f) =>
+        setState((s) => (s.step === "uploading" && s.file === file ? { ...s, progress: f } : s)),
+      )) as { batchId?: unknown } | null;
+      if (!data || typeof data.batchId !== "string" || !data.batchId) {
+        // The server answered, but not with a document id: the file may or may not have been stored.
+        setState({ step: "upload_failed", file, error: { code: "MALFORMED", message: "The server's reply could not be understood. The file may already be saved — check Documents before uploading it again." } });
+        return;
+      }
+      setState({ step: "tracking", batchId: data.batchId, doc: null, pollError: null });
+      onUploaded?.(data.batchId);
+    } catch (e) {
+      const err = e as ApiError;
+      const existing = err.details?.batchId as string | undefined;
+      if (retryOfUnconfirmed && err.code === "DUPLICATE_DOCUMENT" && existing) {
+        // Same file already stored — most likely by the attempt whose answer was lost. Follow it instead of failing.
+        setState({ step: "tracking", batchId: existing, doc: null, pollError: null, recovered: true });
+        onUploaded?.(existing);
+        return;
+      }
+      setState({ step: "upload_failed", file, error: { code: err.code, message: err.message, batchId: existing } });
+    } finally {
+      inFlight.current = false;
+    }
+  }
+
+  const trackingId = state.step === "tracking" ? state.batchId : null;
+  const docStatus = state.step === "tracking" ? state.doc?.batch.status : undefined;
+
+  const refresh = useCallback(async () => {
+    if (!trackingId) return;
+    try {
+      const doc = await deps.status(trackingId);
+      setState((s) => (s.step === "tracking" && s.batchId === trackingId ? { ...s, doc, pollError: null } : s));
+    } catch (e) {
+      const err = e as ApiError;
+      setState((s) => (s.step === "tracking" && s.batchId === trackingId ? { ...s, pollError: { code: err.code, message: err.message } } : s));
+    }
+  }, [deps, trackingId]);
+
+  useEffect(() => {
+    if (!trackingId) return;
+    refresh();
+  }, [trackingId, refresh]);
+
+  // Poll only while the backend reports the document as still being read.
+  useEffect(() => {
+    if (!trackingId || (docStatus !== undefined && !PROCESSING.has(docStatus))) return;
+    const t = setInterval(refresh, pollMs);
+    return () => clearInterval(t);
+  }, [trackingId, docStatus, refresh, pollMs]);
+
+  async function act(fn: () => Promise<unknown>) {
+    if (acting) return;
+    setActing(true);
+    try {
+      await fn();
+    } catch (e) {
+      const err = e as ApiError;
+      setState((s) => (s.step === "tracking" ? { ...s, pollError: { code: err.code, message: err.message } } : s));
+    } finally {
+      setActing(false);
+      await refresh();
+    }
+  }
+
+  const reset = () => {
+    setState({ step: "empty" });
+    onUploaded?.(null);
+    if (input.current) input.current.value = "";
+  };
+
+  const busy = state.step === "uploading";
+  return (
+    <section aria-labelledby="upload-h">
+      <h1 id="upload-h" className="page-title">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/figma/document.png" alt="" width={24} height={24} />
+        Upload document
+      </h1>
+
+      {state.step !== "tracking" && (
+        <div
+          className={`dropzone${over ? " over" : ""}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!busy) setOver(true);
+          }}
+          onDragLeave={() => setOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setOver(false);
+            if (!busy) choose(e.dataTransfer.files?.[0]);
+          }}
+          aria-describedby="upload-rules"
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/figma/document.png" alt="" width={24} height={24} />
+          <p className="lead">Drag a salesperson&apos;s order slip here, or</p>
+          <input ref={input} id="file" type="file" accept={ACCEPT} className="visually-hidden" tabIndex={-1} onChange={(e) => choose(e.target.files?.[0])} disabled={busy} />
+          <button type="button" className="btn primary" onClick={() => input.current?.click()} disabled={busy}>
+            Choose file
+          </button>
+          <p id="upload-rules" className="small muted" style={{ margin: 0 }}>
+            JPEG, PNG or WEBP photo, or PDF scan, up to 4 MB · one file per salesperson-day · nothing is sent to Diamond
+          </p>
+        </div>
+      )}
+
+      {state.step === "empty" && state.problem && (
+        <div className="banner error upload-card" role="alert">
+          {state.problem.message}
+          <span className="hint">Choose a different file.</span>
+        </div>
+      )}
+
+      {(state.step === "selected" || state.step === "uploading" || state.step === "upload_failed") && (
+        <div className={`card upload-card${state.step === "upload_failed" ? " error" : ""}`} aria-live="polite" aria-busy={busy}>
+          <div className="file">
+            <span>{state.file.name}</span>
+            <span className="meta">{formatSize(state.file.size)}</span>
+          </div>
+          {state.step === "uploading" && (
+            <p className="muted" style={{ margin: 0 }}>
+              <span className="spinner" aria-hidden="true" />{" "}
+              {state.progress !== null ? `Uploading… ${Math.round(state.progress * 100)}% sent — do not close this page.` : "Uploading… do not close this page."}
+            </p>
+          )}
+          {state.step === "upload_failed" && (
+            <div role="alert">
+              <strong>Upload failed.</strong> {state.error.message}
+              {recoveryHint(state.error.code) && <span className="hint">{recoveryHint(state.error.code)}</span>}
+              {state.error.batchId && (
+                <span className="hint">
+                  <Link href={`/batches/${state.error.batchId}`}>Open the existing upload</Link>
+                </span>
+              )}
+            </div>
+          )}
+          <div className="actions">
+            {state.step !== "upload_failed" ? (
+              <button type="button" className="btn primary" onClick={() => send(state.file)} disabled={busy}>
+                {busy ? "Uploading…" : "Upload"}
+              </button>
+            ) : (
+              state.error.code !== "DUPLICATE_DOCUMENT" &&
+              state.error.code !== "UNSUPPORTED_TYPE" &&
+              state.error.code !== "FILE_TOO_LARGE" &&
+              state.error.code !== "EMPTY_FILE" && (
+                <button type="button" className="btn primary" onClick={() => send(state.file)}>
+                  Try again
+                </button>
+              )
+            )}
+            <button type="button" className="btn" onClick={reset} disabled={busy}>
+              Choose another file
+            </button>
+          </div>
+        </div>
+      )}
+
+      {state.step === "tracking" && <Tracking state={state} acting={acting} deps={deps} act={act} refresh={refresh} reset={reset} readRequest={readRequest} />}
+    </section>
+  );
+}
+
+function Tracking({
+  state,
+  acting,
+  deps,
+  act,
+  refresh,
+  reset,
+  readRequest,
+}: {
+  readRequest: number;
+  state: Extract<State, { step: "tracking" }>;
+  acting: boolean;
+  deps: UploadDeps;
+  act: (fn: () => Promise<unknown>) => Promise<void>;
+  refresh: () => Promise<void>;
+  reset: () => void;
+}) {
+  const { doc, batchId, pollError, recovered } = state;
+  const status = doc?.batch.status;
+  /** The server asked for confirmation because the reader is a paid external service. */
+  const [paidAsk, setPaidAsk] = useState<string | null>(null);
+  /** Start reading (D-045). Only on this explicit action; the server claims the document before answering. */
+  const read = (allowPaid = false) =>
+    act(async () => {
+      try {
+        await deps.read(batchId, { allowPaid });
+        setPaidAsk(null);
+      } catch (e) {
+        const err = e as ApiError;
+        if (err.code === "PAID_CONFIRMATION_REQUIRED") {
+          setPaidAsk(err.message); // nothing was read; ask first
+          return;
+        }
+        throw err;
+      }
+    });
+  // The assistant's offer was accepted: read exactly as the button does (a paid reader still asks first).
+  const handled = useRef(readRequest);
+  useEffect(() => {
+    if (readRequest === handled.current) return;
+    handled.current = readRequest;
+    void read();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readRequest]);
+  const manual = doc?.batch.edits.some((e) => e.action === "manual_entry_started") ?? false;
+  const stuck = status === "extracting" && doc?.canRetryExtraction;
+  const tone = status === "extraction_failed" || status === "cancelled" || stuck ? " error" : status === "in_review" || status === "populated" ? "" : " neutral";
+
+  return (
+    <div className={`card upload-card${tone}`} aria-live="polite">
+      {doc && (
+        <div className="file">
+          <span>{doc.batch.document.originalName}</span>
+          <span className="meta">{formatSize(doc.batch.document.sizeBytes)}</span>
+        </div>
+      )}
+      {status && <StatusStepper status={status} manual={manual} />}
+      {recovered && (
+        <p className="small muted" style={{ margin: 0 }}>
+          The server already had this exact file (the earlier attempt probably reached it before the connection dropped), so this is that stored copy — nothing was uploaded twice.
+        </p>
+      )}
+
+      {!doc && !pollError && (
+        <p className="muted" style={{ margin: 0 }}>
+          <span className="spinner" aria-hidden="true" /> Uploaded. Checking its status…
+        </p>
+      )}
+      {status && PROCESSING.has(status) && !stuck && (
+        <p style={{ margin: 0 }}>
+          <span className="spinner" aria-hidden="true" /> Upload successful. Reading the document… this usually takes under a minute. If the reading service is busy, this page says so and you can retry or enter the order manually.
+        </p>
+      )}
+      {status === "uploaded" && (
+        <p style={{ margin: 0 }}>
+          <strong>Upload successful.</strong> The document is stored. It has not been read yet — nothing was sent to a reading service.
+          <span className="hint">Choose “Read document” to read it now. Nothing is approved and no order is created by reading.</span>
+        </p>
+      )}
+      {paidAsk && (
+        <ConfirmDialog
+          question="Read this document with a paid service?"
+          details={[paidAsk, "The document is sent to that external service and the reading is charged."]}
+          confirmLabel="Read with paid service"
+          cancelLabel="Don't read"
+          busy={acting}
+          onConfirm={() => void read(true)}
+          onCancel={() => setPaidAsk(null)}
+        />
+      )}
+      {stuck && <p role="alert" style={{ margin: 0 }}>Reading did not finish (the server may have restarted). Retry it or enter the order manually.</p>}
+      {status === "extraction_failed" && (
+        <p role="alert" style={{ margin: 0 }}>
+          <strong>The document was uploaded but could not be read.</strong> {doc?.batch.extraction?.error ?? "Unknown reason."}
+        </p>
+      )}
+      {status === "in_review" && (
+        <p style={{ margin: 0 }}>
+          <strong>Ready for review.</strong> Nothing is approved yet — check every value against the paper before approving.
+          {doc?.batch.extraction?.demo && <span className="hint">Test data: the values are this synthetic slip&apos;s answer key, not an AI reading.</span>}
+        </p>
+      )}
+      {status === "populated" && <p style={{ margin: 0 }}>This document was reviewed and approved; its draft orders exist.</p>}
+      {status === "cancelled" && <p style={{ margin: 0 }}>This upload was cancelled. Nothing was populated.</p>}
+      {pollError && (
+        <p role="alert" style={{ margin: 0 }}>
+          Could not get the current status: {pollError.message}
+          {recoveryHint(pollError.code) && <span className="hint">{recoveryHint(pollError.code)}</span>}
+        </p>
+      )}
+
+      <div className="actions">
+        {status === "uploaded" && (
+          <button type="button" className="btn primary" disabled={acting} onClick={() => void read()}>
+            {acting ? "Starting…" : "Read document"}
+          </button>
+        )}
+        {(status === "uploaded" || status === "in_review" || status === "populated") && (
+          <Link className={`btn${status === "uploaded" ? "" : " primary"}`} href={`/batches/${batchId}`}>
+            {status === "in_review" ? "Open review" : "Open document"}
+          </Link>
+        )}
+        {(status === "extraction_failed" || stuck) && doc?.canRetryExtraction && (
+          <>
+            <button type="button" className="btn primary" disabled={acting} onClick={() => void read()}>
+              Retry reading
+            </button>
+            <button type="button" className="btn" disabled={acting} onClick={() => act(() => deps.manual(batchId))}>
+              Enter manually instead
+            </button>
+          </>
+        )}
+        {pollError && (
+          <button type="button" className="btn" onClick={() => refresh()}>
+            Check status again
+          </button>
+        )}
+        {status && PROCESSING.has(status) && !stuck ? null : (
+          <button type="button" className="btn" onClick={reset} disabled={acting}>
+            Upload another document
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

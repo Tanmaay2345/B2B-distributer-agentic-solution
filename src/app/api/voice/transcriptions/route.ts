@@ -1,5 +1,5 @@
 import { assertBodySize, handle, readForm } from "@/server/http";
-import { scoped } from "@/server/route";
+import { authenticated } from "@/server/route";
 import { ServiceError } from "@/server/service";
 import { MAX_AUDIO_BYTES } from "@/server/voice/ports";
 
@@ -10,7 +10,7 @@ import { MAX_AUDIO_BYTES } from "@/server/voice/ports";
  */
 export async function POST(request: Request) {
   return handle(async () => {
-    const service = scoped(request);
+    const service = await authenticated(request); // before the body is read
     assertBodySize(request, MAX_AUDIO_BYTES);
     const form = await readForm(request);
     const audio = form.get("audio");

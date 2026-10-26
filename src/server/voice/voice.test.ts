@@ -211,3 +211,35 @@ describe("mock speech provider with real audio", () => {
     expect(e.message).toMatch(warning);
   });
 });
+
+describe("Gnani documented settings: format and word-boosting strength", () => {
+  const capture = () => {
+    const forms: FormData[] = [];
+    const fetchFn = (async (_url: string, init?: RequestInit) => {
+      forms.push(init!.body as FormData);
+      return new Response(JSON.stringify({ success: true, request_id: "r1", transcript: "ok" }), { status: 200 });
+    }) as unknown as typeof fetch;
+    return { forms, fetchFn };
+  };
+  const input = { audio: new Uint8Array([82, 73, 70, 70]), mimeType: "audio/wav" as const, language: "en-IN" as const, requestId: "r" };
+
+  it("defaults stay as before: format=transcribe, bias_score 1.0 only when a vocabulary is sent", async () => {
+    const { forms, fetchFn } = capture();
+    const stt = new GnaniSpeechToText({ apiKey: "k", fetchFn });
+    await stt.transcribe(input);
+    await stt.transcribe({ ...input, vocabulary: ["Colgate"] });
+    expect([forms[0].get("format"), forms[0].get("bias_score")]).toEqual(["transcribe", null]);
+    expect([forms[1].get("format"), forms[1].get("bias_score"), forms[1].get("bias_list")]).toEqual(["transcribe", "1.0", '["Colgate"]']);
+  });
+
+  it("sends verbatim and a documented higher boost when chosen", async () => {
+    const { forms, fetchFn } = capture();
+    await new GnaniSpeechToText({ apiKey: "k", fetchFn, format: "verbatim", biasScore: 2.0 }).transcribe({ ...input, vocabulary: ["Colgate"] });
+    expect([forms[0].get("format"), forms[0].get("bias_score")]).toEqual(["verbatim", "2.0"]);
+  });
+
+  it("refuses undocumented values before anything is sent", () => {
+    expect(() => new GnaniSpeechToText({ apiKey: "k", format: "raw" as never })).toThrow(/Unsupported Gnani format/);
+    expect(() => new GnaniSpeechToText({ apiKey: "k", biasScore: 3 as never })).toThrow(/documented: 0.5, 1, 1.5, 2/);
+  });
+});

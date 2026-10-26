@@ -298,6 +298,9 @@ describe("P-021: cost and resource guards", () => {
     const req = (n: number) => new Request("http://x/api", { method: "POST", headers: { "content-length": String(n) } });
     expect(() => assertBodySize(req(30 * 1024 * 1024), 20 * 1024 * 1024)).toThrow(ServiceError);
     expect(() => assertBodySize(req(1024), 20 * 1024 * 1024)).not.toThrow();
+    // Uploads (D-057): a 5 MB request is refused before it is read, with the clear message.
+    expect(() => assertBodySize(req(5 * 1024 * 1024), 4 * 1024 * 1024, "This file is larger than 4 MB")).toThrow(/larger than 4 MB/);
+    expect(() => assertBodySize(req(4 * 1024 * 1024 + 2000), 4 * 1024 * 1024)).not.toThrow(); // file at the limit + multipart framing
   });
 
   it("the dev mock speech provider echoes the sentence carried in a test WAV", async () => {

@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyReviewOp, ReviewOpError } from "@/domain/review";
 import type { Field, Presence, ReviewState } from "@/domain/types";
-import { FieldCell } from "./review";
+import { FieldCell, ReviewEditor, type RowFeedback } from "./review";
 
 afterEach(cleanup);
 
@@ -109,5 +109,70 @@ describe("quantity editing (P-009 regression)", () => {
     await user.click(screen.getByRole("button", { name: /Edit Qty, currently missing/ }));
     await user.keyboard("8{Enter}");
     expect(saved[0].value).toBe(8);
+  });
+});
+
+describe("line actions in the item table (one control per row, Figma 35px rows)", () => {
+  const f = (v: string) => ({ status: "present" as const, value: v, raw: v, source: "extracted" as const });
+  const state: ReviewState = {
+    groups: [
+      { id: "g1", retailerName: f("Sharma Store"), deliveryOrInstructions: { status: "missing", value: null, raw: null, source: "extracted" } },
+      { id: "g2", retailerName: f("Gupta Kirana"), deliveryOrInstructions: { status: "missing", value: null, raw: null, source: "extracted" } },
+    ],
+    rows: [{ id: "r1", groupId: "g1", productName: f("Maggi"), quantity: { ...f("6"), value: 6 } as never, unit: f("box"), rate: { status: "missing", value: null, raw: null, source: "extracted" }, discountOrScheme: { status: "missing", value: null, raw: null, source: "extracted" } }],
+    documentNotes: [],
+  };
+
+  it("offers moving to the other retailers or Unassigned and deleting, and runs the same edits as before", async () => {
+    const run = vi.fn(async () => {});
+    render(<ReviewEditor review={state} issues={[]} disabled={false} run={run} />);
+    const select = screen.getByRole("combobox", { name: "Retailer 1, row 1, line actions" }) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.textContent)).toEqual(["Line…", "Gupta Kirana", "Unassigned", "Delete line"]);
+    const user = userEvent.setup();
+    await user.selectOptions(select, "Gupta Kirana");
+    expect(run).toHaveBeenLastCalledWith({ op: "move_row", rowId: "r1", toGroupId: "g2" });
+    await user.selectOptions(select, "Unassigned");
+    expect(run).toHaveBeenLastCalledWith({ op: "move_row", rowId: "r1", toGroupId: null });
+    await user.selectOptions(select, "Delete line");
+    expect(run).toHaveBeenLastCalledWith({ op: "delete_row", rowId: "r1" });
+    expect(select.value).toBe(""); // the control returns to "Line…"; nothing is applied without the server's confirmation flow
+  });
+
+  it("marks only the targeted cells: outline while a proposal waits, sweep once saved [Figma 592:32, D-055]", () => {
+    const two: ReviewState = { ...state, rows: [...state.rows, { ...state.rows[0], id: "r2" }] };
+    const cellsOf = (n: number) => [...screen.getByRole("combobox", { name: `Retailer 1, row ${n}, line actions` }).closest("tr")!.querySelectorAll("td")].map((td) => td.className.replace("divided", "").replace("left", "").trim());
+    const cells = (entries: [string, string[]][]) => new Map(entries.map(([id, keys]) => [id, new Set(keys)])) as RowFeedback["pending"];
+    const { rerender } = render(
+      <ReviewEditor review={two} issues={[]} disabled={false} run={vi.fn()} feedback={{ pending: cells([["r2", ["productName", "quantity"]]]), applied: new Map(), appliedKey: 0 }} />,
+    );
+    expect(cellsOf(1).filter((c) => c.startsWith("fb"))).toEqual([]);
+    // item, quantity, units, rate, discount, delivery, actions
+    expect(cellsOf(2)).toEqual(["fb-pending", "fb-pending", "", "", "", "", "row-actions"]);
+    rerender(<ReviewEditor review={two} issues={[]} disabled={false} run={vi.fn()} feedback={{ pending: new Map(), applied: cells([["r2", ["productName", "quantity"]]]), appliedKey: 3 }} />);
+    expect(cellsOf(2)).toEqual(["fb-applied", "fb-applied", "", "", "", "", "row-actions"]);
+    expect(cellsOf(1).filter((c) => c.startsWith("fb"))).toEqual([]);
+    // A new waiting proposal on the same line shows its outline, not the earlier sweep.
+    rerender(<ReviewEditor review={two} issues={[]} disabled={false} run={vi.fn()} feedback={{ pending: cells([["r2", ["productName", "rate"]]]), applied: cells([["r2", ["productName", "quantity"]]]), appliedKey: 3 }} />);
+    expect(cellsOf(2)).toEqual(["fb-pending", "fb-applied", "", "fb-pending", "", "", "row-actions"]);
+    rerender(<ReviewEditor review={two} issues={[]} disabled={false} run={vi.fn()} />);
+    expect(cellsOf(2).filter((c) => c.startsWith("fb"))).toEqual([]);
+  });
+
+  it("a refused line or retailer action does not escape as an unhandled rejection (the page shows the error)", async () => {
+    // Each call returns a "promise" that records whether anyone handles its failure.
+    let handled = 0;
+    const run = vi.fn(() => ({ then: (_ok: unknown, fail?: unknown) => ((fail && handled++), Promise.resolve()), catch: () => (handled++, Promise.resolve()) }) as unknown as Promise<void>);
+    render(<ReviewEditor review={state} issues={[]} disabled={false} run={run} />);
+    const user = userEvent.setup();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Retailer 1, row 1, line actions" }), "Delete line");
+    await user.click(screen.getAllByRole("button", { name: "Remove retailer" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "+ Add product row" })[0]);
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(handled).toBe(3);
+  });
+
+  it("is disabled while the page is busy", () => {
+    render(<ReviewEditor review={state} issues={[]} disabled run={vi.fn()} />);
+    expect((screen.getByRole("combobox", { name: "Retailer 1, row 1, line actions" }) as HTMLSelectElement).disabled).toBe(true);
   });
 });

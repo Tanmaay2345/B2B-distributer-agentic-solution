@@ -1,8 +1,10 @@
 import "server-only";
-import { ApiError, GoogleGenAI } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { ActionSchema, EDITABLE_LINE_FIELDS } from "@/domain/actions";
-import { DEFAULT_GEMINI_MODEL, type GeminiClient } from "../extractors/gemini";
+import { validGeminiModel, type GeminiClient } from "../extractors/gemini";
+import { describeGeminiError, isHardQuota, type ProviderErrorDetails } from "../extractors/gemini-errors";
+import { geminiFetch, withRequestSignal } from "../extractors/gemini-fetch";
 import { FOCUSED_LINE, InterpreterError, type CommandInterpreter, type InterpretContext, type Interpretation } from "./ports";
 
 /**
@@ -64,24 +66,55 @@ const Flat = z.object({
   reason: z.string().nullable(),
 });
 
+/**
+ * One spoken command waits at most this long for Gemini (D-048). No retry: a single request,
+ * cancelled at the limit; the person can repeat the command or edit the field by hand.
+ */
+export const GEMINI_INTERPRETER_TIMEOUT_MS = 30_000;
+
+/** Stands in when the Gemini settings are invalid: every command fails with this actionable message (the app still starts). */
+export function misconfiguredInterpreter(reason: string): CommandInterpreter {
+  return {
+    provider: "gemini",
+    interpret: async () => {
+      throw new InterpreterError(`The command service is not configured correctly on the server: ${reason} Use an API model code such as "gemini-3.8-flash", not the display name. Edit the field manually meanwhile.`);
+    },
+  };
+}
+
 export class GeminiCommandInterpreter implements CommandInterpreter {
   readonly provider = "gemini";
   readonly model: string;
   private apiKey: string;
   private client: GeminiClient | null;
+  private timeoutMs: number;
+  private baseUrl: string | undefined;
 
-  constructor(options: { apiKey?: string; model?: string; client?: GeminiClient } = {}) {
+  constructor(options: { apiKey?: string; model?: string; client?: GeminiClient; timeoutMs?: number; /** Tests only: a local test server. */ baseUrl?: string } = {}) {
     this.apiKey = options.apiKey?.trim() ?? "";
-    this.model = options.model?.trim() || DEFAULT_GEMINI_MODEL;
+    this.model = validGeminiModel(options.model);
     this.client = options.client ?? null;
+    this.timeoutMs = options.timeoutMs ?? GEMINI_INTERPRETER_TIMEOUT_MS;
+    this.baseUrl = options.baseUrl;
   }
 
   async interpret(text: string, context: InterpretContext): Promise<Interpretation> {
     if (!this.apiKey && !this.client) throw new InterpreterError("Command interpretation is not configured: GEMINI_API_KEY is not set on the server.");
+    // geminiFetch keeps the cancel signal attached (see extractors/gemini-fetch.ts); SDK retries are off.
+    this.client ??= new GoogleGenAI({ apiKey: this.apiKey, httpOptions: { fetch: geminiFetch, ...(this.baseUrl ? { baseUrl: this.baseUrl } : {}) } }) as unknown as GeminiClient;
+    const client = this.client;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new InterpreterError(`The command service did not answer within ${Math.round(this.timeoutMs / 1000)} s. Try again or edit the field manually.`));
+      }, this.timeoutMs);
+    });
+    expired.catch(() => undefined);
     let result;
     try {
-      this.client ??= new GoogleGenAI({ apiKey: this.apiKey }) as unknown as GeminiClient;
-      result = await this.client.interactions.create({
+      const request = withRequestSignal(controller.signal, () => client.interactions.create({
         model: this.model,
         system_instruction: INSTRUCTIONS,
         input: [
@@ -93,11 +126,14 @@ export class GeminiCommandInterpreter implements CommandInterpreter {
         response_format: { type: "text", mime_type: "application/json", schema: RESPONSE_SCHEMA },
         generation_config: { thinking_level: "low", max_output_tokens: 2000 },
         store: false,
-      });
+      }, { retries: { strategy: "none" }, signal: controller.signal }));
+      request.catch(() => undefined); // a late failure after the time limit must not become an unhandled rejection
+      result = await Promise.race([request, expired]);
     } catch (error) {
-      if (error instanceof ApiError && error.status === 429) throw new InterpreterError("The command service is busy. Try again in a moment.");
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) throw new InterpreterError("The command service rejected the server's credentials.");
-      throw new InterpreterError("The command could not be interpreted right now. Try again or edit the field manually.");
+      if (controller.signal.aborted) throw await expired.catch((e: unknown) => e); // the time limit, whatever the SDK threw
+      throw this.toInterpreterError(describeGeminiError(error, (t) => (this.apiKey ? t.split(this.apiKey).join("[REDACTED]") : t)));
+    } finally {
+      clearTimeout(timer);
     }
     if (result.status !== "completed" || !result.output_text) throw new InterpreterError("The command could not be interpreted. Try again or edit manually.");
 
@@ -129,5 +165,22 @@ export class GeminiCommandInterpreter implements CommandInterpreter {
       return { kind: "unsupported", reason: "The instruction was missing required details (retailer, product, field or value)." };
     }
     return { kind: "action", action: parsed.data };
+  }
+
+  /** Safe message by real cause (HTTP status, not SDK error class); safe details go to the server log only. */
+  private toInterpreterError(d: ProviderErrorDetails): InterpreterError {
+    console.error("gemini interpreter error:", JSON.stringify({ httpStatus: d.httpStatus, status: d.status, errorName: d.errorName, causeCodes: d.causeCodes, quota: d.quota, retryAfterSeconds: d.retryAfterSeconds, message: d.message }));
+    const s = d.httpStatus;
+    if (s === 401 || s === 403) return new InterpreterError("The command service rejected the server's credentials.");
+    if (s === 429) {
+      return new InterpreterError(isHardQuota(d) ? "The command service quota for this project is used up (daily or zero limit). Edit the field manually." : "The command service is busy. Try again in a moment.");
+    }
+    if (s === 404) return new InterpreterError(`The command service's model "${this.model}" was not found or is not available (404). Check GEMINI_MODEL; edit the field manually meanwhile.`);
+    if (s !== null && s >= 500) {
+      const busy = s === 503 || d.status === "UNAVAILABLE";
+      return new InterpreterError(`The command service is temporarily unavailable (${s})${busy ? ": the model is busy at Google (high demand)" : ""}. Try again in a few minutes or edit the field manually.`);
+    }
+    if (d.kind === "network") return new InterpreterError("Could not reach the command service. Check the server's network connection and try again.");
+    return new InterpreterError("The command could not be interpreted right now. Try again or edit the field manually.");
   }
 }

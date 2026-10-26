@@ -1,21 +1,33 @@
 /**
- * Scores an extraction provider against the synthetic slip set (DESIGN.md §J.0).
+ * Scores an extraction provider against a document set with verified answer keys (DESIGN.md §J.0, §J.0.7).
  *
  *   npm run eval                                   # provider "synthetic" (offline harness check)
  *   npm run eval -- --provider fixture
  *   npm run eval -- --provider gemini --allow-paid --case s02-three-stores   # ONE real request to Google
  *   npm run eval -- --provider gemini --allow-paid                           # all 5 slips (5 requests)
+ *   npm run eval -- --provider gemini --allow-paid --case s02-three-stores --timeout 300   # test-only answer limit (s)
+ *   npm run eval -- --provider gemini --allow-paid --case s02-three-stores --stream        # same request, streamed, with stage timings
+ *   # Controlled real-document test (sanitized slips + hand-written answer key in eval/private, §I.2):
+ *   npm run eval -- --set eval/private --provider gemini --allow-paid --confirm-real-documents
  *
- * External providers are refused without --allow-paid. Only synthetic, fictional
- * slips (eval/synthetic) are ever sent — never real retailer documents.
- * Results: eval/results/offline/ (no AI involved) vs eval/results/real/ (a real model read the image).
+ * External providers are refused without --allow-paid. Any set other than eval/synthetic
+ * additionally needs --confirm-real-documents before a document is sent to an external provider.
+ * Output: a JSON file and a Markdown field-level report in eval/results/offline/ (no AI read the
+ * documents) or eval/results/real/ (a real model read them), or in --out <dir>.
  * The API key is read by the adapter from the environment and is never printed or written.
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { GoogleGenAI } from "@google/genai";
 import { createExtractor } from "@/server/container";
+import { GeminiExtractor, type GeminiAttempt } from "@/server/extractors/gemini";
+import { geminiFetch } from "@/server/extractors/gemini-fetch";
+import { sniffMimeType } from "@/server/service";
+import { formatStreamTiming, streamingTimingClient, type StreamingSdk, type StreamTiming } from "@/eval/gemini-stream";
+import { formatAttempts, traceFetch, type HttpAttempt } from "@/eval/http-trace";
+import { fieldLevelReport, renderReport, type FieldReport } from "@/eval/report";
 import { scoreExtraction, type CaseScore } from "@/eval/score";
-import { expectedOutput, imagePath, loadCases, SYNTHETIC_DIR } from "@/eval/synthetic";
+import { documentPath, expectedOutput, loadCases, SYNTHETIC_DIR } from "@/eval/synthetic";
 
 const EXTERNAL_PROVIDERS = new Set(["claude", "gemini"]);
 
@@ -38,21 +50,65 @@ async function main() {
     console.error(`Refusing to run "${provider}": it is a paid external API. Re-run with --allow-paid only after the paid test is approved (DESIGN.md D-019, §E.11).`);
     process.exit(2);
   }
-  const onlyCase = arg("case");
-  const cases = loadCases().filter((c) => !onlyCase || c.id === onlyCase);
-  if (cases.length === 0) {
-    console.error(`No synthetic case named "${onlyCase}".`);
+  const setDir = path.resolve(arg("set") ?? SYNTHETIC_DIR);
+  const synthetic = setDir === path.resolve(SYNTHETIC_DIR);
+  if (external && !synthetic && !process.argv.includes("--confirm-real-documents")) {
+    console.error(`Refusing to send documents from ${setDir} to "${provider}". Real documents need --confirm-real-documents (after consent and sanitising, DESIGN.md §I.2, OPEN-Q27).`);
     process.exit(2);
   }
-  const extractor = createExtractor(provider);
+  const onlyCase = arg("case");
+  const cases = loadCases(setDir).filter((c) => !onlyCase || c.id === onlyCase);
+  if (cases.length === 0) {
+    console.error(`No case${onlyCase ? ` named "${onlyCase}"` : ""} in ${path.join(setDir, "cases.json")}.`);
+    process.exit(2);
+  }
+  // --timeout <s>: a longer (or shorter) Gemini answer limit for this measurement only; the app keeps its default.
+  const timeoutArg = arg("timeout");
+  const timeoutS = timeoutArg === undefined ? undefined : Number(timeoutArg);
+  if (timeoutS !== undefined && (provider !== "gemini" || !Number.isInteger(timeoutS) || timeoutS < 10 || timeoutS > 600)) {
+    console.error("--timeout takes a whole number of seconds from 10 to 600, and only with --provider gemini.");
+    process.exit(2);
+  }
+  // --stream: the adapter's unchanged request plus `stream: true`, to time when each stage began (evaluation only).
+  const stream = process.argv.includes("--stream");
+  if (stream && provider !== "gemini") {
+    console.error("--stream works only with --provider gemini.");
+    process.exit(2);
+  }
+  if (stream && !process.env.GEMINI_API_KEY?.trim()) {
+    console.error("--stream needs GEMINI_API_KEY to be set on this machine.");
+    process.exit(2);
+  }
+  const probe = stream ? streamingTimingClient(new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY!.trim(), httpOptions: { fetch: geminiFetch } }) as unknown as StreamingSdk) : null;
+  const extractor =
+    timeoutS !== undefined || probe
+      ? new GeminiExtractor({ apiKey: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL, timeoutMs: timeoutS === undefined ? undefined : timeoutS * 1000, client: probe?.client })
+      : createExtractor(provider);
   const kind = extractor.demo || provider === "disabled" ? "offline" : "real";
-  const results: { id: string; score?: CaseScore; error?: string; usage?: Usage | null }[] = [];
+  const results: { id: string; score?: CaseScore; report?: FieldReport; error?: string; usage?: Usage | null; seconds?: number; http?: HttpAttempt[]; attempts?: GeminiAttempt[]; stream?: StreamTiming[] }[] = [];
+  // Gemini runs: time every HTTP attempt the SDK makes (incl. silent retries). Host + path, status and timings only.
+  const trace = provider === "gemini" ? traceFetch(globalThis.fetch) : null;
+  if (trace) globalThis.fetch = trace.fetch;
 
   for (const c of cases) {
     try {
-      const bytes = new Uint8Array(readFileSync(imagePath(c)));
-      const actual = await extractor.extract({ bytes, mimeType: "image/png" });
-      results.push({ id: c.id, score: scoreExtraction(actual, expectedOutput(c)), usage: usageOf(extractor) });
+      const file = documentPath(c, setDir);
+      if (!file) throw new Error(`No document file images/${c.id}.(png|jpg|jpeg|webp|pdf)`);
+      const bytes = new Uint8Array(readFileSync(file));
+      const mimeType = sniffMimeType(bytes); // the real file type, never assumed from the extension
+      if (!mimeType) throw new Error("Unsupported file type (JPEG, PNG, WEBP or PDF only)");
+      const started = Date.now();
+      const firstAttempt = trace?.attempts.length ?? 0;
+      const firstStream = probe?.timings.length ?? 0;
+      const httpOf = () => (trace ? trace.attempts.slice(firstAttempt) : undefined);
+      const streamOf = () => probe?.timings.slice(firstStream);
+      try {
+        const actual = await extractor.extract({ bytes, mimeType });
+        const expected = expectedOutput(c);
+        results.push({ id: c.id, score: scoreExtraction(actual, expected), report: fieldLevelReport(actual, expected), usage: usageOf(extractor), seconds: (Date.now() - started) / 1000, http: httpOf(), attempts: attemptsOf(extractor), stream: streamOf() });
+      } catch (e) {
+        results.push({ id: c.id, error: (e as Error).message, usage: usageOf(extractor), seconds: (Date.now() - started) / 1000, http: httpOf(), attempts: attemptsOf(extractor), stream: streamOf() });
+      }
     } catch (e) {
       results.push({ id: c.id, error: (e as Error).message, usage: usageOf(extractor) });
     }
@@ -60,7 +116,7 @@ async function main() {
 
   const pct = (a: number, b: number) => (b === 0 ? "n/a" : `${((100 * a) / b).toFixed(1)}%`);
   const sum = (f: (s: CaseScore) => number) => results.reduce((n, r) => n + (r.score ? f(r.score) : 0), 0);
-  console.log(`Provider: ${provider}${extractor.model ? ` (${extractor.model})` : ""} · results kind: ${kind.toUpperCase()}`);
+  console.log(`Provider: ${provider}${extractor.model ? ` (${extractor.model})` : ""}${probe ? " · streamed" : ""} · results kind: ${kind.toUpperCase()}`);
   if (kind === "offline") console.log("Offline run: no AI read the images — this validates the harness, NOT model accuracy.");
   console.log("\ncase                         retailers  rows found  grouped ok  wrong store  qty    unit   rate   scheme  issues");
   for (const r of results) {
@@ -79,6 +135,12 @@ async function main() {
     `\nTOTAL  retailers ${pct(sum((s) => s.retailers.matched), sum((s) => s.retailers.expected))} · rows found ${pct(sum((s) => s.rows.matched), totalRows)} · correctly grouped ${pct(sum((s) => s.rows.correctlyGrouped), totalRows)} · wrong-store rows ${sum((s) => s.rows.wrongStore)} · errors ${results.filter((r) => r.error).length}`,
   );
 
+  for (const r of results) {
+    if (r.seconds !== undefined) console.log(`Response time ${r.id}: ${r.seconds.toFixed(1)} s`);
+    if (r.http) for (const line of formatAttempts(r.http)) console.log(`  ${line}`);
+    if (r.attempts) for (const line of formatGeminiAttempts(r.attempts)) console.log(`  ${line}`);
+    for (const [i, t] of (r.stream ?? []).entries()) for (const line of formatStreamTiming(t)) console.log(`  ${i ? `[attempt ${i + 1}] ` : ""}${line}`);
+  }
   const usages = results.map((r) => r.usage).filter((u): u is Usage => Boolean(u));
   if (usages.length > 0) {
     const t = (k: keyof Usage) => usages.reduce((n, u) => n + (u[k] ?? 0), 0);
@@ -90,18 +152,51 @@ async function main() {
     );
   }
 
-  const outDir = path.join(SYNTHETIC_DIR, "..", "results", kind);
+  const outDir = arg("out") ? path.resolve(arg("out")!) : path.join(SYNTHETIC_DIR, "..", "results", kind);
   mkdirSync(outDir, { recursive: true });
-  const file = path.join(outDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${provider}.json`);
-  writeFileSync(file, JSON.stringify({ kind, provider, model: extractor.model, demo: extractor.demo, at: new Date().toISOString(), syntheticOnly: true, results }, null, 2));
-  console.log(`\nDetails: ${path.relative(process.cwd(), file)}`);
+  const stem = path.join(outDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${provider}${synthetic ? "" : "-private"}`);
+  writeFileSync(`${stem}.json`, JSON.stringify({ kind, provider, model: extractor.model, demo: extractor.demo, at: new Date().toISOString(), documentSet: synthetic ? "synthetic" : "private", syntheticOnly: synthetic, results }, null, 2));
+  writeFileSync(
+    `${stem}.md`,
+    renderReport({
+      title: `Extraction test report — ${synthetic ? "synthetic slips" : "private document set"}`,
+      provider,
+      model: extractor.model,
+      real: kind === "real",
+      documentSet: synthetic ? "synthetic (fictional slips)" : `private (${path.basename(setDir)}; sanitized real documents, verified by hand)`,
+      cases: results.map((r) => ({ id: r.id, report: r.report, error: r.error })),
+    }),
+  );
+  console.log(`\nDetails: ${path.relative(process.cwd(), stem)}.json · report: ${path.relative(process.cwd(), stem)}.md`);
+}
+
+function attemptsOf(extractor: object): GeminiAttempt[] | undefined {
+  return "lastAttempts" in extractor ? [...(extractor as { lastAttempts: GeminiAttempt[] }).lastAttempts] : undefined;
+}
+
+/** Adapter-level attempts: outcome, safe provider error details, waits and why retrying stopped. */
+function formatGeminiAttempts(attempts: GeminiAttempt[]): string[] {
+  return [
+    `Adapter attempts: ${attempts.length}`,
+    ...attempts.map((a) => {
+      const e = a.error;
+      const err = e
+        ? ` · ${e.httpStatus ?? e.errorName}${e.status ? ` ${e.status}` : ""}${e.causeCodes.length ? ` (${e.causeCodes.join(", ")})` : ""}` +
+          (e.retryAfterSeconds !== null ? ` · retry-after ${e.retryAfterSeconds} s` : "") +
+          (e.retryDelaySeconds !== null ? ` · RetryInfo ${e.retryDelaySeconds} s` : "") +
+          (e.quota.length ? ` · quota ${e.quota.map((q) => `${q.id ?? q.metric ?? "?"}${q.value !== null ? `=${q.value}` : ""}${Object.keys(q.dimensions).length ? ` (${Object.entries(q.dimensions).map(([k, v]) => `${k}=${v}`).join(", ")})` : ""}`).join("; ")}` : "") +
+          (e.message ? `\n      provider message: ${e.message}` : "")
+        : "";
+      return `  #${a.n} ${a.outcome} · started +${a.startedSeconds.toFixed(1)} s · took ${a.seconds.toFixed(1)} s${err}` + (a.waitSeconds !== null ? ` · waited ${a.waitSeconds.toFixed(1)} s before retrying` : "") + (a.stopReason ? ` · stopped: ${a.stopReason}` : "");
+    }),
+  ];
 }
 
 function usageOf(extractor: object): Usage | null {
   return "lastUsage" in extractor ? ((extractor as { lastUsage: Usage | null }).lastUsage ?? null) : null;
 }
 
-main().catch((e) => {
+main().then(() => process.exit(0)).catch((e) => {
   console.error((e as Error).message);
   process.exit(1);
 });

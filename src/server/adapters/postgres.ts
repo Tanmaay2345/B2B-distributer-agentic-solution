@@ -1,0 +1,629 @@
+import postgres from "postgres";
+import { SYNTHETIC_ORG_PREFIX } from "../synthetic-session";
+import type { Clarification, Proposal, Transcription } from "@/domain/actions";
+import { isActiveTask, type AgentTask } from "@/domain/agent";
+import type { ExtractionRecord } from "@/domain/extraction";
+import type { AuditEvent, Batch, EditLogEntry, OrderDraft, OrderLine } from "@/domain/types";
+import type { BatchRepository, BatchVersion, BatchWriteExtras } from "../ports";
+
+/**
+ * Supabase PostgreSQL persistence (D-042, schema: supabase/migrations). Same contract as
+ * the local JSON store, with the atomic steps done in real transactions:
+ *   - saveBatch: the batch update is conditional on its stored revision/status/updatedAt
+ *     and is written together with its edits, audit events, orders, approval, extraction
+ *     and proposal — or not at all;
+ *   - unique constraints back the retry protections (one active copy of a file per
+ *     organisation, one approval per document, one draft per retailer, one proposal per
+ *     requestId), so even racing duplicates cannot both be stored.
+ * Runs on the server only, with DATABASE_URL (never sent to the browser).
+ */
+
+type Sql = postgres.Sql;
+type Tx = postgres.TransactionSql;
+type Q = Sql | Tx;
+type Row = Record<string, unknown>;
+
+/** Returned from inside a transaction to roll it back and report "not saved". */
+class Refused extends Error {}
+
+const iso = (v: unknown): string => (v instanceof Date ? v : new Date(String(v))).toISOString();
+const isoOrNull = (v: unknown): string | null => (v == null ? null : iso(v));
+const num = (v: unknown): number | null => (v == null ? null : Number(v));
+const UNIQUE_VIOLATION = "23505";
+
+/**
+ * Prepared statements save a round trip per query once a statement has run on a connection (OPEN-Q54:
+ * without them postgres.js first asks the server to describe every parameterised query — two round trips,
+ * ≈300 ms each to Supabase from here). They cannot be used behind Supabase's transaction pooler (port 6543),
+ * so they are off there; direct connections and the session pooler (5432) keep them.
+ */
+export function usePreparedStatements(url: string): boolean {
+  try {
+    return new URL(url).port !== "6543";
+  } catch {
+    return false; // unparseable URL: the safe choice
+  }
+}
+
+export interface MembershipDirectory {
+  /** The organisation (distributor account) a user belongs to, or null if none. */
+  orgForUser(userId: string): Promise<string | null>;
+}
+
+export class PostgresRepository implements BatchRepository, MembershipDirectory {
+  constructor(private sql: Sql) {}
+
+  static connect(url: string, options: { max?: number } = {}): PostgresRepository {
+    return new PostgresRepository(postgres(url, { max: options.max ?? 5, prepare: usePreparedStatements(url), idle_timeout: 20, connect_timeout: 10, onnotice: () => {} }));
+  }
+
+  close(): Promise<void> {
+    return this.sql.end({ timeout: 5 });
+  }
+
+  private json(q: Q, v: unknown) {
+    return v === undefined || v === null ? null : q.json(v as postgres.JSONValue);
+  }
+
+  // -------------------------------------------------------------------------
+  // Membership
+
+  async orgForUser(userId: string): Promise<string | null> {
+    const rows = await this.sql`select org_id from memberships where user_id = ${userId}::uuid limit 1`;
+    return rows.length ? String(rows[0].org_id) : null;
+  }
+
+  /** Local test session (D-053): only a member of an organisation named "SYNTHETIC TEST …". */
+  async syntheticMember(email: string): Promise<{ userId: string; orgId: string } | null> {
+    const rows = await this.sql`
+      select m.user_id, m.org_id from auth.users u
+      join memberships m on m.user_id = u.id
+      join organizations o on o.id = m.org_id
+      where u.email = ${email} and o.name like ${SYNTHETIC_ORG_PREFIX + " %"}
+      limit 1`;
+    return rows.length ? { userId: String(rows[0].user_id), orgId: String(rows[0].org_id) } : null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Batches
+
+  /**
+   * Batches with their edit log and approval in ONE statement (OPEN-Q54: each round trip to Supabase
+   * costs ≈150 ms or more, so the three separate reads per load were the largest cost of every operation).
+   */
+  private selectBatches(where: postgres.PendingQuery<Row[]>, tail: postgres.PendingQuery<Row[]> = this.sql``) {
+    return this.sql<Row[]>`
+      select b.*,
+        coalesce((select json_agg(e order by e.seq) from batch_edits e where e.batch_id = b.id), '[]'::json) as edits_json,
+        (select row_to_json(a) from approvals a where a.batch_id = b.id) as approval_json
+      from batches b where ${where} ${tail}`;
+  }
+
+  private toBatch(r: Row): Batch {
+    const edits = (r.edits_json as Row[]).map((e) => {
+      const entry: EditLogEntry = { at: iso(e.at), revision: Number(e.revision), summary: String(e.summary) };
+      if (e.action != null) entry.action = String(e.action);
+      if (e.kind != null) entry.kind = e.kind as EditLogEntry["kind"];
+      if (e.change != null) entry.change = e.change as EditLogEntry["change"];
+      if (e.structural != null) entry.structural = e.structural as EditLogEntry["structural"];
+      return entry;
+    });
+    const a = r.approval_json as Row | null;
+    const batch: Batch = {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      createdAt: iso(r.created_at),
+      updatedAt: iso(r.updated_at),
+      status: r.status as Batch["status"],
+      document: {
+        storageKey: String(r.storage_key),
+        originalName: String(r.original_name),
+        mimeType: r.mime_type as Batch["document"]["mimeType"],
+        sizeBytes: Number(r.size_bytes),
+        sha256: String(r.sha256),
+      },
+      extraction: (r.extraction as Batch["extraction"]) ?? null,
+      review: (r.review as Batch["review"]) ?? null,
+      revision: Number(r.revision),
+      edits,
+      population: a ? { revision: Number(a.revision), populatedAt: iso(a.approved_at), orderIds: (a.order_ids as string[]).map(String) } : null,
+    };
+    if (r.created_by != null) batch.createdBy = String(r.created_by);
+    return batch;
+  }
+
+  async getBatch(id: string): Promise<Batch | null> {
+    const rows = await this.selectBatches(this.sql`b.id = ${id}::uuid`).catch(invalidIdAsEmpty);
+    return rows.length ? this.toBatch(rows[0]) : null;
+  }
+
+  async listBatches(orgId: string): Promise<Batch[]> {
+    const rows = await this.selectBatches(this.sql`b.org_id = ${orgId}::uuid`, this.sql`order by b.created_at desc`);
+    return rows.map((r) => this.toBatch(r));
+  }
+
+  async findActiveBySha256(sha256: string, orgId: string): Promise<Batch | null> {
+    const rows = await this.selectBatches(this.sql`b.org_id = ${orgId}::uuid and b.sha256 = ${sha256} and b.status <> 'cancelled'`, this.sql`limit 1`);
+    return rows.length ? this.toBatch(rows[0]) : null;
+  }
+
+  async saveBatch(batch: Batch, expected: BatchVersion | null, extras: BatchWriteExtras = {}): Promise<boolean> {
+    if (!batch.orgId) throw new Error("A batch must have an organisation before it is stored.");
+    try {
+      return await this.sql.begin(async (tx) => {
+        const d = batch.document;
+        if (expected === null) {
+          // Any unique conflict (same id, or the same file already active in this organisation) = not saved.
+          const inserted = await tx`
+            insert into batches (id, org_id, created_by, created_at, updated_at, status, revision, storage_key, original_name, mime_type, size_bytes, sha256, extraction, review)
+            values (${batch.id}::uuid, ${batch.orgId!}::uuid, ${batch.createdBy ?? null}::uuid, ${batch.createdAt}, ${batch.updatedAt}, ${batch.status}, ${batch.revision},
+                    ${d.storageKey}, ${d.originalName}, ${d.mimeType}, ${d.sizeBytes}, ${d.sha256}, ${this.json(tx, batch.extraction)}, ${this.json(tx, batch.review)})
+            on conflict do nothing
+            returning id`;
+          if (!inserted.length) throw new Refused();
+        } else {
+          const updated = await tx`
+            update batches set
+              status = ${batch.status}, revision = ${batch.revision}, updated_at = ${batch.updatedAt},
+              extraction = ${this.json(tx, batch.extraction)}, review = ${this.json(tx, batch.review)}
+            where id = ${batch.id}::uuid and revision = ${expected.revision} and status = ${expected.status} and updated_at = ${expected.updatedAt}
+            returning id`;
+          if (!updated.length) throw new Refused();
+        }
+
+        await this.appendEdits(tx, batch);
+        if (batch.population) await this.recordApproval(tx, batch);
+        for (const o of extras.orders ?? []) await this.insertOrder(tx, o);
+        if (extras.extraction) await this.insertExtraction(tx, extras.extraction);
+        if (extras.proposal) {
+          const ok = await this.writeProposal(tx, extras.proposal, extras.proposalExpectedStatus);
+          if (!ok) throw new Refused();
+        }
+        await this.insertEvents(tx, extras.events ?? []);
+        return true;
+      });
+    } catch (e) {
+      if (e instanceof Refused) return false;
+      if (isUniqueViolation(e)) return false; // a racing duplicate won (approval, order, request id)
+      throw e;
+    }
+  }
+
+  /** batch.edits is append-only: store the entries not stored yet, refuse anything else. */
+  private async appendEdits(tx: Tx, batch: Batch) {
+    const [{ n }] = await tx`select count(*)::int as n from batch_edits where batch_id = ${batch.id}::uuid`;
+    const stored = Number(n);
+    if (batch.edits.length < stored) throw new Error(`Edit log of batch ${batch.id} would shrink (${stored} → ${batch.edits.length}); it is append-only.`);
+    for (let seq = stored; seq < batch.edits.length; seq++) {
+      const e = batch.edits[seq];
+      await tx`
+        insert into batch_edits (batch_id, seq, org_id, at, revision, kind, action, summary, change, structural)
+        values (${batch.id}::uuid, ${seq}, ${batch.orgId!}::uuid, ${e.at}, ${e.revision}, ${e.kind ?? null}, ${e.action ?? null}, ${e.summary},
+                ${this.json(tx, e.change)}, ${this.json(tx, e.structural)})`;
+    }
+  }
+
+  private async recordApproval(tx: Tx, batch: Batch) {
+    const p = batch.population!;
+    const existing = await tx`select revision from approvals where batch_id = ${batch.id}::uuid`;
+    if (existing.length) {
+      if (Number(existing[0].revision) !== p.revision) throw new Refused(); // a document is approved once
+      return;
+    }
+    await tx`
+      insert into approvals (batch_id, org_id, revision, approved_at, order_ids)
+      values (${batch.id}::uuid, ${batch.orgId!}::uuid, ${p.revision}, ${p.populatedAt}, ${p.orderIds}::uuid[])`;
+  }
+
+  // -------------------------------------------------------------------------
+  // Orders
+
+  private async insertOrder(tx: Tx, o: OrderDraft) {
+    const h = o.header;
+    await tx`
+      insert into draft_orders (id, org_id, batch_id, batch_revision, retailer_group_id, created_at, status, legacy_status, id_code, party_name, voucher_date, bill_no, narration, source, header_corrections)
+      values (${o.id}::uuid, ${o.orgId!}::uuid, ${o.batchId}::uuid, ${o.batchRevision}, ${o.retailerGroupId}, ${o.createdAt}, ${o.status}, ${o.legacyStatus},
+              ${h.idCode}, ${h.partyName}, ${h.voucherDate}::date, ${h.billNo}, ${h.narration}, ${tx.json(o.source as unknown as postgres.JSONValue)}, ${tx.json(o.headerCorrections as postgres.JSONValue)})`;
+    for (const l of o.lines) {
+      await tx`
+        insert into draft_order_lines (order_id, s_no, org_id, source_row_id, i_code, item_name, qnty, unit, rate, sc_pct, dsc_pct, slip_discount_text, provenance, corrections)
+        values (${o.id}::uuid, ${l.sNo}, ${o.orgId!}::uuid, ${l.sourceRowId}, ${l.iCode}, ${l.itemName}, ${l.qnty}, ${l.unit}, ${l.rate}, ${l.scPct}, ${l.dscPct},
+                ${l.slipDiscountText}, ${tx.json(l.provenance as postgres.JSONValue)}, ${tx.json(l.corrections as postgres.JSONValue)})`;
+    }
+  }
+
+  private async hydrateOrders(rows: Row[]): Promise<OrderDraft[]> {
+    if (!rows.length) return [];
+    const ids = rows.map((r) => String(r.id));
+    const lines = await this.sql`select * from draft_order_lines where order_id = any(${ids}::uuid[]) order by order_id, s_no`;
+    const linesOf = new Map<string, OrderLine[]>();
+    for (const l of lines) {
+      const list = linesOf.get(String(l.order_id)) ?? [];
+      list.push({
+        sNo: Number(l.s_no),
+        sourceRowId: String(l.source_row_id),
+        iCode: (l.i_code as string | null) ?? null,
+        itemName: String(l.item_name),
+        qnty: Number(l.qnty),
+        unit: String(l.unit),
+        rate: num(l.rate),
+        scPct: num(l.sc_pct),
+        dscPct: num(l.dsc_pct),
+        slipDiscountText: (l.slip_discount_text as string | null) ?? null,
+        provenance: l.provenance as OrderLine["provenance"],
+        corrections: l.corrections as OrderLine["corrections"],
+      });
+      linesOf.set(String(l.order_id), list);
+    }
+    return rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      batchId: String(r.batch_id),
+      batchRevision: Number(r.batch_revision),
+      retailerGroupId: String(r.retailer_group_id),
+      createdAt: iso(r.created_at),
+      source: r.source as OrderDraft["source"],
+      status: "draft",
+      legacyStatus: "not_entered",
+      header: {
+        idCode: (r.id_code as string | null) ?? null,
+        partyName: String(r.party_name),
+        voucherDate: String(r.voucher_date_text),
+        billNo: (r.bill_no as string | null) ?? null,
+        narration: (r.narration as string | null) ?? null,
+      },
+      headerCorrections: r.header_corrections as OrderDraft["headerCorrections"],
+      lines: linesOf.get(String(r.id)) ?? [],
+    }));
+  }
+
+  async getOrders(ids: string[]): Promise<OrderDraft[]> {
+    if (!ids.length) return [];
+    const rows = await this.sql`select *, voucher_date::text as voucher_date_text from draft_orders where id = any(${ids}::uuid[])`.catch(invalidIdAsEmpty);
+    const byId = new Map((await this.hydrateOrders(rows)).map((o) => [o.id, o]));
+    return ids.map((id) => byId.get(id)).filter((o): o is OrderDraft => Boolean(o));
+  }
+
+  async getOrder(id: string): Promise<OrderDraft | null> {
+    return (await this.getOrders([id]))[0] ?? null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Extractions
+
+  private async insertExtraction(tx: Tx, x: ExtractionRecord) {
+    await tx`
+      insert into extractions (id, batch_id, org_id, provider, model, demo, created_at, output)
+      values (${x.id}::uuid, ${x.batchId}::uuid, ${x.orgId}::uuid, ${x.provider}, ${x.model}, ${x.demo}, ${x.createdAt}, ${tx.json(x.output as unknown as postgres.JSONValue)})`;
+  }
+
+  async getExtraction(batchId: string): Promise<ExtractionRecord | null> {
+    const rows = await this.sql`select * from extractions where batch_id = ${batchId}::uuid order by created_at desc limit 1`.catch(invalidIdAsEmpty);
+    if (!rows.length) return null;
+    const r = rows[0];
+    return {
+      id: String(r.id),
+      batchId: String(r.batch_id),
+      orgId: String(r.org_id),
+      provider: String(r.provider),
+      model: (r.model as string | null) ?? null,
+      demo: Boolean(r.demo),
+      createdAt: iso(r.created_at),
+      output: r.output as ExtractionRecord["output"],
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Audit events (append-only)
+
+  private async insertEvents(q: Q, events: AuditEvent[]) {
+    for (const e of events) {
+      await q`
+        insert into audit_events (id, org_id, batch_id, at, actor_user_id, via, action, entity_type, entity_id, target, before, after, summary, revision, request_id, request_fingerprint, proposal_id)
+        values (${e.id}::uuid, ${e.orgId}::uuid, ${taskLevel(e) ? null : e.batchId}::uuid, ${e.at}, ${e.actor.userId}, ${e.actor.via}, ${e.action}, ${e.entity.type}, ${e.entity.id}::uuid,
+                ${this.json(q, e.target)}, ${this.json(q, e.before)}, ${this.json(q, e.after)}, ${e.summary}, ${e.revision}, ${e.requestId}, ${e.requestFingerprint ?? null}, ${e.proposalId}::uuid)`;
+    }
+  }
+
+  private toEvent(r: Row): AuditEvent {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      at: iso(r.at),
+      actor: { userId: String(r.actor_user_id), via: r.via as AuditEvent["actor"]["via"] },
+      action: String(r.action),
+      entity: { type: r.entity_type as AuditEvent["entity"]["type"], id: String(r.entity_id) },
+      // Task-level agent events are stored without a document; in the app their batchId is the task id.
+      batchId: String(r.batch_id ?? r.entity_id),
+      target: (r.target as AuditEvent["target"]) ?? null,
+      before: r.before ?? null,
+      after: r.after ?? null,
+      summary: String(r.summary),
+      revision: num(r.revision),
+      requestId: (r.request_id as string | null) ?? null,
+      requestFingerprint: (r.request_fingerprint as string | null) ?? null,
+      proposalId: r.proposal_id == null ? null : String(r.proposal_id),
+    };
+  }
+
+  async listAuditEvents(filter: { batchId?: string; entityId?: string }): Promise<AuditEvent[]> {
+    const rows = await this.sql`
+      select * from audit_events
+      where (${filter.batchId ?? null}::uuid is null or coalesce(batch_id, entity_id) = ${filter.batchId ?? null}::uuid)
+        and (${filter.entityId ?? null}::uuid is null or entity_id = ${filter.entityId ?? null}::uuid)
+      order by seq`.catch(invalidIdAsEmpty);
+    return rows.map((r) => this.toEvent(r));
+  }
+
+  async findAuditEventByRequestId(batchId: string, requestId: string): Promise<AuditEvent | null> {
+    const rows = await this.sql`select * from audit_events where batch_id = ${batchId}::uuid and request_id = ${requestId} order by seq limit 1`.catch(invalidIdAsEmpty);
+    return rows.length ? this.toEvent(rows[0]) : null;
+  }
+
+  async appendAuditEvents(events: AuditEvent[]): Promise<void> {
+    await this.sql.begin((tx) => this.insertEvents(tx, events));
+  }
+
+  // -------------------------------------------------------------------------
+  // Proposals
+
+  /** Inserts/updates a proposal; with `expectedStatus` only if the stored one still has it. */
+  private async writeProposal(q: Q, p: Proposal, expectedStatus?: Proposal["status"]): Promise<boolean> {
+    if (expectedStatus !== undefined) {
+      const updated = await q`
+        update proposals set status = ${p.status}, applied_revision = ${p.appliedRevision}, decided_at = ${p.decidedAt}, decided_by = ${p.decidedBy}::uuid
+        where id = ${p.id}::uuid and status = ${expectedStatus}
+        returning id`;
+      return updated.length > 0;
+    }
+    await q`
+      insert into proposals (id, org_id, batch_id, created_by, created_at, expires_at, via, status, base_revision, action, ops, preview, requires_confirmation, reasons,
+                             transcription_id, transcript, request_id, request_fingerprint, applied_revision, decided_at, decided_by, value_check)
+      values (${p.id}::uuid, ${p.orgId}::uuid, ${p.batchId}::uuid, ${p.createdBy}::uuid, ${p.createdAt}, ${p.expiresAt}, ${p.via}, ${p.status}, ${p.baseRevision},
+              ${q.json(p.action as unknown as postgres.JSONValue)}, ${q.json(p.ops as unknown as postgres.JSONValue)}, ${q.json(p.preview as unknown as postgres.JSONValue)},
+              ${p.requiresConfirmation}, ${q.json(p.reasons)}, ${p.transcriptionId}::uuid, ${p.transcript}, ${p.requestId}, ${p.requestFingerprint},
+              ${p.appliedRevision}, ${p.decidedAt}, ${p.decidedBy}::uuid, ${this.json(q, p.valueCheck)})
+      on conflict (id) do update set
+        status = excluded.status, applied_revision = excluded.applied_revision, decided_at = excluded.decided_at, decided_by = excluded.decided_by`;
+    return true;
+  }
+
+  private toProposal(r: Row): Proposal {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      batchId: String(r.batch_id),
+      createdBy: String(r.created_by),
+      createdAt: iso(r.created_at),
+      expiresAt: iso(r.expires_at),
+      via: r.via as Proposal["via"],
+      status: r.status as Proposal["status"],
+      baseRevision: Number(r.base_revision),
+      action: r.action as Proposal["action"],
+      ops: r.ops as Proposal["ops"],
+      preview: r.preview as Proposal["preview"],
+      requiresConfirmation: Boolean(r.requires_confirmation),
+      reasons: r.reasons as string[],
+      valueCheck: (r.value_check as Proposal["valueCheck"]) ?? null,
+      transcriptionId: r.transcription_id == null ? null : String(r.transcription_id),
+      transcript: (r.transcript as string | null) ?? null,
+      requestId: (r.request_id as string | null) ?? null,
+      requestFingerprint: (r.request_fingerprint as string | null) ?? null,
+      appliedRevision: num(r.applied_revision),
+      decidedAt: isoOrNull(r.decided_at),
+      decidedBy: r.decided_by == null ? null : String(r.decided_by),
+    };
+  }
+
+  async getProposal(id: string): Promise<Proposal | null> {
+    const rows = await this.sql`select * from proposals where id = ${id}::uuid`.catch(invalidIdAsEmpty);
+    return rows.length ? this.toProposal(rows[0]) : null;
+  }
+
+  async listProposals(batchId: string): Promise<Proposal[]> {
+    const rows = await this.sql`select * from proposals where batch_id = ${batchId}::uuid order by created_at, id`.catch(invalidIdAsEmpty);
+    return rows.map((r) => this.toProposal(r));
+  }
+
+  async findProposalByRequestId(batchId: string, requestId: string): Promise<Proposal | null> {
+    const rows = await this.sql`select * from proposals where batch_id = ${batchId}::uuid and request_id = ${requestId}`.catch(invalidIdAsEmpty);
+    return rows.length ? this.toProposal(rows[0]) : null;
+  }
+
+  async saveProposal(proposal: Proposal, expectedStatus?: Proposal["status"], events: AuditEvent[] = []): Promise<boolean> {
+    try {
+      return await this.sql.begin(async (tx) => {
+        if (!(await this.writeProposal(tx, proposal, expectedStatus))) throw new Refused();
+        await this.insertEvents(tx, events);
+        return true;
+      });
+    } catch (e) {
+      if (e instanceof Refused || isUniqueViolation(e)) return false; // e.g. a racing retry already stored this requestId
+      throw e;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Clarifications
+
+  private toClarification(r: Row): Clarification {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      batchId: String(r.batch_id),
+      createdBy: String(r.created_by),
+      createdAt: iso(r.created_at),
+      expiresAt: iso(r.expires_at),
+      via: r.via as Clarification["via"],
+      status: r.status as Clarification["status"],
+      baseRevision: Number(r.base_revision),
+      action: r.action as Clarification["action"],
+      slot: r.slot as Clarification["slot"],
+      query: String(r.query),
+      candidates: r.candidates as Clarification["candidates"],
+      message: String(r.message),
+      understood: String(r.understood),
+      transcript: (r.transcript as string | null) ?? null,
+      transcriptionId: r.transcription_id == null ? null : String(r.transcription_id),
+      resolution: (r.resolution as Clarification["resolution"]) ?? null,
+      decidedAt: isoOrNull(r.decided_at),
+    };
+  }
+
+  async getClarification(id: string): Promise<Clarification | null> {
+    const rows = await this.sql`select * from clarifications where id = ${id}::uuid`.catch(invalidIdAsEmpty);
+    return rows.length ? this.toClarification(rows[0]) : null;
+  }
+
+  async saveClarification(c: Clarification, expectedStatus?: Clarification["status"], events: AuditEvent[] = []): Promise<boolean> {
+    try {
+      return await this.sql.begin(async (tx) => {
+        if (expectedStatus !== undefined) {
+          const updated = await tx`
+            update clarifications set status = ${c.status}, resolution = ${this.json(tx, c.resolution)}, decided_at = ${c.decidedAt}
+            where id = ${c.id}::uuid and status = ${expectedStatus}
+            returning id`;
+          if (!updated.length) throw new Refused();
+        } else {
+          await tx`
+            insert into clarifications (id, org_id, batch_id, created_by, created_at, expires_at, via, status, base_revision, action, slot, query, candidates, message, understood,
+                                        transcript, transcription_id, resolution, decided_at)
+            values (${c.id}::uuid, ${c.orgId}::uuid, ${c.batchId}::uuid, ${c.createdBy}::uuid, ${c.createdAt}, ${c.expiresAt}, ${c.via}, ${c.status}, ${c.baseRevision},
+                    ${tx.json(c.action as unknown as postgres.JSONValue)}, ${c.slot}, ${c.query}, ${tx.json(c.candidates as unknown as postgres.JSONValue)}, ${c.message}, ${c.understood},
+                    ${c.transcript}, ${c.transcriptionId}::uuid, ${this.json(tx, c.resolution)}, ${c.decidedAt})
+            on conflict (id) do update set status = excluded.status, resolution = excluded.resolution, decided_at = excluded.decided_at`;
+        }
+        await this.insertEvents(tx, events);
+        return true;
+      });
+    } catch (e) {
+      if (e instanceof Refused) return false;
+      throw e;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Transcriptions and retention
+
+  async getTranscription(id: string): Promise<Transcription | null> {
+    const rows = await this.sql`select * from transcriptions where id = ${id}::uuid`.catch(invalidIdAsEmpty);
+    return rows.length ? this.toTranscription(rows[0]) : null;
+  }
+
+  async findTranscriptionByRequestId(orgId: string, requestId: string): Promise<Transcription | null> {
+    const rows = await this.sql`select * from transcriptions where org_id = ${orgId}::uuid and request_id = ${requestId}`.catch(invalidIdAsEmpty);
+    return rows.length ? this.toTranscription(rows[0]) : null;
+  }
+
+  async saveTranscription(t: Transcription): Promise<void> {
+    await this.sql`
+      insert into transcriptions (id, org_id, created_by, created_at, provider, language, transcript, provider_request_id, request_id, audio_sha256)
+      values (${t.id}::uuid, ${t.orgId}::uuid, ${t.createdBy}::uuid, ${t.createdAt}, ${t.provider}, ${t.language}, ${t.transcript}, ${t.providerRequestId}, ${t.requestId}, ${t.audioSha256})
+      on conflict (id) do nothing`;
+  }
+
+  private toTranscription(r: Row): Transcription {
+    return {
+      id: String(r.id),
+      audioSha256: String(r.audio_sha256),
+      orgId: String(r.org_id),
+      createdBy: String(r.created_by),
+      createdAt: iso(r.created_at),
+      provider: String(r.provider),
+      language: String(r.language),
+      transcript: String(r.transcript),
+      providerRequestId: (r.provider_request_id as string | null) ?? null,
+      requestId: (r.request_id as string | null) ?? null,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Agent tasks (D-034): the task is a versioned JSONB document
+
+  async getAgentTask(id: string): Promise<AgentTask | null> {
+    const rows = await this.sql`select task from agent_tasks where id = ${id}::uuid`.catch(invalidIdAsEmpty);
+    return rows.length ? (rows[0].task as AgentTask) : null;
+  }
+
+  async findAgentTaskByRequestId(orgId: string, userId: string, requestId: string): Promise<AgentTask | null> {
+    const rows = await this.sql`
+      select task from agent_tasks where org_id = ${orgId}::uuid and created_by = ${userId}::uuid and request_id = ${requestId}`.catch(invalidIdAsEmpty);
+    return rows.length ? (rows[0].task as AgentTask) : null;
+  }
+
+  async listAgentTasks(orgId: string, userId: string): Promise<AgentTask[]> {
+    const rows = await this.sql`
+      select task from agent_tasks where org_id = ${orgId}::uuid and created_by = ${userId}::uuid order by created_at desc`.catch(invalidIdAsEmpty);
+    return rows.map((r) => r.task as AgentTask);
+  }
+
+  /**
+   * Serialises one user's task writes across server processes for the rest of the transaction,
+   * then returns that user's tasks. "Active" depends on lease expiry (isActiveTask at `now`),
+   * which an index cannot express, so it is checked here under the lock (P1).
+   */
+  private async lockOwner(tx: Tx, orgId: string, userId: string): Promise<{ task: AgentTask; requestId: string | null }[]> {
+    await tx`select pg_advisory_xact_lock(hashtextextended(${`agent_task:${orgId}:${userId}`}, 0))`;
+    const rows = await tx`select task, request_id from agent_tasks where org_id = ${orgId}::uuid and created_by = ${userId}::uuid`;
+    return rows.map((r) => ({ task: r.task as AgentTask, requestId: (r.request_id as string | null) ?? null }));
+  }
+
+  async insertAgentTask(task: AgentTask, events: AuditEvent[], requestId: string | null, now: Date) {
+    return this.sql.begin(async (tx) => {
+      const mine = await this.lockOwner(tx, task.orgId, task.createdBy);
+      const same = requestId ? mine.find((t) => t.requestId === requestId) : undefined;
+      if (same) return { ok: false as const, reason: "duplicate_request" as const, taskId: same.task.id };
+      const active = mine.find((t) => isActiveTask(t.task, now));
+      if (active) return { ok: false as const, reason: "active" as const, activeTaskId: active.task.id };
+      await tx`
+        insert into agent_tasks (id, org_id, created_by, created_at, updated_at, revision, state, request_id, task)
+        values (${task.id}::uuid, ${task.orgId}::uuid, ${task.createdBy}::uuid, ${task.createdAt}, ${task.updatedAt}, ${task.revision}, ${task.state}, ${requestId},
+                ${tx.json(task as unknown as postgres.JSONValue)})`;
+      await this.insertEvents(tx, events);
+      return { ok: true as const };
+    });
+  }
+
+  async saveAgentTask(task: AgentTask, expectedRevision: number, events: AuditEvent[] = [], now?: Date) {
+    try {
+      return await this.sql.begin(async (tx) => {
+        if (now && isActiveTask(task, now)) {
+          const other = (await this.lockOwner(tx, task.orgId, task.createdBy)).find((t) => t.task.id !== task.id && isActiveTask(t.task, now));
+          if (other) return { ok: false as const, reason: "active" as const, activeTaskId: other.task.id };
+        }
+        const updated = await tx`
+          update agent_tasks set revision = ${task.revision}, state = ${task.state}, updated_at = ${task.updatedAt}, task = ${tx.json(task as unknown as postgres.JSONValue)}
+          where id = ${task.id}::uuid and revision = ${expectedRevision}
+          returning id`;
+        if (!updated.length) throw new Refused();
+        await this.insertEvents(tx, events);
+        return { ok: true as const };
+      });
+    } catch (e) {
+      if (e instanceof Refused) return { ok: false as const, reason: "revision" as const };
+      throw e;
+    }
+  }
+
+  async purge(before: string): Promise<{ proposals: number; transcriptions: number; clarifications: number }> {
+    return this.sql.begin(async (tx) => {
+      const c = await tx`delete from clarifications where created_at < ${before} returning id`;
+      const p = await tx`delete from proposals where created_at < ${before} returning id`;
+      const t = await tx`delete from transcriptions where created_at < ${before} returning id`;
+      return { proposals: p.length, transcriptions: t.length, clarifications: c.length };
+    });
+  }
+}
+
+/** An agent event about the task as a whole (not one document): stored with no batch. */
+const taskLevel = (e: AuditEvent) => e.entity.type === "agent_task" && e.batchId === e.entity.id;
+
+function isUniqueViolation(e: unknown): boolean {
+  return (e as { code?: string })?.code === UNIQUE_VIOLATION;
+}
+
+/** An id that is not a UUID cannot exist in this store: treat it as "not found" (22P02 = invalid text representation). */
+function invalidIdAsEmpty(e: unknown): Row[] {
+  if ((e as { code?: string })?.code === "22P02") return [];
+  throw e;
+}

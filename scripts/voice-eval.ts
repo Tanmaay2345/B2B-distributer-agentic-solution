@@ -3,7 +3,9 @@
  *
  *   npm run voice-eval -- --dry-run --compare-bias                    # offline: fake Gnani returns the reference text
  *   npm run voice-eval -- --dry-run --replay-known --compare-bias     # offline: replays real transcripts already received
+ *   npm run voice-eval -- --dry-run --replay-file eval/results/voice/real/<run>.json --compare-bias   # offline: re-scores a past real run
  *   npm run voice-eval -- --allow-paid --max-calls 20 --compare-bias  # Stage B: 10 clips × (baseline, word boosting)
+ *   npm run voice-eval -- --allow-paid --max-calls 1 --case v01 --boosted-only --format verbatim --bias-score 1.0   # one request, chosen settings
  *   npm run voice-eval -- --own --check                               # offline: check your own recordings (no request)
  *   npm run voice-eval -- --own --allow-paid --max-calls 20 --compare-bias   # Stage C: your recordings (needs approval)
  *
@@ -22,7 +24,7 @@ import { toReviewState } from "@/domain/extraction";
 import { expectedOutput, loadCases } from "@/eval/synthetic";
 import { scoreClip, summarise, type ClipScore, type VoiceCase } from "@/eval/voice-score";
 import { describeWav } from "@/lib/wav";
-import { GnaniSpeechToText } from "@/server/voice/gnani";
+import { GNANI_BIAS_SCORES, GnaniSpeechToText, type GnaniBiasScore, type GnaniFormat } from "@/server/voice/gnani";
 import { biasVocabulary, MAX_AUDIO_SECONDS, sniffAudio, SpeechError, wavDurationSeconds, type SpeechLanguage } from "@/server/voice/ports";
 
 const DIR = path.join(process.cwd(), "eval/voice");
@@ -47,8 +49,9 @@ async function main() {
     console.error("Refusing to call Gnani: it is a paid external API. Use --dry-run for an offline check, or --allow-paid only after the controlled test is approved (DESIGN.md §J.0.6).");
     process.exit(2);
   }
-  if (replayKnown && !dryRun) {
-    console.error("--replay-known only works with --dry-run.");
+  const replayFile = arg("replay-file");
+  if ((replayKnown || replayFile) && !dryRun) {
+    console.error("--replay-known and --replay-file only work with --dry-run.");
     process.exit(2);
   }
   const maxCalls = Number(arg("max-calls") ?? "1");
@@ -57,6 +60,22 @@ async function main() {
     process.exit(2);
   }
   const compareBias = process.argv.includes("--compare-bias");
+  // Documented Gnani settings (docs.gnani.ai): output format and word-boosting strength.
+  const boostedOnly = process.argv.includes("--boosted-only");
+  const format = (arg("format") ?? "transcribe") as GnaniFormat;
+  const biasScore = Number(arg("bias-score") ?? "1.0") as GnaniBiasScore;
+  if (format !== "transcribe" && format !== "verbatim") {
+    console.error('--format must be "transcribe" or "verbatim".');
+    process.exit(2);
+  }
+  if (!GNANI_BIAS_SCORES.includes(biasScore)) {
+    console.error(`--bias-score must be one of ${GNANI_BIAS_SCORES.join(", ")} (documented values).`);
+    process.exit(2);
+  }
+  if (boostedOnly && compareBias) {
+    console.error("Use either --compare-bias (baseline + boosted) or --boosted-only, not both.");
+    process.exit(2);
+  }
   const only = arg("case");
   const { cases, slip } = JSON.parse(readFileSync(path.join(DIR, "cases.json"), "utf8")) as { cases: VoiceCase[]; slip: string };
   const selected = cases.filter((c) => !only || c.id === only);
@@ -64,7 +83,7 @@ async function main() {
     console.error(`No voice case named "${only}".`);
     process.exit(2);
   }
-  const planned = selected.length * (compareBias ? 2 : 1);
+  const planned = selected.length * (compareBias ? 2 : 1); // --boosted-only is one call per clip
   if (planned > maxCalls) {
     console.error(`This run needs ${planned} calls but --max-calls is ${maxCalls}. Nothing was sent.`);
     process.exit(2);
@@ -82,17 +101,32 @@ async function main() {
   const vocabulary = biasVocabulary([...state.groups.map((g) => g.retailerName.value ?? ""), ...state.rows.map((r) => r.productName.value ?? "")]);
 
   // Dry runs use the same adapter and request building; a fake fetch answers instead of Gnani.
-  const known = replayKnown ? (JSON.parse(readFileSync(path.join(DIR, "known-transcripts.json"), "utf8")).transcripts as Record<string, { transcript: string }>) : {};
+  // Replays answer with a transcript Gnani really returned, per clip and mode; a clip without one is
+  // skipped (never scored with its reference text, which would overstate the results).
+  const knownFor: (id: string, mode: string) => string | undefined = replayFile
+    ? (() => {
+        const past = (JSON.parse(readFileSync(replayFile, "utf8")) as { results?: { id: string; mode?: string; transcript?: string }[] }).results ?? [];
+        return (id: string, mode: string) => past.find((r) => r.id === id && r.mode === mode && r.transcript)?.transcript;
+      })()
+    : replayKnown
+      ? (() => {
+          const t = JSON.parse(readFileSync(path.join(DIR, "known-transcripts.json"), "utf8")).transcripts as Record<string, { transcript: string }>;
+          return (id: string, mode: string) => (mode === "baseline" ? t[id]?.transcript : undefined);
+        })()
+      : () => undefined;
+  const replaying = Boolean(replayFile || replayKnown);
   let currentId = "";
+  let currentMode = "";
   let currentText = "";
   const fakeFetch = (async () =>
-    new Response(JSON.stringify({ success: true, request_id: "dry-run", transcript: known[currentId]?.transcript ?? currentText }), { status: 200 })) as unknown as typeof fetch;
-  const gnani = new GnaniSpeechToText({ apiKey: dryRun ? "dry-run-key" : process.env.GNANI_API_KEY, fetchFn: dryRun ? fakeFetch : undefined });
+    new Response(JSON.stringify({ success: true, request_id: "dry-run", transcript: knownFor(currentId, currentMode) ?? currentText }), { status: 200 })) as unknown as typeof fetch;
+  const gnani = new GnaniSpeechToText({ apiKey: dryRun ? "dry-run-key" : process.env.GNANI_API_KEY, fetchFn: dryRun ? fakeFetch : undefined, format, biasScore });
 
   console.log(`Clips: ${path.relative(process.cwd(), clipsDir)}${own ? " (your own recordings)" : " (synthetic)"}`);
-  const modeName = dryRun ? (replayKnown ? "DRY RUN replaying known real transcripts" : "DRY RUN (fake Gnani returns the reference text)") : "REAL Gnani requests";
+  const modeName = dryRun ? (replaying ? `DRY RUN replaying real transcripts${replayFile ? ` from ${path.relative(process.cwd(), replayFile)}` : " (known-transcripts.json)"}` : "DRY RUN (fake Gnani returns the reference text)") : "REAL Gnani requests";
   console.log(`${modeName}: ${planned} call(s), cap ${maxCalls}. Only synthetic clips from eval/voice/clips are used.`);
-  const modes = compareBias ? (["baseline", "boosted"] as const) : (["baseline"] as const);
+  const modes = compareBias ? (["baseline", "boosted"] as const) : boostedOnly ? (["boosted"] as const) : (["baseline"] as const);
+  console.log(`Settings: language per clip · format=${format} · word boosting ${(modes as readonly string[]).includes("boosted") ? `on (bias_score ${biasScore.toFixed(1)}, ${vocabulary.length} words)` : "off"}${compareBias ? " for the boosted pass" : ""}.`);
   const results: { id: string; mode: string; seconds: number; latencyMs?: number; transcript?: string; error?: string; score?: ClipScore }[] = [];
   let calls = 0;
   let audioSeconds = 0;
@@ -112,7 +146,13 @@ async function main() {
     // Same audio bytes for both modes; only the bias list differs.
     for (const mode of modes) {
       if (calls >= maxCalls) break outer;
+      if (replaying && !knownFor(c.id, mode)) {
+        results.push({ id: c.id, mode, seconds: 0, error: "no real transcript to replay; not scored" });
+        console.log(`${c.id} ${mode.padEnd(8)} skipped: no real transcript to replay`);
+        continue;
+      }
       currentId = c.id;
+      currentMode = mode;
       currentText = c.text;
       calls++;
       audioSeconds += seconds;
@@ -156,7 +196,7 @@ async function main() {
   console.log(`${"Mean WER".padEnd(42)}${modes.map((m) => `${(byMode[m].meanWer * 100).toFixed(1)}%`.padStart(10)).join("")}`);
   for (const [label, key] of rows) console.log(`${label.padEnd(42)}${modes.map((m) => pct(byMode[m][key] as { correct: number; of: number }).padStart(10)).join("")}`);
 
-  const summary = { mode: dryRun ? (replayKnown ? "dry-run-replay" : "dry-run") : "real", at: new Date().toISOString(), calls, audioSeconds: +audioSeconds.toFixed(1), errors: results.filter((r) => r.error).length, byMode };
+  const summary = { mode: dryRun ? (replayKnown ? "dry-run-replay" : "dry-run") : "real", at: new Date().toISOString(), settings: { format, biasScore: (modes as readonly string[]).includes("boosted") ? biasScore : null }, calls, audioSeconds: +audioSeconds.toFixed(1), errors: results.filter((r) => r.error).length, byMode };
   const out = path.join(process.cwd(), "eval/results/voice", dryRun ? "offline" : "real");
   mkdirSync(out, { recursive: true });
   const file = path.join(out, `${summary.at.replace(/[:.]/g, "-")}.json`);

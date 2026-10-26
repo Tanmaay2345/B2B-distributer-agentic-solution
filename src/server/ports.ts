@@ -1,5 +1,5 @@
 import type { ExtractionOutput, ExtractionRecord } from "@/domain/extraction";
-import type { Proposal, Transcription } from "@/domain/actions";
+import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import type { AgentTask } from "@/domain/agent";
 import type { AllowedMimeType, AuditEvent, Batch, OrderDraft } from "@/domain/types";
 
@@ -52,14 +52,19 @@ export interface BatchRepository {
   findAuditEventByRequestId(batchId: string, requestId: string): Promise<AuditEvent | null>;
   appendAuditEvents(events: AuditEvent[]): Promise<void>;
   getProposal(id: string): Promise<Proposal | null>;
+  /** All proposals of one document (any status), oldest first. */
+  listProposals(batchId: string): Promise<Proposal[]>;
   findProposalByRequestId(batchId: string, requestId: string): Promise<Proposal | null>;
   /**
    * Inserts or updates a proposal; with `expectedStatus`, updates only if the stored status
    * still matches. `events` are appended in the same atomic step.
    */
   saveProposal(proposal: Proposal, expectedStatus?: Proposal["status"], events?: AuditEvent[]): Promise<boolean>;
-  /** Retention: deletes transcriptions and non-pending (or long-expired) proposals created before `before`. */
-  purge(before: string): Promise<{ proposals: number; transcriptions: number }>;
+  getClarification(id: string): Promise<Clarification | null>;
+  /** Inserts or updates a clarification; with `expectedStatus`, updates only if the stored status still matches. */
+  saveClarification(clarification: Clarification, expectedStatus?: Clarification["status"], events?: AuditEvent[]): Promise<boolean>;
+  /** Retention: deletes transcriptions, clarifications and proposals created before `before`. */
+  purge(before: string): Promise<{ proposals: number; transcriptions: number; clarifications: number }>;
   getTranscription(id: string): Promise<Transcription | null>;
   findTranscriptionByRequestId(orgId: string, requestId: string): Promise<Transcription | null>;
   saveTranscription(t: Transcription): Promise<void>;

@@ -1,0 +1,35 @@
+{
+  "about": "Code-mixed voice commands (Hindi / English / Punjabi) for the language-code measurement (DESIGN.md OPEN-Q52/Q53). Spoken by the user with consent; recordings stay in eval/private/voice-codemix (git-ignored). Retailers and products are the fictional ones on synthetic slip s02. 'say' is what to speak; 'reference' is the same words in Latin letters, used for word error rate.",
+  "slip": "s02-three-stores",
+  "languageCodes": ["en-IN", "hi-IN", "pa-IN"],
+  "cases": [
+    {
+      "id": "c01",
+      "mix": "hindi+english",
+      "say": "Raju General Store ke liye Colgate quantity thirty kar do.",
+      "reference": "Raju General Store ke liye Colgate quantity thirty kar do",
+      "expect": { "retailer": "Raju General Store", "retailerOnSlip": true, "product": "Colgate", "quantity": "30", "unit": null, "delivery": false }
+    },
+    {
+      "id": "c02",
+      "mix": "punjabi+english+hindi",
+      "say": "Raju General Store ਲਈ Colgate ਦੇ thirty boxes add kar do.",
+      "reference": "Raju General Store lai Colgate de thirty boxes add kar do",
+      "expect": { "retailer": "Raju General Store", "retailerOnSlip": true, "product": "Colgate", "quantity": "30", "unit": "box", "delivery": false }
+    },
+    {
+      "id": "c03",
+      "mix": "hindi+english+punjabi",
+      "say": "Raju General Store ke liye Colgate quantity thirty karo, te kal delivery rakhna.",
+      "reference": "Raju General Store ke liye Colgate quantity thirty karo te kal delivery rakhna",
+      "expect": { "retailer": "Raju General Store", "retailerOnSlip": true, "product": "Colgate", "quantity": "30", "unit": null, "delivery": true }
+    },
+    {
+      "id": "c04",
+      "mix": "hindi+english",
+      "say": "Sharma Store mein five cartons add karo, baaki kal bhejna.",
+      "reference": "Sharma Store mein five cartons add karo baaki kal bhejna",
+      "expect": { "retailer": "Sharma Store", "retailerOnSlip": false, "product": null, "quantity": "5", "unit": "carton", "delivery": true }
+    }
+  ]
+}

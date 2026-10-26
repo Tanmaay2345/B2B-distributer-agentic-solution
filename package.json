@@ -11,12 +11,22 @@
     "test:watch": "vitest",
     "eval": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/eval.ts",
     "synthetic:render": "python3 scripts/render_synthetic.py",
-    "voice-eval": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/voice-eval.ts"
+    "voice-eval": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/voice-eval.ts",
+    "migrate:supabase": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/migrate-to-supabase.ts",
+    "check:supabase": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/check-supabase.ts",
+    "voice-codemix": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/voice-codemix-eval.ts",
+    "voice-codemix-local": "node --conditions=react-server --import tsx scripts/voice-codemix-local.ts",
+    "supabase:synthetic-accounts": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/supabase-synthetic-accounts.ts",
+    "supabase:workflow": "node --env-file-if-exists=.env.local --env-file-if-exists=.env.supabase-test.local --conditions=react-server --import tsx scripts/supabase-workflow.ts",
+    "supabase:latency": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/supabase-latency.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.135.0",
     "@google/genai": "^2.30.0",
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.118.0",
     "next": "^16.4.2",
+    "postgres": "^3.4.9",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",

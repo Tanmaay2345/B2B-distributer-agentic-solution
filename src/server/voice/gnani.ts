@@ -15,6 +15,10 @@ import { SpeechError, type SpeechInput, type SpeechResult, type SpeechToText } f
  */
 
 export const GNANI_STT_URL = "https://api.vachana.ai/stt/v3";
+/** Documented values (docs.gnani.ai, read 2026-10-24): `format` and the word-boosting strength. */
+export type GnaniFormat = "transcribe" | "verbatim";
+export const GNANI_BIAS_SCORES = [0.5, 1.0, 1.5, 2.0] as const;
+export type GnaniBiasScore = (typeof GNANI_BIAS_SCORES)[number];
 const TIMEOUT_MS = 30_000;
 
 const ResponseSchema = z.object({
@@ -36,16 +40,30 @@ export interface GnaniOptions {
   apiKey?: string;
   /** Injected in tests only (no network). */
   fetchFn?: typeof fetch;
+  /** Answer time limit; the request is cancelled when it passes (default 30 s). No retries. */
+  timeoutMs?: number;
+  /** "transcribe" (default) turns spoken numbers into digits; "verbatim" returns the words as spoken. */
+  format?: GnaniFormat;
+  /** Word-boosting strength when a vocabulary is sent (default 1.0). */
+  biasScore?: GnaniBiasScore;
 }
 
 export class GnaniSpeechToText implements SpeechToText {
   readonly provider = "gnani";
   private apiKey: string;
   private fetchFn: typeof fetch;
+  private timeoutMs: number;
+  private format: GnaniFormat;
+  private biasScore: GnaniBiasScore;
 
   constructor(options: GnaniOptions = {}) {
     this.apiKey = options.apiKey?.trim() ?? "";
     this.fetchFn = options.fetchFn ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
+    this.format = options.format ?? "transcribe";
+    this.biasScore = options.biasScore ?? 1.0;
+    if (this.format !== "transcribe" && this.format !== "verbatim") throw new Error(`Unsupported Gnani format "${String(this.format)}".`);
+    if (!GNANI_BIAS_SCORES.includes(this.biasScore)) throw new Error(`Unsupported Gnani bias score ${String(this.biasScore)} (documented: ${GNANI_BIAS_SCORES.join(", ")}).`);
   }
 
   async transcribe({ audio, mimeType, language, vocabulary }: SpeechInput): Promise<SpeechResult> {
@@ -53,11 +71,11 @@ export class GnaniSpeechToText implements SpeechToText {
     const form = new FormData();
     form.append("audio_file", new Blob([Buffer.from(audio)], { type: mimeType }), `command.${EXTENSION[mimeType]}`);
     form.append("language_code", language);
-    form.append("format", "transcribe");
+    form.append("format", this.format);
     if (vocabulary && vocabulary.length > 0) {
       // Documented word boosting: JSON array of single letter-only words + a positive bias_score.
       form.append("bias_list", JSON.stringify(vocabulary.slice(0, 100)));
-      form.append("bias_score", "1.0");
+      form.append("bias_score", this.biasScore.toFixed(1));
     }
 
     let response: Response;
@@ -66,11 +84,11 @@ export class GnaniSpeechToText implements SpeechToText {
         method: "POST",
         headers: { "X-API-Key-ID": this.apiKey },
         body: form,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: AbortSignal.timeout(this.timeoutMs), // given directly to fetch (not via a cloned Request), so it is honoured
       });
     } catch (error) {
       if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
-        throw new SpeechError("TIMEOUT", `The speech service did not answer within ${TIMEOUT_MS / 1000} seconds. Try again or edit manually.`);
+        throw new SpeechError("TIMEOUT", `The speech service did not answer within ${Math.round(this.timeoutMs / 1000)} seconds. Try again or edit manually.`);
       }
       console.error("gnani transcription network error:", this.redact(error instanceof Error ? error.message : String(error)));
       throw new SpeechError("UNAVAILABLE", "Could not reach the speech service. Check the connection and try again.");

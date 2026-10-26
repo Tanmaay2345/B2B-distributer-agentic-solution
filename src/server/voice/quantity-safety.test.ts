@@ -115,10 +115,11 @@ describe("30 versus 34", () => {
     expect(await qty(a, batch.id, "Colgate 100g")).toBe(24);
   });
 
-  it("a clearly phrased 30 is pre-filled and applies only with 30 confirmed", async () => {
+  it("even a clearly phrased spoken 30 is not pre-filled (D-052): it must be typed, and applies only with 30 confirmed", async () => {
     const { a, batch } = await setup();
     const p = proposalOf(await say(a, batch.id, "Change Colgate quantity to 30 for Raju General Store"));
-    expect(p.valueCheck).toEqual({ field: "quantity", value: "30", before: "24", mustRetype: false });
+    expect(p.valueCheck).toEqual({ field: "quantity", value: "30", before: "24", mustRetype: true });
+    expect(await code(a.confirmProposal(batch.id, p.id))).toBe("CONFIRMATION_REQUIRED");
     expect(await code(a.confirmProposal(batch.id, p.id, { confirmedValue: "34" }))).toBe("CONFIRMATION_REQUIRED");
     await a.confirmProposal(batch.id, p.id, { confirmedValue: "30" });
     expect(await qty(a, batch.id, "Colgate 100g")).toBe(30);

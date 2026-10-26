@@ -2,6 +2,7 @@ import { z } from "zod";
 import { KNOWN_UNITS, normaliseUnit, parsePlainNumber } from "./fields";
 import { applyReviewOp, describeConfirmation, MAX_QUANTITY, MAX_RATE, ReviewOpError, type AnyOp, type ReviewOp } from "./review";
 import type { ChangeVia, FieldSnapshot, GroupFieldKey, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "./types";
+import { suggestByVariant } from "./spoken-variants";
 
 /**
  * Shared action layer (D-021). Manual edits and voice commands are both expressed
@@ -129,6 +130,38 @@ export interface Proposal {
   decidedBy: string | null;
 }
 
+/**
+ * An instruction that needs one more answer before it can become a proposal
+ * (OPEN-Q44). The understood action is kept on the server; the employee only
+ * picks one of `candidates`, which fills `slot`. Resolving it re-runs the same
+ * validation and creates a proposal (still needing confirmation) or a follow-up
+ * clarification. It never changes review data by itself.
+ */
+export interface Clarification {
+  id: string;
+  orgId: string;
+  batchId: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  via: ChangeVia;
+  status: "pending" | "resolved" | "cancelled" | "expired" | "superseded";
+  /** Batch revision the candidates were computed against; answering after a change is refused. */
+  baseRevision: number;
+  action: DataAction;
+  slot: "retailer" | "product" | "to_retailer";
+  query: string;
+  candidates: Candidate[];
+  message: string;
+  /** Plain-language description of what was understood (deterministic, from `action`). */
+  understood: string;
+  transcript: string | null;
+  transcriptionId: string | null;
+  /** The chosen candidate and what it led to, so a retried answer returns the same result. */
+  resolution: { candidateId: string; proposalId: string | null; clarificationId: string | null } | null;
+  decidedAt: string | null;
+}
+
 export interface Transcription {
   id: string;
   /** SHA-256 of the audio, to detect a requestId reused for a different recording (P-018). The audio itself is not stored. */
@@ -246,6 +279,8 @@ export type PlanResult =
       reason: "ambiguous" | "not_found";
       candidates: Candidate[];
       message: string;
+      /** Not found, but a known misheard spelling points to these lines: offered for the person to choose (D-051). */
+      suggested?: boolean;
     }
   | { kind: "invalid"; fieldErrors: Record<string, string>; message: string };
 
@@ -327,6 +362,13 @@ export function planAction(state: ReviewState, action: DataAction, via: ChangeVi
           elsewhere.kind === "not_found"
             ? `No product matching "${product}" was found for ${groupLabel(g)}.`
             : `"${product}" is not on the order for ${groupLabel(g)}. Which line did you mean?`;
+        // A known misheard spelling ("kalgat" for Colgate): offer that retailer's matching lines to CHOOSE from.
+        const suggestions = elsewhere.kind === "not_found" ? suggestByVariant(product, state.rows.filter((r) => r.groupId === retailerId).map((r) => ({ id: r.id, name: rowLabel(r) }))) : [];
+        if (suggestions.length) {
+          plan.candidates = suggestions.map((s) => ({ id: s.id, label: s.name }));
+          plan.suggested = true;
+          plan.message = `No product named "${product}" was found for ${groupLabel(g)}. Did you mean ${suggestions.map((s) => `"${s.name}"`).join(" or ")}? Choose it to continue; nothing is changed until you confirm.`;
+        }
         if (elsewhere.kind === "resolved") {
           const owner = state.groups.find((x) => x.id === state.rows.find((r) => r.id === elsewhere.id)!.groupId);
           plan.candidates = [{ id: elsewhere.id, label: `${elsewhere.label} — ${owner ? groupLabel(owner) : "unassigned"}` }];
@@ -448,4 +490,60 @@ function describeChange(before: ReviewState, after: ReviewState, op: ReviewOp, c
     default:
       return { target: { kind: "group", id: "" }, label: op.op, before: null, after: null };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Describing an action (for clarifications: "what I understood")
+
+const LINE_FIELD_LABEL: Record<(typeof EDITABLE_LINE_FIELDS)[number], string> = {
+  product_name: "product name",
+  quantity: "quantity",
+  unit: "unit",
+  selling_rate: "selling rate",
+  discount_or_scheme: "discount / scheme",
+};
+const RETAILER_FIELD_LABEL: Record<(typeof EDITABLE_RETAILER_FIELDS)[number], string> = {
+  retailer_name: "retailer name",
+  delivery_instructions: "delivery / instructions",
+};
+
+/**
+ * Plain-language, deterministic description of a structured action. Names typed by
+ * the employee are quoted as typed; already-chosen targets ({ id }) are named from
+ * the current review data.
+ */
+export function describeAction(action: DataAction, state: ReviewState): string {
+  const retailer = (ref: Ref) => {
+    if (typeof ref === "string") return `“${ref}”`;
+    const g = state.groups.find((x) => x.id === ref.id);
+    return g ? `“${groupLabel(g)}”` : "the chosen retailer";
+  };
+  const product = (ref: Ref) => {
+    if (typeof ref === "string") return `“${ref}”`;
+    const r = state.rows.find((x) => x.id === ref.id);
+    return r ? `“${rowLabel(r)}”` : "the chosen line";
+  };
+  const at = (ref: Ref | undefined) => (ref === undefined ? "" : ` for ${retailer(ref)}`);
+  const to = (status: string, value: string | number | null) => (status === "present" ? `“${value ?? ""}”` : status.replace("_", " "));
+  switch (action.action) {
+    case "update_order_line":
+      return `Change the ${LINE_FIELD_LABEL[action.field]} of ${product(action.product)}${at(action.retailer)} to ${to(action.new_status, action.new_value)}`;
+    case "move_order_line":
+      return `Move ${product(action.product)}${action.retailer === undefined ? "" : ` from ${retailer(action.retailer)}`} to ${retailer(action.to_retailer)}`;
+    case "remove_order_line":
+      return `Remove ${product(action.product)}${at(action.retailer)}`;
+    case "add_order_line":
+      return `Add ${action.quantity} ${action.unit} “${action.product_name}”${at(action.retailer)}`;
+    case "update_retailer":
+      return `Change the ${RETAILER_FIELD_LABEL[action.field]} of ${retailer(action.retailer)} to ${to(action.new_status, action.new_value)}`;
+  }
+}
+
+/** The same action with the clarified slot filled by the chosen candidate's id. */
+export function withChosenTarget(action: DataAction, slot: Clarification["slot"], id: string): DataAction {
+  const ref = { id };
+  if (slot === "product" && "product" in action) return { ...action, product: ref } as DataAction;
+  if (slot === "to_retailer" && action.action === "move_order_line") return { ...action, to_retailer: ref };
+  if (slot === "retailer" && "retailer" in action) return { ...action, retailer: ref } as DataAction;
+  throw new Error(`Slot "${slot}" does not exist on action "${action.action}"`);
 }

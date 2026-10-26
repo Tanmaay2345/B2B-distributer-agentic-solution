@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { ExtractionOutput } from "@/domain/extraction";
 
@@ -33,6 +33,18 @@ export function loadCases(dir = SYNTHETIC_DIR): SyntheticCase[] {
 
 export function imagePath(c: SyntheticCase, dir = SYNTHETIC_DIR): string {
   return path.join(dir, "images", `${c.id}.png`);
+}
+
+/**
+ * The document file of a case in any set: images/<id>.png|jpg|jpeg|webp|pdf. Used for the
+ * private real-document set (eval/private, git-ignored), whose photos are usually JPEG.
+ */
+export function documentPath(c: { id: string }, dir: string): string | null {
+  for (const ext of ["png", "jpg", "jpeg", "webp", "pdf"]) {
+    const p = path.join(dir, "images", `${c.id}.${ext}`);
+    if (existsSync(p)) return p;
+  }
+  return null;
 }
 
 function field(cell: Cell) {

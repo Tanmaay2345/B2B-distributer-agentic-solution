@@ -1,21 +1,31 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import { Lexend } from "next/font/google";
+import { Sidebar } from "@/components/sidebar";
+import { syntheticSessionEmail } from "@/server/synthetic-session";
 import "./globals.css";
 
+/** [Figma] Lexend Regular/Medium/SemiBold; self-hosted by next/font at build time. */
+const lexend = Lexend({ subsets: ["latin"], weight: ["400", "500", "600"], variable: "--font-lexend", display: "swap" });
+
 export const metadata: Metadata = {
-  title: "Sales Document Entry",
+  title: "Distributor Workspace",
   description: "Turn salesperson paper records into reviewed order-entry drafts.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" className={lexend.variable}>
       <body>
-        <header className="app-header">
-          <Link href="/">Sales Document Entry</Link>
-          <span className="sub">Workflow 1 · drafts only, not yet connected to Diamond</span>
-        </header>
-        <main>{children}</main>
+        <div className="shell">
+          <Sidebar />
+          <main className="main">{children}</main>
+        </div>
+        {/* Fixed corner badge, outside the layout, so the Figma screens keep their geometry (D-053). */}
+        {syntheticSessionEmail() && (
+          <div className="test-session-badge" role="status">
+            Local test session: synthetic account {syntheticSessionEmail()} (no sign-in; development server only)
+          </div>
+        )}
       </body>
     </html>
   );

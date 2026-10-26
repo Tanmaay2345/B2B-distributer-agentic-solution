@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { Proposal, Transcription } from "@/domain/actions";
+import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
 import type { AuditEvent, Batch, OrderDraft } from "@/domain/types";
@@ -44,10 +44,12 @@ interface DbShape {
   auditEvents: AuditEvent[]; // append-only
   proposals: Record<string, Proposal>;
   transcriptions: Record<string, Transcription>;
+  /** Added in v1.5; files written earlier simply lack it and read as empty. */
+  clarifications: Record<string, Clarification>;
   agentTasks: Record<string, AgentTask & { requestId?: string | null }>;
 }
 
-const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditEvents: [], proposals: {}, transcriptions: {}, agentTasks: {} });
+const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditEvents: [], proposals: {}, transcriptions: {}, clarifications: {}, agentTasks: {} });
 
 /** Records created before v1.0 have no orgId; they belong to the local dev organisation. */
 export const LEGACY_ORG_ID = "dev-org";
@@ -171,6 +173,14 @@ export class JsonFileRepository implements BatchRepository {
     return this.exclusive(async () => (await this.read()).proposals[id] ?? null);
   }
 
+  listProposals(batchId: string) {
+    return this.exclusive(async () =>
+      Object.values((await this.read()).proposals)
+        .filter((p) => p.batchId === batchId)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    );
+  }
+
   findProposalByRequestId(batchId: string, requestId: string) {
     return this.exclusive(async () => Object.values((await this.read()).proposals).find((p) => p.batchId === batchId && p.requestId === requestId) ?? null);
   }
@@ -187,11 +197,33 @@ export class JsonFileRepository implements BatchRepository {
     });
   }
 
+  getClarification(id: string) {
+    return this.exclusive(async () => (await this.read()).clarifications[id] ?? null);
+  }
+
+  saveClarification(clarification: Clarification, expectedStatus?: Clarification["status"], events: AuditEvent[] = []) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      if (expectedStatus !== undefined && db.clarifications[clarification.id]?.status !== expectedStatus) return false;
+      db.clarifications[clarification.id] = clarification;
+      db.auditEvents.push(...events);
+      await this.write(db);
+      return true;
+    });
+  }
+
   purge(before: string) {
     return this.exclusive(async () => {
       const db = await this.read();
       let proposals = 0;
       let transcriptions = 0;
+      let clarifications = 0;
+      for (const [id, c] of Object.entries(db.clarifications)) {
+        if (c.createdAt < before) {
+          delete db.clarifications[id];
+          clarifications++;
+        }
+      }
       for (const [id, p] of Object.entries(db.proposals)) {
         if (p.createdAt < before) {
           delete db.proposals[id]; // pending ones this old are long past their 15-minute expiry
@@ -204,8 +236,8 @@ export class JsonFileRepository implements BatchRepository {
           transcriptions++;
         }
       }
-      if (proposals || transcriptions) await this.write(db);
-      return { proposals, transcriptions };
+      if (proposals || transcriptions || clarifications) await this.write(db);
+      return { proposals, transcriptions, clarifications };
     });
   }
 

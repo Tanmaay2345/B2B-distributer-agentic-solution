@@ -1,14 +1,18 @@
 import type { Actor } from "@/domain/types";
 import { ServiceError } from "./service";
+import { isLocalRequest, syntheticSessionEmail } from "./synthetic-session";
 
 /**
- * Who is calling (D-023). No real identity provider exists yet (Supabase Auth is
- * the planned replacement), so:
- *   AUTH_MODE=dev  → a local dev user; tests and tools may impersonate another
- *                    user/org with the x-dev-user-id / x-dev-org-id headers.
- *   anything else  → every request is rejected (fail closed).
+ * Who is calling (D-023, D-042). Decided on the server for every request:
+ *   AUTH_MODE=supabase → a Supabase Auth session (cookie set by the sign-in page, or an
+ *                        `Authorization: Bearer <access token>` header), verified with
+ *                        Supabase; the organisation comes from the user's membership row,
+ *                        never from anything the browser sends.
+ *   AUTH_MODE=dev      → a local dev user; tests and tools may impersonate another
+ *                        user/org with the x-dev-user-id / x-dev-org-id headers.
+ *   anything else      → every request is rejected (fail closed).
  * AUTH_MODE defaults to "dev" outside production and is NOT enabled in production
- * unless explicitly set — never set it on a deployed system.
+ * unless explicitly set — never set AUTH_MODE=dev on a deployed system.
  */
 export const DEV_ACTOR: Actor = { userId: "dev-user", orgId: "dev-org" };
 const SAFE_ID = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -17,8 +21,43 @@ export function authMode(): string {
   return process.env.AUTH_MODE || (process.env.NODE_ENV === "production" ? "none" : "dev");
 }
 
-export function getActor(request: Request): Actor {
-  if (authMode() !== "dev") {
+/** Verifies the caller's Supabase session. Returns the user's id, or null when there is no valid session. */
+export interface IdentityVerifier {
+  verifiedUserId(request: Request): Promise<string | null>;
+}
+
+export interface Memberships {
+  orgForUser(userId: string): Promise<string | null>;
+  /** The member of a SYNTHETIC TEST organisation with this address (local test session, D-053), or null. */
+  syntheticMember?(email: string): Promise<Actor | null>;
+}
+
+export interface AuthContext {
+  identity: IdentityVerifier;
+  memberships: Memberships;
+}
+
+export async function getActor(request: Request, supabase?: () => AuthContext): Promise<Actor> {
+  const mode = authMode();
+  if (mode === "supabase") {
+    if (!supabase) throw new ServiceError("UNAUTHENTICATED", "Sign-in is not configured on this server.");
+    const { identity, memberships } = supabase();
+    const userId = await identity.verifiedUserId(request);
+    if (!userId) {
+      // Development only, explicitly switched on, localhost only, synthetic organisation only (D-053).
+      const email = syntheticSessionEmail();
+      if (email && isLocalRequest(request.url) && memberships.syntheticMember) {
+        const actor = await memberships.syntheticMember(email);
+        if (!actor) throw new ServiceError("FORBIDDEN", `The local test session needs ${email} to be a member of a SYNTHETIC TEST organisation (npm run supabase:synthetic-accounts).`);
+        return actor;
+      }
+      throw new ServiceError("UNAUTHENTICATED", "Sign in to continue.");
+    }
+    const orgId = await memberships.orgForUser(userId);
+    if (!orgId) throw new ServiceError("FORBIDDEN", "Your sign-in is not linked to a distributor account yet. Ask your administrator to add you.");
+    return { userId, orgId };
+  }
+  if (mode !== "dev") {
     throw new ServiceError("UNAUTHENTICATED", "Sign-in is required. No authentication provider is configured on this server.");
   }
   const userId = request.headers.get("x-dev-user-id") ?? DEV_ACTOR.userId;

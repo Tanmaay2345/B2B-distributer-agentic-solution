@@ -1,7 +1,9 @@
 import "server-only";
-import { ApiError, GoogleGenAI } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { ExtractionOutputSchema, type ExtractionOutput } from "@/domain/extraction";
 import { ExtractionError, type Extractor, type ExtractorInput } from "../ports";
+import { describeGeminiError, isHardQuota, type ProviderErrorDetails } from "./gemini-errors";
+import { geminiFetch, withRequestSignal } from "./gemini-fetch";
 import { EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_PROMPT } from "./prompt";
 
 /**
@@ -15,6 +17,15 @@ import { EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_PROMPT } from "./prompt";
  */
 
 export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+
+/** Accepts API model codes only (e.g. "gemini-3.8-flash"), never display names like "Gemini 3.8 Flash". */
+export function validGeminiModel(configured: string | undefined): string {
+  const model = configured?.trim() || DEFAULT_GEMINI_MODEL;
+  if (!/^gemini-[a-z0-9.-]+$/.test(model)) {
+    throw new Error(`GEMINI_MODEL "${model}" is not a valid Gemini model id.`);
+  }
+  return model;
+}
 
 /** Inline requests (prompt + base64 bytes) are limited to 20 MB by the API. */
 const MAX_INLINE_BASE64_CHARS = 19 * 1024 * 1024;
@@ -84,11 +95,31 @@ type InteractionResult = {
   usage?: { total_input_tokens?: number; total_output_tokens?: number; total_thought_tokens?: number; total_tokens?: number };
 };
 
+/** Per-request options passed to the SDK: its own retries are off (we retry explicitly), and `signal` cancels the request. */
+export interface GeminiRequestOptions {
+  retries: { strategy: "none" };
+  signal: AbortSignal;
+}
+
 /** The part of the SDK client this adapter uses (lets tests inject a fake; no network). */
 export interface GeminiClient {
   interactions: {
-    create(params: Record<string, unknown>): Promise<InteractionResult>;
+    create(params: Record<string, unknown>, options?: GeminiRequestOptions): Promise<InteractionResult>;
   };
+}
+
+/** One HTTP request to Gemini, as seen by the adapter (safe to log: no key, no document content). */
+export interface GeminiAttempt {
+  n: number;
+  /** Seconds after extract() started. */
+  startedSeconds: number;
+  seconds: number;
+  outcome: "answered" | "error" | "timed_out";
+  error: ProviderErrorDetails | null;
+  /** How long the adapter waited before the next attempt (null: no further attempt). */
+  waitSeconds: number | null;
+  /** Why there was no further attempt, when this attempt failed. */
+  stopReason: string | null;
 }
 
 export interface GeminiExtractorOptions {
@@ -96,7 +127,32 @@ export interface GeminiExtractorOptions {
   model?: string;
   /** Injected in tests only. */
   client?: GeminiClient;
+  /** Longest wait for Gemini's answer, retries included (default 120 s, below the 5-minute "stuck reading" limit). */
+  timeoutMs?: number;
+  /** Total requests per extraction, first one included (default GEMINI_MAX_ATTEMPTS). */
+  maxAttempts?: number;
+  /** Injected in tests only. */
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+  now?: () => number;
+  /** Injected in tests only: points the real SDK client at a local test server. */
+  baseUrl?: string;
 }
+
+/** Default answer time limit: a hung request becomes a retryable failure instead of a stuck document. */
+export const GEMINI_TIMEOUT_MS = 120_000;
+
+/**
+ * Retry policy (D-047): the SDK's hidden retries are off. At most GEMINI_MAX_ATTEMPTS requests per
+ * extraction, only for transient failures (408, 429, 5xx, connection errors), never for a daily or
+ * zero quota. The wait is Google's own Retry-After / RetryInfo when given, else 1 s × 2^n with jitter.
+ * No retry is started if the wait exceeds GEMINI_MAX_PROVIDER_WAIT_MS or would leave less than
+ * GEMINI_MIN_ATTEMPT_MS before the overall time limit.
+ */
+export const GEMINI_MAX_ATTEMPTS = 2;
+export const GEMINI_MAX_PROVIDER_WAIT_MS = 60_000;
+export const GEMINI_MIN_ATTEMPT_MS = 15_000;
+const RETRYABLE_HTTP = new Set([408, 429, 500, 502, 503, 504]);
 
 export class GeminiExtractor implements Extractor {
   readonly provider = "gemini";
@@ -104,17 +160,27 @@ export class GeminiExtractor implements Extractor {
   readonly demo = false;
   /** Usage of the most recent completed request (billed even if its output is later rejected). */
   lastUsage: GeminiUsage | null = null;
+  /** Every request of the most recent extraction, with safe error details and waits. */
+  lastAttempts: GeminiAttempt[] = [];
   private apiKey: string;
   private client: GeminiClient | null;
+  private timeoutMs: number;
+  private maxAttempts: number;
+  private sleep: (ms: number) => Promise<void>;
+  private random: () => number;
+  private now: () => number;
+  private baseUrl: string | undefined;
 
   constructor(options: GeminiExtractorOptions = {}) {
     this.apiKey = options.apiKey?.trim() ?? "";
-    const model = options.model?.trim() || DEFAULT_GEMINI_MODEL;
-    if (!/^gemini-[a-z0-9.-]+$/.test(model)) {
-      throw new Error(`GEMINI_MODEL "${model}" is not a valid Gemini model id.`);
-    }
-    this.model = model;
+    this.model = validGeminiModel(options.model);
     this.client = options.client ?? null; // real client is created lazily, never at startup
+    this.timeoutMs = options.timeoutMs ?? GEMINI_TIMEOUT_MS;
+    this.maxAttempts = Math.max(1, options.maxAttempts ?? GEMINI_MAX_ATTEMPTS);
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.random = options.random ?? Math.random;
+    this.now = options.now ?? Date.now;
+    this.baseUrl = options.baseUrl;
   }
 
   async extract({ bytes, mimeType }: ExtractorInput): Promise<ExtractionOutput> {
@@ -131,20 +197,16 @@ export class GeminiExtractor implements Extractor {
         : { type: "image", data, mime_type: mimeType };
 
     this.lastUsage = null;
-    let interaction: InteractionResult;
-    try {
-      this.client ??= new GoogleGenAI({ apiKey: this.apiKey }) as unknown as GeminiClient;
-      interaction = await this.client.interactions.create({
-        model: this.model,
-        system_instruction: EXTRACTION_SYSTEM_PROMPT,
-        input: [{ type: "text", text: EXTRACTION_USER_PROMPT }, media],
-        response_format: { type: "text", mime_type: "application/json", schema: GEMINI_RESPONSE_SCHEMA },
-        generation_config: { thinking_level: "medium", max_output_tokens: 16000 },
-        store: false,
-      });
-    } catch (error) {
-      throw this.toExtractionError(error);
-    }
+    // geminiFetch keeps the cancel signal attached (the SDK's own Request clone can lose it; see gemini-fetch.ts).
+    this.client ??= new GoogleGenAI({ apiKey: this.apiKey, httpOptions: { fetch: geminiFetch, ...(this.baseUrl ? { baseUrl: this.baseUrl } : {}) } }) as unknown as GeminiClient;
+    const interaction = await this.send({
+      model: this.model,
+      system_instruction: EXTRACTION_SYSTEM_PROMPT,
+      input: [{ type: "text", text: EXTRACTION_USER_PROMPT }, media],
+      response_format: { type: "text", mime_type: "application/json", schema: GEMINI_RESPONSE_SCHEMA },
+      generation_config: { thinking_level: "medium", max_output_tokens: 16000 },
+      store: false,
+    });
 
     const u = interaction.usage;
     this.lastUsage = u
@@ -174,24 +236,111 @@ export class GeminiExtractor implements Extractor {
     return checked.data;
   }
 
-  /** Maps SDK/network errors to safe, user-facing messages. Never includes the API key. */
-  private toExtractionError(error: unknown): ExtractionError {
-    if (error instanceof ApiError) {
-      if (error.status === 401 || error.status === 403) {
-        return new ExtractionError("Gemini rejected the server's credentials. Check GEMINI_API_KEY and the project's API access.");
+  /**
+   * Sends the request with explicit, bounded retries inside one overall time limit. When the limit
+   * is reached the in-flight request is cancelled (AbortSignal, kept attached by geminiFetch) and the
+   * document is marked failed, ready for a retry. A request Google already started may still be billed.
+   */
+  private async send(params: Record<string, unknown>): Promise<InteractionResult> {
+    const client = this.client!;
+    const t0 = this.now();
+    const at = () => (this.now() - t0) / 1000;
+    const deadline = t0 + this.timeoutMs;
+    const controller = new AbortController();
+    const timeoutError = new ExtractionError(`Gemini did not answer within ${Math.round(this.timeoutMs / 1000)} s (the service may be busy). Nothing was read. Retry in a few minutes, or enter the order manually.`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(timeoutError);
+      }, this.timeoutMs);
+    });
+    expired.catch(() => undefined);
+    this.lastAttempts = [];
+    try {
+      for (let n = 1; ; n++) {
+        const attempt: GeminiAttempt = { n, startedSeconds: at(), seconds: 0, outcome: "answered", error: null, waitSeconds: null, stopReason: null };
+        this.lastAttempts.push(attempt);
+        const request = withRequestSignal(controller.signal, () => client.interactions.create(params, { retries: { strategy: "none" }, signal: controller.signal }));
+        request.catch(() => undefined); // a late failure after the time limit must not become an unhandled rejection
+        try {
+          const result = await Promise.race([request, expired]);
+          attempt.seconds = at() - attempt.startedSeconds;
+          return result;
+        } catch (error) {
+          attempt.seconds = at() - attempt.startedSeconds;
+          if (controller.signal.aborted) {
+            attempt.outcome = "timed_out";
+            attempt.stopReason = "time limit reached; request cancelled";
+            throw timeoutError;
+          }
+          attempt.outcome = "error";
+          attempt.error = describeGeminiError(error, (t) => this.redact(t));
+          const plan = this.retryPlan(attempt.error, n, deadline);
+          if (typeof plan === "string") {
+            attempt.stopReason = plan;
+            throw this.toExtractionError(attempt.error);
+          }
+          attempt.waitSeconds = plan / 1000;
+          await Promise.race([this.sleep(plan), expired]).catch((e) => {
+            attempt.stopReason = "time limit reached while waiting to retry";
+            throw e;
+          });
+        }
       }
-      if (error.status === 429) {
-        return new ExtractionError("Gemini rate limit or quota reached. Wait a minute and retry.");
-      }
-      if (error.status === 400) {
-        return new ExtractionError(`Gemini could not process this request: ${this.redact(error.message).slice(0, 300)}`);
-      }
-      if (error.status >= 500) {
-        return new ExtractionError(`Gemini is temporarily unavailable (${error.status}). Please retry.`);
-      }
-      return new ExtractionError(`Gemini request failed (${error.status}). Please retry.`);
+    } finally {
+      clearTimeout(timer);
     }
-    console.error("gemini extraction error:", this.redact(error instanceof Error ? error.message : String(error)));
+  }
+
+  /** Milliseconds to wait before the next attempt, or the reason there is none. */
+  private retryPlan(d: ProviderErrorDetails, n: number, deadline: number): number | string {
+    const transient = d.kind === "network" || (d.httpStatus !== null && RETRYABLE_HTTP.has(d.httpStatus));
+    if (!transient) return "not a transient error";
+    if (isHardQuota(d)) return "daily or zero quota: retrying cannot succeed";
+    if (n >= this.maxAttempts) return `attempt limit reached (${this.maxAttempts})`;
+    const asked = d.retryAfterSeconds ?? d.retryDelaySeconds;
+    if (asked !== null && asked * 1000 > GEMINI_MAX_PROVIDER_WAIT_MS) return `Google asked to wait ${Math.round(asked)} s, longer than allowed`;
+    const wait = asked !== null ? asked * 1000 : 1000 * 2 ** (n - 1) * (0.75 + this.random() * 0.5);
+    if (this.now() + wait + GEMINI_MIN_ATTEMPT_MS > deadline) return "not enough time left before the time limit";
+    return wait;
+  }
+
+  /**
+   * Maps a failed request to a safe, user-facing message that says whether retrying can help.
+   * Never includes the API key; the provider's own text is shown only for 400 (it names the bad field).
+   */
+  private toExtractionError(d: ProviderErrorDetails): ExtractionError {
+    console.error("gemini extraction error:", JSON.stringify({ httpStatus: d.httpStatus, status: d.status, errorName: d.errorName, causeCodes: d.causeCodes, quota: d.quota, retryAfterSeconds: d.retryAfterSeconds, retryDelaySeconds: d.retryDelaySeconds, message: d.message }));
+    const s = d.httpStatus;
+    if (s === 401 || s === 403) {
+      return new ExtractionError("Gemini rejected the server's credentials. Check GEMINI_API_KEY and the project's API access. Retrying will not help; enter the order manually and ask an administrator.");
+    }
+    if (s === 429) {
+      const wait = d.retryAfterSeconds ?? d.retryDelaySeconds;
+      return new ExtractionError(
+        isHardQuota(d)
+          ? "Gemini quota for this project is used up (daily or zero limit). Check the project's tier and limits in AI Studio; meanwhile enter the order manually."
+          : `Gemini rate limit or quota reached${wait !== null ? ` (Google asked to wait ${Math.round(wait)} s)` : ""}. Nothing was read. Wait a minute and retry, or enter the order manually.`,
+      );
+    }
+    if (s === 400) {
+      return new ExtractionError(`Gemini could not process this request: ${(d.message ?? "invalid request").slice(0, 300)}`);
+    }
+    if (s === 404) {
+      return new ExtractionError(`Gemini model "${this.model}" was not found or is not available to this project (404). Check GEMINI_MODEL; retrying will not help. Enter the order manually meanwhile.`);
+    }
+    if (s !== null && s >= 500) {
+      const busy = s === 503 || d.status === "UNAVAILABLE";
+      return new ExtractionError(
+        busy
+          ? `Gemini is temporarily unavailable (${s}): the model is busy at Google (high demand). Nothing was read. Retry in a few minutes, or enter the order manually.`
+          : `Gemini is temporarily unavailable (${s}). Nothing was read. Retry in a few minutes, or enter the order manually.`,
+      );
+    }
+    if (s !== null) {
+      return new ExtractionError(`Gemini request failed (${s}). Please retry.`);
+    }
     return new ExtractionError("Could not reach Gemini. Check the server's network connection and retry.");
   }
 

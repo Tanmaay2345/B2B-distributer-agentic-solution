@@ -129,7 +129,7 @@ describe("Gemini adapter: API errors", () => {
     [400, /could not process this request/],
   ])("maps HTTP %i to a safe message that never contains the key", async (status, message) => {
     const { client } = fake(new ApiError({ status, message: `request with key ${FAKE_KEY} failed` }));
-    const error = await new GeminiExtractor({ apiKey: FAKE_KEY, client }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
+    const error = await new GeminiExtractor({ apiKey: FAKE_KEY, client, sleep: async () => {} }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
     expect(error).toBeInstanceOf(ExtractionError);
     expect(error.message).toMatch(message);
     expect(error.message).not.toContain(FAKE_KEY);
@@ -138,7 +138,7 @@ describe("Gemini adapter: API errors", () => {
   it("maps network failures to a generic message and redacts the key from logs", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const { client } = fake(new TypeError(`fetch failed for ${FAKE_KEY}`));
-    const error = await new GeminiExtractor({ apiKey: FAKE_KEY, client }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
+    const error = await new GeminiExtractor({ apiKey: FAKE_KEY, client, sleep: async () => {} }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
     expect(error.message).toMatch(/Could not reach Gemini/);
     expect(JSON.stringify(log.mock.calls)).not.toContain(FAKE_KEY);
     log.mockRestore();
@@ -171,5 +171,35 @@ describe("Gemini response schema", () => {
       }
     };
     walk(GEMINI_RESPONSE_SCHEMA);
+  });
+});
+
+describe("Gemini adapter: unusable answers fail safely (never guessed)", () => {
+  it.each([
+    ["invalid JSON", { status: "completed", output_text: "{not json" }, /not valid JSON/],
+    ["a schema mismatch", { status: "completed", output_text: JSON.stringify({ is_sales_document: true, retailer_groups: "Sharma" }) }, /did not match the expected structure/],
+    ["an incomplete answer", { status: "incomplete" }, /stopped before finishing/],
+    ["an empty answer", { status: "completed", output_text: "" }, /returned no result/],
+    ["an unexpected status", { status: "failed" }, /did not complete the extraction/],
+  ])("rejects %s as a retryable extraction failure", async (_name, result, message) => {
+    const { client } = fake(result);
+    const error = await new GeminiExtractor({ apiKey: FAKE_KEY, client, sleep: async () => {} }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
+    expect(error).toBeInstanceOf(ExtractionError);
+    expect(error.message).toMatch(message);
+  });
+
+  it("gives up after the time limit instead of leaving the document stuck", async () => {
+    const client: GeminiClient = { interactions: { create: () => new Promise(() => {}) } }; // never answers
+    const started = Date.now();
+    const error = await new GeminiExtractor({ apiKey: FAKE_KEY, client, timeoutMs: 30 }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
+    expect(error).toBeInstanceOf(ExtractionError);
+    expect(error.message).toMatch(/did not answer within/);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("the default time limit stays below the 5-minute stuck-reading limit", async () => {
+    const { GEMINI_TIMEOUT_MS } = await import("./gemini");
+    const { EXTRACTION_STALE_MS } = await import("@/domain/batch");
+    expect(GEMINI_TIMEOUT_MS).toBeLessThan(EXTRACTION_STALE_MS);
   });
 });

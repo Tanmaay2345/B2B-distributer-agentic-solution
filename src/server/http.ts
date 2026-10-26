@@ -10,6 +10,7 @@ import { ServiceError, type ServiceErrorCode } from "./service";
  */
 const STATUS: Record<ServiceErrorCode, number> = {
   UNAUTHENTICATED: 401,
+  FORBIDDEN: 403,
   NOT_FOUND: 404,
   EMPTY_FILE: 400,
   UNSUPPORTED_TYPE: 415,
@@ -26,6 +27,8 @@ const STATUS: Record<ServiceErrorCode, number> = {
   INVALID_STATE: 409,
   STALE_REVISION: 409,
   STALE_PROPOSAL: 409,
+  CLARIFICATION_CLOSED: 409,
+  STALE_CLARIFICATION: 409,
   PROPOSAL_CLOSED: 409,
   REVERT_NOT_POSSIBLE: 409,
   BLOCKING_ISSUES: 422,
@@ -34,6 +37,7 @@ const STATUS: Record<ServiceErrorCode, number> = {
   SPEECH_FAILED: 502,
   INTERPRETER_FAILED: 502,
   CONFIRMATION_REQUIRED: 409,
+  PAID_CONFIRMATION_REQUIRED: 409,
   IDEMPOTENCY_KEY_REUSED: 409,
   RATE_LIMITED: 429,
   BAD_REQUEST: 400,
@@ -52,11 +56,11 @@ export async function readForm(request: Request): Promise<FormData> {
  * Refuses oversized uploads from the Content-Length header before the body is read
  * into memory (P-021). Bodies without the header are still checked after parsing.
  */
-export function assertBodySize(request: Request, maxBytes: number): void {
+export function assertBodySize(request: Request, maxBytes: number, message = "The upload is too large."): void {
   const declared = Number(request.headers.get("content-length") ?? "");
   // Multipart framing adds a little overhead on top of the file itself.
   if (Number.isFinite(declared) && declared > maxBytes + 64 * 1024) {
-    throw new ServiceError("FILE_TOO_LARGE", "The upload is too large.");
+    throw new ServiceError("FILE_TOO_LARGE", message);
   }
 }
 
@@ -90,6 +94,21 @@ export function errorResponse(error: unknown): NextResponse {
     return fail("BAD_REQUEST", "Invalid request.", 400, { fieldErrors });
   }
   if (error instanceof SyntaxError) return fail("BAD_REQUEST", "Request body is not valid JSON.", 400);
+  if (error instanceof Error && error.name === "ConfigurationError") {
+    console.error("server configuration error:", error.message); // names settings, never their values
+    return fail("NOT_CONFIGURED", "This server is not fully set up yet (data storage or sign-in). Ask your administrator.", 503);
+  }
+  if (isBackendUnavailable(error)) {
+    console.error("storage backend unavailable", (error as { code?: string }).code ?? (error instanceof Error ? error.name : "unknown"));
+    return fail("STORAGE_UNAVAILABLE", "The database or file storage could not be reached. Please retry in a moment — a retry is not applied twice.", 503);
+  }
   console.error("unhandled API error", error instanceof Error ? error.message : "unknown");
   return fail("INTERNAL", "Something went wrong. Please retry.", 500);
+}
+
+/** Database connection failures (postgres.js / Node) and Supabase Storage errors. */
+const UNAVAILABLE_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "57P01", "57P03", "53300"]);
+function isBackendUnavailable(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return (code !== undefined && UNAVAILABLE_CODES.has(code)) || (error instanceof Error && error.name === "StorageError");
 }

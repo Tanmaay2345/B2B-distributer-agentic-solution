@@ -54,6 +54,7 @@ const ok = (data: unknown): Reply => ({ body: { ok: true, data } });
 
 describe("agent panel", () => {
   it("starts a task and shows the plan before anything is done", async () => {
+    replies["POST /api/commands"] = [ok({ status: "agent_task", transcript: DEFAULT_REQUEST, transcriptionId: null })];
     replies["POST /api/agent/tasks"] = [ok(base({}))];
     const user = userEvent.setup();
     render(<AgentPanel />);
@@ -262,6 +263,7 @@ describe("Phase 2 controls", () => {
       },
     });
     replies["GET /api/agent/tasks"] = [ok({ tasks: [t] })];
+    replies["POST /api/commands"] = [ok({ status: "agent_task", transcript: DEFAULT_REQUEST, transcriptionId: null })];
     replies["POST /api/agent/tasks"] = [ok(t)];
     const user = userEvent.setup();
     render(<AgentPanel />);
@@ -274,5 +276,44 @@ describe("Phase 2 controls", () => {
       "s01.pngFailedNo00Extraction failed",
     ]);
     expect((table.querySelector("a") as HTMLAnchorElement).getAttribute("href")).toBe("/batches/b1");
+  });
+});
+
+describe("agent panel: one box for the agent task and workspace commands (D-046)", () => {
+  it("navigation is done by the page, and no task is started", async () => {
+    replies["POST /api/commands"] = [ok({ status: "navigate", to: "needs_review", transcript: "show documents that need review" })];
+    const onNavigate = vi.fn();
+    const user = userEvent.setup();
+    render(<AgentPanel onNavigate={onNavigate} />);
+    const input = screen.getByLabelText("Ask");
+    await user.clear(input);
+    await user.type(input, "show documents that need review");
+    await user.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith("needs_review"));
+    expect(calls.find((c) => c.url === "/api/commands")!.body).toMatchObject({ text: "show documents that need review" });
+    expect(calls.some((c) => c.url === "/api/agent/tasks" && c.body)).toBe(false);
+    expect(screen.getByText("Showing the documents that need review.")).toBeTruthy();
+  });
+
+  it("a command that needs a document asks for it; nothing is started or guessed", async () => {
+    replies["POST /api/commands"] = [ok({ status: "needs_document", message: "Which document is this about? Open the document first (Documents → choose it), then say it again.", transcript: "change Maggi to 10" })];
+    const user = userEvent.setup();
+    render(<AgentPanel />);
+    const input = screen.getByLabelText("Ask");
+    await user.clear(input);
+    await user.type(input, "change Maggi to 10");
+    await user.click(screen.getByRole("button", { name: "Start" }));
+    expect(await screen.findByText(/Which document is this about/)).toBeTruthy();
+    expect(calls.some((c) => c.url === "/api/agent/tasks" && c.body)).toBe(false);
+  });
+
+  it("a refused command says so and starts nothing", async () => {
+    replies["POST /api/commands"] = [{ status: 429, body: { ok: false, error: { code: "RATE_LIMITED", message: "Too many commands. Wait a minute and try again." } } }];
+    const user = userEvent.setup();
+    render(<AgentPanel />);
+    await user.click(screen.getByRole("button", { name: "Start" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Too many commands");
+    expect(screen.getByRole("alert").textContent).toContain("Nothing was started");
+    expect(calls.some((c) => c.url === "/api/agent/tasks" && c.body)).toBe(false);
   });
 });

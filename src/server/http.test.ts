@@ -44,22 +44,36 @@ describe("request parsing", () => {
 });
 
 describe("authentication guard", () => {
-  it("uses the dev identity in development and accepts dev impersonation headers", () => {
+  it("uses the dev identity in development and accepts dev impersonation headers", async () => {
     vi.stubEnv("NODE_ENV", "development");
     vi.stubEnv("AUTH_MODE", "");
-    expect(getActor(req())).toEqual(DEV_ACTOR);
-    expect(getActor(req({ "x-dev-user-id": "u2", "x-dev-org-id": "org-b" }))).toEqual({ userId: "u2", orgId: "org-b" });
+    expect(await getActor(req())).toEqual(DEV_ACTOR);
+    expect(await getActor(req({ "x-dev-user-id": "u2", "x-dev-org-id": "org-b" }))).toEqual({ userId: "u2", orgId: "org-b" });
   });
 
-  it("fails closed in production when no auth provider is configured", () => {
+  it("fails closed in production when no auth provider is configured", async () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("AUTH_MODE", "");
-    expect(() => getActor(req())).toThrow(ServiceError);
-    expect(() => getActor(req({ "x-dev-org-id": "org-a" }))).toThrow(/Sign-in is required/);
+    await expect(getActor(req())).rejects.toThrow(ServiceError);
+    await expect(getActor(req({ "x-dev-org-id": "org-a" }))).rejects.toThrow(/Sign-in is required/);
   });
 
-  it("rejects malformed identity headers", () => {
+  it("rejects malformed identity headers", async () => {
     vi.stubEnv("AUTH_MODE", "dev");
-    expect(() => getActor(req({ "x-dev-org-id": "org-a'; DROP TABLE" }))).toThrow(/Invalid/);
+    await expect(getActor(req({ "x-dev-org-id": "org-a'; DROP TABLE" }))).rejects.toThrow(/Invalid/);
   });
 });
+
+describe("misconfigured server", () => {
+  it("answers 503 NOT_CONFIGURED without revealing which settings are missing", async () => {
+    const { ConfigurationError } = await import("./container");
+    const res = await handle(async () => {
+      throw new ConfigurationError("PERSISTENCE=supabase needs DATABASE_URL on the server.");
+    });
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body.error.code).toBe("NOT_CONFIGURED");
+    expect(JSON.stringify(body)).not.toContain("DATABASE_URL");
+  });
+});
+

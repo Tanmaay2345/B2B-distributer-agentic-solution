@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { ActionSchema, planAction, type Action, type DataAction, type Proposal, type Transcription } from "@/domain/actions";
+import { ActionSchema, describeAction, planAction, withChosenTarget, type Action, type Clarification, type DataAction, type Proposal, type Transcription } from "@/domain/actions";
 import {
   BatchError,
   applyEdit,
@@ -15,10 +15,13 @@ import {
   startManualReview,
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
+import { suggestByVariant } from "@/domain/spoken-variants";
+import { NOT_SAVED } from "./voice/codemix";
 import type { ProposedAction } from "@/domain/orders";
 import { validateReview } from "@/domain/validation";
 import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
 import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft } from "@/domain/types";
+import { MAX_IMAGE_BYTES, MAX_PDF_BYTES, tooLargeMessage } from "@/domain/upload";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { ExtractionError, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor } from "./ports";
 import {
@@ -33,12 +36,14 @@ import {
   wavDurationSeconds,
   type CommandInterpreter,
   type CommandQuery,
+  type NavigationTarget,
   type SpeechLanguage,
   type SpeechToText,
 } from "./voice/ports";
 
 export type ServiceErrorCode =
   | "UNAUTHENTICATED"
+  | "FORBIDDEN"
   | "NOT_FOUND"
   | "EMPTY_FILE"
   | "UNSUPPORTED_TYPE"
@@ -49,6 +54,8 @@ export type ServiceErrorCode =
   | "VALIDATION_FAILED"
   | "PROPOSAL_CLOSED"
   | "STALE_PROPOSAL"
+  | "CLARIFICATION_CLOSED"
+  | "STALE_CLARIFICATION"
   | "REVERT_NOT_POSSIBLE"
   | "UNSUPPORTED_AUDIO"
   | "AUDIO_TOO_LONG"
@@ -59,6 +66,8 @@ export type ServiceErrorCode =
   | "SPEECH_FAILED"
   | "INTERPRETER_FAILED"
   | "CONFIRMATION_REQUIRED"
+  /** Reading a document would call a paid external service and the employee has not confirmed that. */
+  | "PAID_CONFIRMATION_REQUIRED"
   | "IDEMPOTENCY_KEY_REUSED"
   | "RATE_LIMITED"
   | "BAD_REQUEST"
@@ -70,11 +79,12 @@ export class ServiceError extends Error {
   }
 }
 
-/** Claude's image input limit is 5 MB per image; PDFs may be larger. */
-export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-export const MAX_PDF_BYTES = 20 * 1024 * 1024;
+/** Upload limits live in the shared domain module so the browser checks the same values. */
+export { MAX_IMAGE_BYTES, MAX_PDF_BYTES };
 /** Proposals not confirmed within this time expire and must be previewed again. */
 export const PROPOSAL_TTL_MS = 15 * 60 * 1000;
+/** How long a clarification question can be answered (same window as a proposal). */
+export const CLARIFICATION_TTL_MS = PROPOSAL_TTL_MS;
 /** Proposals and transcriptions older than this are deleted (audit events are kept). */
 export const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /** Default per-user limit for voice transcription and command interpretation (cost control). */
@@ -143,8 +153,13 @@ export type ActionOutcome =
       candidates: { id: string; label: string }[];
       message: string;
       transcript: string | null;
-      /** The understood action (names only), so a picked candidate can be previewed by id. */
-      action?: Action;
+      /** What was understood, in plain words (OPEN-Q44). */
+      understood: string;
+      /** The understood action, for display only; the server keeps its own copy. */
+      action: DataAction;
+      /** Answer with POST …/clarifications/:id/resolve { candidateId }. Null when there is nothing to choose from (not found). */
+      clarificationId: string | null;
+      expiresAt: string | null;
     }
   | { status: "unsupported"; reason: string; transcript: string | null }
   /** Read-only answer to a question ("what needs review?"); nothing was changed. */
@@ -159,7 +174,11 @@ export type ActionOutcome =
    * "Approve this order": nothing is approved. The employee must approve through the
    * normal approval step (POST /confirm with `proposed.revision`), after reading this.
    */
-  | { status: "approval_requested"; proposed: ProposedAction; blocking: Issue[]; message: string; transcript: string | null };
+  | { status: "approval_requested"; proposed: ProposedAction; blocking: Issue[]; message: string; transcript: string | null }
+  /** Go to a screen (no data read or changed); the page navigates. */
+  | { status: "navigate"; to: NavigationTarget; transcript: string | null }
+  /** "Read this document" for a document that is not read yet: reading is OFFERED; the employee starts it (D-045). */
+  | { status: "read_offered"; batchId: string; documentName: string; transcript: string | null };
 
 /** Command input: typed text or a transcription, plus what the employee has selected on screen. */
 export interface TranscribeInput {
@@ -169,6 +188,25 @@ export interface TranscribeInput {
   /** Optional open document: its retailer/product names are sent as recognition hints. */
   batchId?: string;
 }
+
+/** A command from Upload, Documents or a document not yet in review (D-046). */
+export interface WorkspaceCommandInput {
+  text?: string;
+  transcriptionId?: string;
+  requestId?: string;
+  /** The document on screen, if any; with `focusedRowId` when it is in review. */
+  context?: { batchId?: string; focusedRowId?: string };
+}
+
+/** Everything the per-document flow can answer, plus workspace-only outcomes. None of these changed data. */
+export type WorkspaceOutcome =
+  | ActionOutcome
+  /** The agent's multi-document task: the page starts it through the agent (same words / transcription). */
+  | { status: "agent_task"; transcript: string; transcriptionId: string | null }
+  /** The command needs a document as its target and none is open: the employee must choose one (nothing guessed). */
+  | { status: "needs_document"; message: string; transcript: string }
+  /** A plain answer about the current document's state; nothing to do. */
+  | { status: "info"; message: string; transcript: string };
 
 export interface CommandInput {
   text?: string;
@@ -206,14 +244,21 @@ export type EditResult = { status: "applied"; batch: Batch; replayed: boolean } 
 
 const SYSTEM_USER = "system";
 
-/** Spoken/typed changes of a number need the employee to confirm that exact number (D-033). */
+/**
+ * Spoken/typed changes of a number need the employee to confirm that exact number (D-033).
+ * A spoken number is never prefilled: it must be typed (D-052); a typed command's number may be,
+ * unless the interpreter had a doubt. The quantity of an added line is checked the same way.
+ */
 function valueCheckOf(batch: Batch, ops: { op: string }[], via: ChangeVia, doubtful: boolean): Proposal["valueCheck"] {
   if (via !== "voice" && via !== "text_command") return null;
-  const op = ops[0] as { op: string; rowId?: string; field?: string; status?: string; value?: string | null };
-  if (ops.length !== 1 || op.op !== "set_row_field" || (op.field !== "quantity" && op.field !== "rate") || op.status !== "present" || !op.value) return null;
+  const mustRetype = via === "voice" || doubtful;
+  const op = ops[0] as { op: string; rowId?: string; field?: string; status?: string; value?: string | null; values?: { quantity: string } };
+  if (ops.length !== 1) return null;
+  if (op.op === "add_row" && op.values) return { field: "quantity", value: op.values.quantity, before: null, mustRetype };
+  if (op.op !== "set_row_field" || (op.field !== "quantity" && op.field !== "rate") || op.status !== "present" || !op.value) return null;
   const row = batch.review?.rows.find((r) => r.id === op.rowId);
   const current = row?.[op.field as "quantity" | "rate"];
-  return { field: op.field, value: op.value, before: current?.value === null || current?.value === undefined ? null : String(current.value), mustRetype: doubtful };
+  return { field: op.field, value: op.value, before: current?.value === null || current?.value === undefined ? null : String(current.value), mustRetype };
 }
 const orgOf = (b: { orgId?: string }) => b.orgId ?? LEGACY_ORG_ID;
 
@@ -243,6 +288,21 @@ export class BatchService {
         await this.requireBatch(actor, batchId);
         return this.runExtraction(batchId);
       },
+      /**
+       * The employee's "Read document" (D-045): checks access and the paid-reader confirmation,
+       * then claims the document (uploaded / failed / stuck → extracting) before answering, so a
+       * second click is refused (INVALID_STATE) instead of starting a second read. `finish` does
+       * the reading itself and is run after the answer has been sent.
+       */
+      startReading: async (batchId: string, opts: { allowPaid?: boolean } = {}) => {
+        await this.requireBatch(actor, batchId);
+        const info = this.extractionInfo();
+        if (info.external && opts.allowPaid !== true) {
+          throw new ServiceError("PAID_CONFIRMATION_REQUIRED", `Reading this document sends it to a paid external service (${info.provider}). Confirm before it is read.`, { provider: info.provider });
+        }
+        const started = await this.claimExtraction(batchId);
+        return { batch: started, finish: () => this.finishExtraction(started) };
+      },
       startManualEntry: (batchId: string) => this.startManualEntry(actor, batchId),
       edit: (batchId: string, op: ReviewOp, expectedRevision: number, requestId?: string) => this.edit(actor, batchId, op, expectedRevision, requestId),
       submitEdit: (batchId: string, op: ReviewOp, expectedRevision: number, requestId?: string) => this.submitEdit(actor, batchId, op, expectedRevision, requestId),
@@ -262,9 +322,13 @@ export class BatchService {
       confirmProposal: (batchId: string, proposalId: string, opts: { confirmedValue?: string } = {}) => this.confirmProposal(actor, batchId, proposalId, opts),
       correctProposal: (batchId: string, proposalId: string, value: string) => this.correctProposal(actor, batchId, proposalId, value),
       rejectProposal: (batchId: string, proposalId: string) => this.rejectProposal(actor, batchId, proposalId),
+      resolveClarification: (batchId: string, clarificationId: string, candidateId: string) => this.resolveClarification(actor, batchId, clarificationId, candidateId),
+      cancelClarification: (batchId: string, clarificationId: string) => this.cancelClarification(actor, batchId, clarificationId),
+      openProposals: (batchId: string) => this.openProposals(actor, batchId),
       proposeRevert: (batchId: string, eventId: string) => this.previewAction(actor, batchId, { action: "revert_change", audit_event_id: eventId }, "manual", {}),
       transcribe: (input: TranscribeInput) => this.transcribe(actor, input),
       interpretCommand: (batchId: string, input: CommandInput) => this.interpretCommand(actor, batchId, input),
+      interpretWorkspaceCommand: (input: WorkspaceCommandInput) => this.interpretWorkspaceCommand(actor, input),
     };
   }
 
@@ -278,10 +342,7 @@ export class BatchService {
     if (!mimeType) throw new ServiceError("UNSUPPORTED_TYPE", "Only JPEG, PNG, WEBP photos and PDF scans are supported.");
     const limit = mimeType === "application/pdf" ? MAX_PDF_BYTES : MAX_IMAGE_BYTES;
     if (bytes.length > limit) {
-      throw new ServiceError(
-        "FILE_TOO_LARGE",
-        `The file is ${(bytes.length / 1024 / 1024).toFixed(1)} MB; the limit is ${limit / 1024 / 1024} MB for this file type. Retake the photo at lower resolution or scan as PDF.`,
-      );
+      throw new ServiceError("FILE_TOO_LARGE", tooLargeMessage(bytes.length, mimeType === "application/pdf" ? "PDF" : "photo"));
     }
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const existing = await this.deps.repo.findActiveBySha256(sha256, actor.orgId);
@@ -311,8 +372,19 @@ export class BatchService {
 
   /** Runs extraction to completion. Internal/background: callers must have checked access. */
   async runExtraction(batchId: string): Promise<Batch> {
+    return this.finishExtraction(await this.claimExtraction(batchId));
+  }
+
+  /** Marks the document as being read (uploaded / failed / stuck → extracting); refused (INVALID_STATE) otherwise. */
+  private claimExtraction(batchId: string): Promise<Batch> {
     const system = { userId: SYSTEM_USER, via: "system" as const };
-    const started = await this.mutate(null, batchId, (b) => startExtraction(b, this.now()), system);
+    return this.mutate(null, batchId, (b) => startExtraction(b, this.now()), system);
+  }
+
+  /** Reads a claimed document and stores the validated result (or the failure). */
+  private async finishExtraction(started: Batch): Promise<Batch> {
+    const batchId = started.id;
+    const system = { userId: SYSTEM_USER, via: "system" as const };
     const { extractor } = this.deps;
     let outcome: (b: Batch) => Batch;
     let record: ExtractionRecord | undefined;
@@ -411,7 +483,8 @@ export class BatchService {
       if (requestId) {
         const existing = await this.deps.repo.findProposalByRequestId(batchId, requestId);
         if (existing) {
-          if (existing.requestFingerprint !== fp) throw this.keyReused();
+          // A request id belongs to the user who used it first (another user's key is never replayed).
+          if (existing.requestFingerprint !== fp || existing.createdBy !== actor.userId) throw this.keyReused();
           return { status: "proposal_created", proposal: existing };
         }
       }
@@ -422,7 +495,7 @@ export class BatchService {
     if (requestId) {
       const prior = await this.deps.repo.findAuditEventByRequestId(batchId, requestId);
       if (prior) {
-        if ((prior.requestFingerprint ?? fp) !== fp) throw this.keyReused();
+        if ((prior.requestFingerprint ?? fp) !== fp || prior.actor.userId !== actor.userId) throw this.keyReused();
         return { status: "applied", batch, replayed: true };
       }
     }
@@ -430,7 +503,18 @@ export class BatchService {
     return { status: "applied", batch: next, replayed: false };
   }
 
-  private keyReused() {
+  /**
+   * A new proposal is refused only when a racing request with the same requestId stored
+   * its own first (unique per document and key): answer with that one.
+   */
+  private async proposalStoredByRace(batchId: string, requestId: string | null, userId: string): Promise<Proposal> {
+    const stored = requestId ? await this.deps.repo.findProposalByRequestId(batchId, requestId) : null;
+    if (!stored) throw new ServiceError("CONFLICT", "The proposed change could not be saved. Please try again.");
+    if (stored.createdBy !== userId) throw this.keyReused();
+    return stored;
+  }
+
+    private keyReused() {
     return new ServiceError("IDEMPOTENCY_KEY_REUSED", "This requestId was already used for a different request. Use a new requestId.");
   }
 
@@ -475,7 +559,9 @@ export class BatchService {
       decidedAt: null,
       decidedBy: null,
     };
-    await this.deps.repo.saveProposal(proposal, undefined, [this.proposalEvent(batch, actor.userId, proposal, "proposal_created")]);
+    if (!(await this.deps.repo.saveProposal(proposal, undefined, [this.proposalEvent(batch, actor.userId, proposal, "proposal_created")]))) {
+      return this.proposalStoredByRace(batch.id, requestId, actor.userId);
+    }
     return proposal;
   }
 
@@ -489,22 +575,62 @@ export class BatchService {
     batchId: string,
     rawAction: unknown,
     via: ChangeVia,
-    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; corrected?: boolean },
+    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; corrected?: boolean; batch?: Batch },
   ): Promise<ActionOutcome> {
     const parsed = ActionSchema.safeParse(rawAction);
     if (!parsed.success) {
       throw new ServiceError("VALIDATION_FAILED", "This change is not permitted or is incomplete.", { fieldErrors: fieldErrorsOf(parsed.error) });
     }
-    const batch = await this.requireBatch(actor, batchId);
+    // The caller may pass the batch it has just loaded for this actor: one load per operation (OPEN-Q54).
+    const batch = extra.batch?.id === batchId ? extra.batch : await this.requireBatch(actor, batchId);
     if (batch.status !== "in_review" || !batch.review) {
       throw new ServiceError("INVALID_STATE", `Changes are only possible while the document is in review (it is "${batch.status}").`);
     }
     const action = parsed.data;
+    if (extra.requestId) {
+      // A retried request (same key) returns the proposal it already made instead of a second one.
+      const existing = await this.deps.repo.findProposalByRequestId(batchId, extra.requestId);
+      if (existing) {
+        // Same fingerprint as stored below: a command's (text + selected line), else the action's (P-052).
+        if (existing.createdBy !== actor.userId || existing.requestFingerprint !== (extra.requestFingerprint ?? fingerprint(action))) throw this.keyReused();
+        return { status: "proposal_created", proposal: existing };
+      }
+    }
     const plan = action.action === "revert_change" ? await this.planRevert(batch, action.audit_event_id) : planAction(batch.review, action as DataAction, via, this.newId);
     const transcript = extra.transcript ?? null;
     if (plan.kind === "invalid") throw new ServiceError("VALIDATION_FAILED", plan.message, { fieldErrors: plan.fieldErrors });
     if (plan.kind === "clarification_required") {
-      return { status: "clarification_required", slot: plan.slot, query: plan.query, reason: plan.reason, candidates: plan.candidates, message: plan.message, transcript, action };
+      const dataAction = action as DataAction;
+      // A part of the command that was not saved (D-051) stays visible while the person is asked, and after they answer.
+      const message = [plan.message, ...(extra.notes ?? []).filter((n) => n.startsWith(NOT_SAVED))].join("\n");
+      const base = { status: "clarification_required" as const, slot: plan.slot, query: plan.query, reason: plan.reason, candidates: plan.candidates, message, transcript, understood: describeAction(dataAction, batch.review), action: dataAction };
+      // Nothing to choose from (not found): the employee has to rephrase; no context is kept.
+      // Choices are kept for ambiguous names and for suggestions from a known misheard spelling (D-051).
+      if ((plan.reason !== "ambiguous" && !plan.suggested) || plan.candidates.length === 0) return { ...base, clarificationId: null, expiresAt: null };
+      const now = this.now();
+      const clarification: Clarification = {
+        id: this.newId(),
+        orgId: orgOf(batch),
+        batchId,
+        createdBy: actor.userId,
+        createdAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + CLARIFICATION_TTL_MS).toISOString(),
+        via,
+        status: "pending",
+        baseRevision: batch.revision,
+        action: dataAction,
+        slot: plan.slot,
+        query: plan.query,
+        candidates: plan.candidates,
+        message,
+        understood: base.understood,
+        transcript,
+        transcriptionId: extra.transcriptionId ?? null,
+        resolution: null,
+        decidedAt: null,
+      };
+      await this.deps.repo.saveClarification(clarification, undefined, [this.clarificationEvent(batch, actor.userId, clarification, "clarification_requested")]);
+      return { ...base, clarificationId: clarification.id, expiresAt: clarification.expiresAt };
     }
     const now = this.now();
     const proposal: Proposal = {
@@ -521,7 +647,8 @@ export class BatchService {
       ops: plan.ops,
       preview: plan.preview,
       requiresConfirmation: plan.requiresConfirmation || action.action === "revert_change",
-      valueCheck: valueCheckOf(batch, plan.ops, via, Boolean(extra.notes?.length) && !extra.corrected),
+      // A number the employee typed as a correction is theirs: it is not asked for again.
+      valueCheck: extra.corrected ? valueCheckOf(batch, plan.ops, "text_command", false) : valueCheckOf(batch, plan.ops, via, Boolean(extra.notes?.length)),
       // Interpreter notes (e.g. a possibly misheard number) come first so the employee reads them before confirming.
       reasons: [...(extra.notes ?? []), ...(action.action === "revert_change" ? [...plan.reasons, "Reverting restores an earlier value."] : plan.reasons)],
       transcriptionId: extra.transcriptionId ?? null,
@@ -532,7 +659,9 @@ export class BatchService {
       decidedAt: null,
       decidedBy: null,
     };
-    await this.deps.repo.saveProposal(proposal, undefined, [this.proposalEvent(batch, actor.userId, proposal, "proposal_created")]);
+    if (!(await this.deps.repo.saveProposal(proposal, undefined, [this.proposalEvent(batch, actor.userId, proposal, "proposal_created")]))) {
+      return { status: "proposal_created", proposal: await this.proposalStoredByRace(batchId, extra.requestId ?? null, actor.userId) };
+    }
     await this.housekeeping();
     return { status: "proposal_created", proposal };
   }
@@ -544,7 +673,7 @@ export class BatchService {
   async confirmProposal(actor: Actor, batchId: string, proposalId: string, opts: { confirmedValue?: string } = {}): Promise<ProposalDecision> {
     const batch = await this.requireBatch(actor, batchId);
     const proposal = await this.requireProposal(actor, batchId, proposalId);
-    if (proposal.status === "applied") return { status: "applied", alreadyDecided: true, proposal, view: await this.view(actor, batchId) };
+    if (proposal.status === "applied") return { status: "applied", alreadyDecided: true, proposal, view: await this.viewOf(batch) };
     await this.assertOpen(proposal, batch);
     const check = proposal.valueCheck;
     if (check) {
@@ -583,7 +712,7 @@ export class BatchService {
       if (latest && latest.status !== "pending") throw new ServiceError("PROPOSAL_CLOSED", `This proposed change is already ${latest.status}; it was not applied.`);
       throw new ServiceError("CONFLICT", "The document changed while this change was being applied. Preview it again.");
     }
-    return { status: "applied", alreadyDecided: false, proposal: decided, view: await this.view(actor, batchId) };
+    return { status: "applied", alreadyDecided: false, proposal: decided, view: await this.viewOf(next) };
   }
 
   /**
@@ -598,15 +727,19 @@ export class BatchService {
     await this.assertOpen(old, batch);
     const check = old.valueCheck;
     const op = old.ops[0];
-    if (!check || !op || op.op !== "set_row_field") {
+    if (!check || !op || (op.op !== "set_row_field" && !(op.op === "add_row" && op.values && op.groupId))) {
       throw new ServiceError("VALIDATION_FAILED", "Only a spoken or typed quantity or rate change can be corrected here.");
     }
     const corrected = value.trim();
     if (Number(corrected) === Number(check.value)) throw new ServiceError("VALIDATION_FAILED", `The ${check.field} is already ${check.value}.`, { fieldErrors: { value: "Unchanged" } });
+    const action: DataAction =
+      op.op === "add_row"
+        ? { action: "add_order_line", retailer: { id: op.groupId! }, product_name: op.values!.productName, quantity: corrected, unit: op.values!.unit }
+        : { action: "update_order_line", product: { id: op.rowId }, field: check.field === "quantity" ? "quantity" : "selling_rate", new_value: corrected, new_status: "present" };
     const outcome = await this.previewAction(
       actor,
       batchId,
-      { action: "update_order_line", product: { id: op.rowId }, field: check.field === "quantity" ? "quantity" : "selling_rate", new_value: corrected, new_status: "present" },
+      action,
       old.via,
       { transcript: old.transcript, transcriptionId: old.transcriptionId, notes: [`You corrected the ${check.field} from ${check.value} to ${corrected}.`], corrected: true },
     );
@@ -623,18 +756,119 @@ export class BatchService {
   }
 
   async rejectProposal(actor: Actor, batchId: string, proposalId: string): Promise<ProposalDecision> {
-    await this.requireBatch(actor, batchId);
+    // Loaded once: rejecting does not change the document, so the same batch serves the event and the view.
+    const batch = await this.requireBatch(actor, batchId);
     const proposal = await this.requireProposal(actor, batchId, proposalId);
-    if (proposal.status === "rejected") return { status: "rejected", alreadyDecided: true, proposal, view: await this.view(actor, batchId) };
+    if (proposal.status === "rejected") return { status: "rejected", alreadyDecided: true, proposal, view: await this.viewOf(batch) };
     if (proposal.status !== "pending") throw new ServiceError("PROPOSAL_CLOSED", `This proposed change is already ${proposal.status}.`);
     const decided: Proposal = { ...proposal, status: "rejected", decidedAt: this.now().toISOString(), decidedBy: actor.userId };
-    const batch = await this.requireBatch(actor, batchId);
     if (!(await this.deps.repo.saveProposal(decided, "pending", [this.proposalEvent(batch, actor.userId, decided, "proposal_rejected")]))) {
       const latest = await this.deps.repo.getProposal(proposalId);
       if (latest?.status === "rejected") return { status: "rejected", alreadyDecided: true, proposal: latest, view: await this.view(actor, batchId) };
       throw new ServiceError("PROPOSAL_CLOSED", `This proposed change is already ${latest?.status ?? "decided"}; it cannot be rejected.`);
     }
-    return { status: "rejected", alreadyDecided: false, proposal: decided, view: await this.view(actor, batchId) };
+    return { status: "rejected", alreadyDecided: false, proposal: decided, view: await this.viewOf(batch) };
+  }
+
+
+  // -------------------------------------------------------------------------
+  // Clarifications (OPEN-Q44)
+
+  /**
+   * Answers a clarification by choosing one of its candidates. The kept action is
+   * re-planned with that target against the current document, giving a proposal
+   * (which still needs confirmation) or a follow-up clarification. Refused when the
+   * question expired, was cancelled or answered differently, or the document changed.
+   * A retried identical answer returns the same result without creating anything new.
+   */
+  async resolveClarification(actor: Actor, batchId: string, clarificationId: string, candidateId: string): Promise<ActionOutcome> {
+    const batch = await this.requireBatch(actor, batchId);
+    const c = await this.requireClarification(actor, batchId, clarificationId);
+    if (c.status === "resolved") return this.replayClarification(c, candidateId);
+    if (c.status !== "pending") throw new ServiceError("CLARIFICATION_CLOSED", `This question was ${c.status}. Type the instruction again.`);
+    if (!c.candidates.some((x) => x.id === candidateId)) {
+      throw new ServiceError("VALIDATION_FAILED", "Choose one of the offered options.", { fieldErrors: { candidateId: "Not one of the offered options" } });
+    }
+    const at = this.now().toISOString();
+    if (this.now().getTime() > Date.parse(c.expiresAt)) {
+      const expired: Clarification = { ...c, status: "expired", decidedAt: at };
+      await this.deps.repo.saveClarification(expired, "pending", [this.clarificationEvent(batch, SYSTEM_USER, expired, "clarification_expired")]);
+      throw new ServiceError("CLARIFICATION_CLOSED", "This question expired. Type the instruction again.");
+    }
+    if (batch.revision !== c.baseRevision || batch.status !== "in_review") {
+      const superseded: Clarification = { ...c, status: "superseded", decidedAt: at };
+      await this.deps.repo.saveClarification(superseded, "pending", [this.clarificationEvent(batch, SYSTEM_USER, superseded, "clarification_superseded")]);
+      throw new ServiceError("STALE_CLARIFICATION", "The document changed after this question was asked. Type the instruction again.");
+    }
+    // Claim the answer first, so concurrent answers cannot both create proposals.
+    const claimed: Clarification = { ...c, status: "resolved", decidedAt: at, resolution: { candidateId, proposalId: null, clarificationId: null } };
+    if (!(await this.deps.repo.saveClarification(claimed, "pending", [this.clarificationEvent(batch, actor.userId, claimed, "clarification_answered")]))) {
+      const latest = await this.deps.repo.getClarification(clarificationId);
+      if (latest?.status === "resolved") return this.replayClarification(latest, candidateId);
+      throw new ServiceError("CLARIFICATION_CLOSED", `This question was ${latest?.status ?? "closed"}. Type the instruction again.`);
+    }
+    // A line chosen from a misheard-spelling suggestion (D-051) keeps the doubt: the number must be typed again.
+    const chosen = c.candidates.find((x) => x.id === candidateId)!;
+    const suggested = c.slot === "product" && suggestByVariant(c.query, [{ id: chosen.id, name: chosen.label }]).length > 0;
+    const carried = c.message.split("\n").filter((l) => l.startsWith(NOT_SAVED));
+    const all = [...(suggested ? [`You chose "${chosen.label}" for the heard "${c.query}". Check the number before applying.`] : []), ...carried];
+    const notes = all.length ? all : undefined;
+    const outcome = await this.previewAction(actor, batchId, withChosenTarget(c.action, c.slot, candidateId), c.via, { transcript: c.transcript, transcriptionId: c.transcriptionId, notes, batch });
+    const resolution = {
+      candidateId,
+      proposalId: outcome.status === "proposal_created" ? outcome.proposal.id : null,
+      clarificationId: outcome.status === "clarification_required" ? outcome.clarificationId : null,
+    };
+    await this.deps.repo.saveClarification({ ...claimed, resolution }, "resolved");
+    return outcome;
+  }
+
+  /** Cancels an open clarification; repeating it is an idempotent success. Nothing else changes. */
+  async cancelClarification(actor: Actor, batchId: string, clarificationId: string): Promise<{ status: "cancelled"; alreadyCancelled: boolean }> {
+    const batch = await this.requireBatch(actor, batchId);
+    const c = await this.requireClarification(actor, batchId, clarificationId);
+    if (c.status === "cancelled") return { status: "cancelled", alreadyCancelled: true };
+    if (c.status !== "pending") throw new ServiceError("CLARIFICATION_CLOSED", `This question was already ${c.status}.`);
+    const cancelled: Clarification = { ...c, status: "cancelled", decidedAt: this.now().toISOString() };
+    if (!(await this.deps.repo.saveClarification(cancelled, "pending", [this.clarificationEvent(batch, actor.userId, cancelled, "clarification_cancelled")]))) {
+      const latest = await this.deps.repo.getClarification(clarificationId);
+      if (latest?.status === "cancelled") return { status: "cancelled", alreadyCancelled: true };
+      throw new ServiceError("CLARIFICATION_CLOSED", `This question was already ${latest?.status ?? "closed"}.`);
+    }
+    return { status: "cancelled", alreadyCancelled: false };
+  }
+
+  /** Returns what an earlier identical answer produced; a different answer is refused. */
+  private async replayClarification(c: Clarification, candidateId: string): Promise<ActionOutcome> {
+    const r = c.resolution;
+    if (!r || r.candidateId !== candidateId) throw new ServiceError("CLARIFICATION_CLOSED", "This question was already answered. Type the instruction again to change it.");
+    if (r.proposalId) {
+      const proposal = await this.deps.repo.getProposal(r.proposalId);
+      if (proposal) return { status: "proposal_created", proposal };
+    }
+    if (r.clarificationId) {
+      const next = await this.deps.repo.getClarification(r.clarificationId);
+      if (next) {
+        return {
+          status: "clarification_required", slot: next.slot, query: next.query, reason: "ambiguous", candidates: next.candidates, message: next.message,
+          transcript: next.transcript, understood: next.understood, action: next.action, clarificationId: next.id, expiresAt: next.expiresAt,
+        };
+      }
+    }
+    throw new ServiceError("CLARIFICATION_CLOSED", "This question was already answered. Type the instruction again.");
+  }
+
+  private async requireClarification(actor: Actor, batchId: string, clarificationId: string): Promise<Clarification> {
+    const c = await this.deps.repo.getClarification(clarificationId);
+    if (!c || c.batchId !== batchId || c.orgId !== actor.orgId) throw new ServiceError("NOT_FOUND", "Question not found.");
+    if (c.createdBy !== actor.userId) throw new ServiceError("FORBIDDEN", "Only the person who gave this instruction can answer this question.");
+    return c;
+  }
+
+  private clarificationEvent(batch: Batch, userId: string, c: Clarification, action: string): AuditEvent {
+    return this.event(batch, { userId, via: userId === SYSTEM_USER ? "system" : c.via }, action, `${action.replace("_", " ")}: ${c.understood} (${c.message})`, {
+      after: { clarificationId: c.id, status: c.status, slot: c.slot, candidateId: c.resolution?.candidateId ?? null, transcript: c.transcript },
+    });
   }
 
   /** Plans restoring the value recorded before an audited field change (rollback strategy). */
@@ -683,7 +917,7 @@ export class BatchService {
     if (input.requestId) {
       const existing = await this.deps.repo.findTranscriptionByRequestId(actor.orgId, input.requestId);
       if (existing) {
-        if (existing.audioSha256 !== audioSha256) throw this.keyReused();
+        if (existing.audioSha256 !== audioSha256 || existing.createdBy !== actor.userId) throw this.keyReused();
         return existing; // retried upload: no second (billable) transcription
       }
       // Concurrent retries share one provider call (P-021).
@@ -691,7 +925,7 @@ export class BatchService {
       const inflight = this.inflightTranscriptions.get(key);
       if (inflight) {
         const t = await inflight;
-        if (t.audioSha256 !== audioSha256) throw this.keyReused();
+        if (t.audioSha256 !== audioSha256 || t.createdBy !== actor.userId) throw this.keyReused();
         return t;
       }
       const run = this.transcribeOnce(actor, speech, input, audioSha256).finally(() => this.inflightTranscriptions.delete(key));
@@ -713,6 +947,8 @@ export class BatchService {
     if (kind === "audio/wav") {
       const seconds = wavDurationSeconds(input.audio);
       if (seconds === null) throw new ServiceError("UNSUPPORTED_AUDIO", "The WAV recording is damaged or not plain PCM audio. Record again.");
+      // A header with no samples would reach (and may be billed by) the provider for nothing.
+      if (seconds === 0) throw new ServiceError("EMPTY_FILE", "The recording contains no sound. Record again, or type the command.");
       if (seconds > MAX_AUDIO_SECONDS) throw new ServiceError("AUDIO_TOO_LONG", `The recording is ${Math.round(seconds)} seconds; keep voice commands under ${MAX_AUDIO_SECONDS} seconds.`);
     }
     const language = (input.language ?? this.deps.defaultLanguage ?? "en-IN") as SpeechLanguage;
@@ -758,21 +994,87 @@ export class BatchService {
    * own last change; "approve" only returns what approval would do. Commands that are
    * not applied (not understood, ambiguous, invalid, blocked) are audited.
    */
-  async interpretCommand(actor: Actor, batchId: string, input: CommandInput): Promise<ActionOutcome> {
-    const interpreter = this.deps.interpreter;
-    if (!interpreter) throw new ServiceError("FEATURE_DISABLED", "Command interpretation is turned off on this installation.");
+  /** The command's words: typed text, or a transcription recorded by this same user (D-037). */
+  private async commandText(actor: Actor, input: { text?: string; transcriptionId?: string }): Promise<{ text: string; via: ChangeVia; transcriptionId: string | null }> {
     let text = input.text?.trim() ?? "";
     let via: ChangeVia = "text_command";
     let transcriptionId: string | null = null;
     if (input.transcriptionId) {
       const t = await this.deps.repo.getTranscription(input.transcriptionId);
       if (!t || t.orgId !== actor.orgId) throw new ServiceError("NOT_FOUND", "Transcription not found.");
+      // Only the person who recorded it can turn it into a change (D-037).
+      if (t.createdBy !== actor.userId) throw new ServiceError("FORBIDDEN", "Only the person who recorded this instruction can use it.");
       text = t.transcript;
       via = "voice";
       transcriptionId = t.id;
     }
     if (!text) throw new ServiceError("VALIDATION_FAILED", "Provide a command text or a transcription.", { fieldErrors: { text: "Required" } });
     if (text.length > 500) throw new ServiceError("VALIDATION_FAILED", "The command is too long.", { fieldErrors: { text: "At most 500 characters" } });
+    return { text, via, transcriptionId };
+  }
+
+  /**
+   * A command given outside a document under review (D-046): Upload, Documents, or a document
+   * that is not read yet. Never changes data itself. A document in review is handed to
+   * `interpretCommand` (same proposals, confirmations and audit). Otherwise: navigation, an
+   * OFFER to read the current document, a hand-off to the agent task, or a request to open the
+   * document first — a command that needs a target never guesses one.
+   */
+  async interpretWorkspaceCommand(actor: Actor, input: WorkspaceCommandInput): Promise<WorkspaceOutcome> {
+    const interpreter = this.deps.interpreter;
+    if (!interpreter) throw new ServiceError("FEATURE_DISABLED", "Command interpretation is turned off on this installation.");
+    const batchId = input.context?.batchId;
+    const batch = batchId ? await this.requireBatch(actor, batchId) : null;
+    if (batch && batch.status === "in_review" && batch.review) {
+      return this.interpretCommand(actor, batch.id, { text: input.text, transcriptionId: input.transcriptionId, requestId: input.requestId, context: { focusedRowId: input.context?.focusedRowId } });
+    }
+    const { text, transcriptionId } = await this.commandText(actor, input);
+    if (!this.limiter.take(`interpret:${actor.orgId}:${actor.userId}`)) {
+      throw new ServiceError("RATE_LIMITED", "Too many commands. Wait a minute and try again.");
+    }
+    let interpretation;
+    try {
+      interpretation = await interpreter.interpret(text, { retailers: [], products: [] });
+    } catch (error) {
+      if (error instanceof InterpreterError) throw new ServiceError("INTERPRETER_FAILED", error.message);
+      throw error;
+    }
+    const openFirst = (what: string): WorkspaceOutcome => ({ status: "needs_document", message: `${what} Open the document first (Documents → choose it), then say it again.`, transcript: text });
+    switch (interpretation.kind) {
+      case "navigate":
+        return { status: "navigate", to: interpretation.to, transcript: text };
+      case "query":
+        // Outside a document, "what needs review" means the list of documents needing review.
+        return interpretation.query === "needs_review" ? { status: "navigate", to: "needs_review", transcript: text } : openFirst("Which document?");
+      case "task":
+        return { status: "agent_task", transcript: text, transcriptionId };
+      case "read_document": {
+        if (!batch) return openFirst("Which document should be read?");
+        if (batch.status === "uploaded" || canRetryExtraction(batch, this.now())) {
+          return { status: "read_offered", batchId: batch.id, documentName: batch.document.originalName, transcript: text };
+        }
+        const info: Record<string, string> = {
+          extracting: "This document is being read right now.",
+          populated: "This document was already read, reviewed and approved.",
+          cancelled: "This upload was cancelled; it will not be read.",
+        };
+        return { status: "info", message: info[batch.status] ?? "This document has already been read.", transcript: text };
+      }
+      case "action":
+      case "undo":
+      case "approve":
+        return batch
+          ? { status: "info", message: `Changes are only possible while the document is in review (it is "${batch.status}").`, transcript: text }
+          : openFirst("Which document is this about?");
+      case "unsupported":
+        return { status: "unsupported", reason: interpretation.reason, transcript: text };
+    }
+  }
+
+  async interpretCommand(actor: Actor, batchId: string, input: CommandInput): Promise<ActionOutcome> {
+    const interpreter = this.deps.interpreter;
+    if (!interpreter) throw new ServiceError("FEATURE_DISABLED", "Command interpretation is turned off on this installation.");
+    const { text, via, transcriptionId } = await this.commandText(actor, input);
 
     const batch = await this.requireBatch(actor, batchId);
     // A retried command returns the proposal it already produced (no second interpretation).
@@ -780,7 +1082,7 @@ export class BatchService {
     if (input.requestId) {
       const existing = await this.deps.repo.findProposalByRequestId(batchId, input.requestId);
       if (existing) {
-        if (existing.requestFingerprint !== fp) throw this.keyReused();
+        if (existing.createdBy !== actor.userId || existing.requestFingerprint !== fp) throw this.keyReused();
         return { status: "proposal_created", proposal: existing, replayed: true };
       }
     }
@@ -814,11 +1116,21 @@ export class BatchService {
         return { status: "unsupported", reason: interpretation.reason, transcript: text };
       case "query":
         return { ...this.answer(review, interpretation.query), transcript: text };
-      case "task": {
-        const reason = "That is a task for all of today's documents. Start it from the assistant on the documents page.";
+      case "navigate":
+        return { status: "navigate", to: interpretation.to, transcript: text };
+      case "read_document": {
+        const reason = "This document has already been read. Correct a value in the table, or say which value to change.";
         await reject("unsupported", reason);
         return { status: "unsupported", reason, transcript: text };
       }
+      case "task":
+        // "Prepare the draft orders" on one document means: approve this document (asked, never done).
+        if (/\b(?:today|slips?|documents?|uploads?|each retailer)\b/i.test(text)) {
+          const reason = "That is a task for all of today's documents. Start it from the assistant on the documents page.";
+          await reject("unsupported", reason);
+          return { status: "unsupported", reason, transcript: text };
+        }
+      // falls through
       case "approve": {
         const { issues, proposed } = reviewSummary(batch);
         const blocking = issues.filter((i) => i.severity === "blocking");
@@ -849,14 +1161,15 @@ export class BatchService {
             if (!focused || !review.rows.some((r) => r.id === focused)) {
               const message = "Which product do you mean? Select the line first, or say the product name.";
               await reject("clarification_required", message);
-              return { status: "clarification_required", slot: "product", query: "this product", reason: "not_found", candidates: [], message, transcript: text };
+              const understood = describeAction({ ...action, product: "this product" } as DataAction, review);
+              return { status: "clarification_required", slot: "product", query: "this product", reason: "not_found", candidates: [], message, transcript: text, understood, action: action as DataAction, clarificationId: null, expiresAt: null };
             }
             action = { ...action, product: { id: focused } };
           }
         }
         let outcome: ActionOutcome;
         try {
-          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes });
+          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes, batch });
         } catch (error) {
           if (error instanceof ServiceError && (error.code === "VALIDATION_FAILED" || error.code === "REVERT_NOT_POSSIBLE")) await reject("invalid", error.message);
           throw error;
@@ -956,7 +1269,11 @@ export class BatchService {
   }
 
   async view(actor: Actor, batchId: string): Promise<BatchView> {
-    const batch = await this.requireBatch(actor, batchId);
+    return this.viewOf(await this.requireBatch(actor, batchId));
+  }
+
+  /** The view of a batch this operation has already loaded or just saved (no second load, OPEN-Q54). */
+  private async viewOf(batch: Batch): Promise<BatchView> {
     const { issues, proposed } = reviewSummary(batch);
     const orders = batch.population ? await this.deps.repo.getOrders(batch.population.orderIds) : [];
     return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()) };
@@ -1007,21 +1324,52 @@ export class BatchService {
     const proposal = await this.deps.repo.getProposal(proposalId);
     // A proposal is only usable on the batch (and organisation) it was created for.
     if (!proposal || proposal.batchId !== batchId || proposal.orgId !== actor.orgId) throw new ServiceError("NOT_FOUND", "Proposed change not found.");
+    // Only the person who asked for a change may apply or discard it (D-037).
+    if (proposal.createdBy !== actor.userId) throw new ServiceError("FORBIDDEN", "Only the person who proposed this change can apply or discard it.");
     return proposal;
   }
 
   private async assertOpen(proposal: Proposal, batch: Batch): Promise<void> {
     if (proposal.status !== "pending") throw new ServiceError("PROPOSAL_CLOSED", `This proposed change is already ${proposal.status}.`);
-    if (this.now().getTime() > Date.parse(proposal.expiresAt)) {
-      const expired: Proposal = { ...proposal, status: "expired", decidedAt: this.now().toISOString() };
-      await this.deps.repo.saveProposal(expired, "pending", [this.proposalEvent(batch, SYSTEM_USER, expired, "proposal_expired")]);
-      throw new ServiceError("PROPOSAL_CLOSED", "This proposed change expired. Preview it again.");
+    const closed = await this.closeIfInvalid(proposal, batch);
+    if (closed?.status === "expired") throw new ServiceError("PROPOSAL_CLOSED", "This proposed change expired. Preview it again.");
+    if (closed) throw new ServiceError("STALE_PROPOSAL", "The document changed after this change was proposed. Preview it again.");
+  }
+
+  /**
+   * Closes a pending proposal that can no longer be applied: past its expiry, or
+   * computed against an older revision / a document no longer in review. Recorded
+   * once (conditional on "pending") with a system audit event. Returns the closed
+   * proposal, or null when it is still open.
+   */
+  private async closeIfInvalid(proposal: Proposal, batch: Batch): Promise<Proposal | null> {
+    const at = this.now().toISOString();
+    let closed: Proposal | null = null;
+    if (this.now().getTime() > Date.parse(proposal.expiresAt)) closed = { ...proposal, status: "expired", decidedAt: at };
+    else if (batch.revision !== proposal.baseRevision || batch.status !== "in_review") closed = { ...proposal, status: "superseded", decidedAt: at };
+    if (!closed) return null;
+    const action = closed.status === "expired" ? "proposal_expired" : "proposal_superseded";
+    await this.deps.repo.saveProposal(closed, "pending", [this.proposalEvent(batch, SYSTEM_USER, closed, action)]);
+    return closed;
+  }
+
+  /**
+   * The caller's undecided proposals for a document, so they survive a page reload
+   * (OPEN-Q45). Proposals that expired or went stale are closed here (audited) and
+   * returned separately as `closed`, so the employee is told they were not applied.
+   * Nothing is ever applied by this call.
+   */
+  async openProposals(actor: Actor, batchId: string): Promise<{ proposals: Proposal[]; closed: Proposal[] }> {
+    const batch = await this.requireBatch(actor, batchId);
+    const mine = (await this.deps.repo.listProposals(batchId)).filter((p) => p.orgId === actor.orgId && p.createdBy === actor.userId && p.status === "pending");
+    const proposals: Proposal[] = [];
+    const closed: Proposal[] = [];
+    for (const p of mine) {
+      const c = await this.closeIfInvalid(p, batch);
+      if (c) closed.push(c);
+      else proposals.push(p);
     }
-    if (batch.revision !== proposal.baseRevision || batch.status !== "in_review") {
-      const superseded: Proposal = { ...proposal, status: "superseded", decidedAt: this.now().toISOString() };
-      await this.deps.repo.saveProposal(superseded, "pending", [this.proposalEvent(batch, SYSTEM_USER, superseded, "proposal_superseded")]);
-      throw new ServiceError("STALE_PROPOSAL", "The document changed after this change was proposed. Preview it again.");
-    }
+    return { proposals, closed };
   }
 
   /** Read → pure transition → conditional save with audit events in the same atomic write. */

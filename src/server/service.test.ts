@@ -80,6 +80,18 @@ describe("upload", () => {
     expect(await code(s.upload({ bytes: big, originalName: "big.png" }))).toBe("FILE_TOO_LARGE");
   });
 
+  it("PDFs share the 4 MB limit; the refusal explains how to make the file smaller (D-057)", async () => {
+    const s = make(new FixtureExtractor(CLEAN));
+    const pdf = (n: number) => {
+      const b = new Uint8Array(n);
+      b.set(new TextEncoder().encode("%PDF-1.4\n"));
+      return b;
+    };
+    const refused = await s.upload({ bytes: pdf(MAX_IMAGE_BYTES + 1), originalName: "big.pdf" }).catch((e) => e);
+    expect(refused).toMatchObject({ code: "FILE_TOO_LARGE", message: expect.stringMatching(/^This file is 4\.0 MB; the limit is 4 MB per document\. Scan it again at 150 dpi/) });
+    expect((await s.upload({ bytes: pdf(MAX_IMAGE_BYTES), originalName: "ok.pdf" })).status).toBe("uploaded");
+  });
+
   it("detects re-upload of the same document, but allows it after the first was cancelled", async () => {
     const s = make(new FixtureExtractor(CLEAN));
     const first = await s.upload({ bytes: png(1), originalName: "a.png" });

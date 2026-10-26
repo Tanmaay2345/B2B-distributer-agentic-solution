@@ -1,6 +1,6 @@
-import { after } from "next/server";
 import { assertBodySize, handle, readForm } from "@/server/http";
-import { scoped } from "@/server/route";
+import { authenticated, scoped } from "@/server/route";
+import { tooLargeMessage } from "@/domain/upload";
 import { MAX_PDF_BYTES, ServiceError } from "@/server/service";
 
 /** List this organisation's uploaded documents (summaries). */
@@ -21,17 +21,20 @@ export async function GET(request: Request) {
   });
 }
 
-/** Upload a salesperson document; extraction continues in the background (poll GET /api/batches/:id). */
+/**
+ * Upload a salesperson document: authenticate, validate, store the file and record the
+ * document as "uploaded". Reading is NOT started here — an upload must never trigger a
+ * (possibly paid) extraction on its own; it is started separately (POST …/:id/extract).
+ */
 export async function POST(request: Request) {
   return handle(async () => {
-    const service = scoped(request);
-    assertBodySize(request, MAX_PDF_BYTES);
+    const service = await authenticated(request); // before the body is read
+    assertBodySize(request, MAX_PDF_BYTES, tooLargeMessage(null, null));
     const form = await readForm(request);
     const file = form.get("file");
     if (!(file instanceof File)) throw new ServiceError("EMPTY_FILE", "Choose a file to upload.");
-    if (file.size > MAX_PDF_BYTES) throw new ServiceError("FILE_TOO_LARGE", "The file is too large.");
+    if (file.size > MAX_PDF_BYTES) throw new ServiceError("FILE_TOO_LARGE", tooLargeMessage(file.size, file.type === "application/pdf" ? "PDF" : null));
     const batch = await service.upload({ bytes: new Uint8Array(await file.arrayBuffer()), originalName: file.name });
-    after(() => service.runExtraction(batch.id).catch((e) => console.error("background extraction", e instanceof Error ? e.message : "unknown")));
     return { batchId: batch.id, status: batch.status };
   });
 }

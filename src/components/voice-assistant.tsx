@@ -65,16 +65,87 @@ export function microphoneMessage(error: unknown): string {
   }
 }
 
+/** The message for a failed start: a browser error is translated; the recorder's own message is kept. */
+export function startFailureMessage(error: unknown): string {
+  const name = (error as { name?: string })?.name;
+  if (name && name !== "Error") return microphoneMessage(error);
+  return error instanceof Error && error.message ? error.message : microphoneMessage(error);
+}
+
+/**
+ * Development only (§E.14): the last recording exactly as it was sent, to listen to or save (for example as
+ * eval/private/voice-own/v01.wav). Hidden in production builds; the audio never leaves the browser through it.
+ */
+export function DevRecordingLink({ audio }: { audio: Uint8Array | null }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!audio || typeof URL.createObjectURL !== "function") return;
+    const u = URL.createObjectURL(new Blob([audio as BlobPart], { type: "audio/wav" }));
+    setUrl(u);
+    return () => URL.revokeObjectURL(u);
+  }, [audio]);
+  if (process.env.NODE_ENV === "production" || !audio || !url) return null;
+  return (
+    <p className="small muted">
+      Development check: last recording {Math.max(0, (audio.length - 44) / 32_000).toFixed(1)} s, {Math.round(audio.length / 1024)} KB, 16 kHz mono WAV —{" "}
+      <a href={url} download="command.wav">download to listen</a>
+    </p>
+  );
+}
+
+/** Recordings shorter than this are not sent: a click, not a command. */
+export const MIN_RECORDING_SECONDS = 0.5;
+
+/**
+ * TEMPORARY microphone diagnostics (D-049, added 2026-10-24 to find why a Chrome recording was not
+ * sent; remove once the microphone acceptance test passes). Logs metadata only: permission state,
+ * start/stop, audio format, sizes, durations, upload outcome. Never audio samples, transcripts or keys.
+ * On in development builds; in a production build only if localStorage "mic-diagnostics" is "1".
+ */
+export function micLog(event: string, details: Record<string, unknown> = {}): void {
+  let on = process.env.NODE_ENV !== "production";
+  try {
+    on ||= globalThis.localStorage?.getItem("mic-diagnostics") === "1";
+  } catch {
+    /* storage blocked: stay off */
+  }
+  if (on) console.info(`[mic] ${event}`, details);
+}
+
+/** Why the recorded samples should not be sent, or null if they are usable. */
+export function recordingProblem(samples: Float32Array, sampleRate: number): string | null {
+  if (samples.length === 0) return "No sound was captured: the microphone delivered no audio. Check that the right microphone is selected and not muted, then try again, or type the command instead.";
+  const seconds = samples.length / sampleRate;
+  if (seconds < MIN_RECORDING_SECONDS) return `The recording was too short (${seconds.toFixed(1)} s). Press Speak, say the whole command, then press Stop and send.`;
+  if (samples.every((v) => v === 0)) return "The recording is completely silent: the microphone may be muted or blocked by the system. Check it, then try again, or type the command instead.";
+  return null;
+}
+
 /** Records raw microphone samples with Web Audio (browsers' WebM is not accepted by Gnani). */
 export const startMicRecording: StartRecording = async (onAutoStop) => {
-  if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser cannot record audio. Type the command instead.");
+  if (!navigator.mediaDevices?.getUserMedia) {
+    micLog("cannot record: no getUserMedia", { secureContext: globalThis.isSecureContext });
+    throw new Error("This browser cannot record audio. Type the command instead.");
+  }
+  const permission = await navigator.permissions
+    ?.query({ name: "microphone" as PermissionName })
+    .then((p) => p.state)
+    .catch(() => "unknown");
+  micLog("start requested", { permission: permission ?? "unknown" });
   let stream: MediaStream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
   } catch (e) {
+    micLog("microphone failed to start", { error: (e as { name?: string })?.name ?? "unknown" });
     throw new Error(microphoneMessage(e));
   }
+  const tracks = stream.getAudioTracks();
+  micLog("microphone opened", { tracks: tracks.length, trackState: tracks[0]?.readyState, muted: tracks[0]?.muted, enabled: tracks[0]?.enabled });
   const ctx = new AudioContext();
+  if (ctx.state === "suspended") {
+    micLog("audio context suspended: resuming");
+    await ctx.resume().catch(() => undefined); // a suspended context delivers no samples at all
+  }
   const source = ctx.createMediaStreamSource(stream);
   // ScriptProcessor is deprecated but needs no separate worklet file; fine for short commands.
   const node = ctx.createScriptProcessor(4096, 1, 1);
@@ -82,6 +153,8 @@ export const startMicRecording: StartRecording = async (onAutoStop) => {
   node.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
   source.connect(node);
   node.connect(ctx.destination);
+  const started = Date.now();
+  micLog("recording started", { audioContext: ctx.state, sampleRate: ctx.sampleRate, maxSeconds: MAX_RECORDING_MS / 1000 });
   const timer = setTimeout(onAutoStop, MAX_RECORDING_MS);
   const release = () => {
     clearTimeout(timer);
@@ -92,6 +165,7 @@ export const startMicRecording: StartRecording = async (onAutoStop) => {
   };
   return {
     async stop() {
+      const contextState = ctx.state;
       release();
       const samples = new Float32Array(chunks.reduce((n, c) => n + c.length, 0));
       let o = 0;
@@ -99,9 +173,24 @@ export const startMicRecording: StartRecording = async (onAutoStop) => {
         samples.set(c, o);
         o += c.length;
       }
-      return encodeWav(samples, ctx.sampleRate);
+      const problem = recordingProblem(samples, ctx.sampleRate);
+      const wav = problem ? null : encodeWav(samples, ctx.sampleRate);
+      micLog("recording stopped", {
+        heldSeconds: (Date.now() - started) / 1000,
+        audioContext: contextState,
+        chunks: chunks.length,
+        capturedSeconds: Number((samples.length / ctx.sampleRate).toFixed(2)),
+        mimeType: "audio/wav",
+        wavBytes: wav?.length ?? 0,
+        notSent: problem ? problem.split(":")[0].split(" (")[0] : null,
+      });
+      if (problem) throw new Error(problem);
+      return wav!;
     },
-    cancel: release,
+    cancel: () => {
+      micLog("recording discarded");
+      release();
+    },
   };
 };
 
@@ -276,11 +365,14 @@ export function VoiceAssistant({
       form.append("requestId", requestId);
       form.append("batchId", batchId);
       let transcription: Transcription;
+      micLog("upload started", { endpoint: "/api/voice/transcriptions", mimeType: "audio/wav", bytes: audio.length });
       try {
         ({ transcription } = await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form }));
       } catch (e) {
+        micLog((e as ApiError).code === "NETWORK" ? "upload failed: not delivered" : "upload delivered, server answered with an error", { code: (e as ApiError).code ?? (e as Error).name });
         return fail(e);
       }
+      micLog("upload succeeded", { transcriptionId: transcription.id });
       setTranscript(transcription.transcript);
       await interpret({ transcriptionId: transcription.id });
     };

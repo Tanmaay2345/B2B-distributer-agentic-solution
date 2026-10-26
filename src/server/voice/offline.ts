@@ -2,6 +2,7 @@ import { ActionSchema } from "@/domain/actions";
 import { normaliseUnit } from "@/domain/fields";
 import { describeWav, wavData } from "@/lib/wav";
 import { FOCUSED_LINE, SpeechError, type CommandInterpreter, type InterpretContext, type Interpretation, type SpeechInput, type SpeechResult, type SpeechToText } from "./ports";
+import { fromCodeMixed } from "./codemix";
 
 /**
  * Offline voice components for development and tests (no network, no cost).
@@ -221,7 +222,8 @@ function parseUpdate(body: string, context: InterpretContext): Slots | null {
 export class RuleBasedInterpreter implements CommandInterpreter {
   readonly provider = "rules";
 
-  async interpret(text: string, context: InterpretContext): Promise<Interpretation> {
+  /** `codeMixed` is set when re-reading a code-mixed command's English form (no second rewrite). */
+  async interpret(text: string, context: InterpretContext, codeMixed = false): Promise<Interpretation> {
     const t = text
       .trim()
       .replace(/\s+/g, " ")
@@ -234,6 +236,23 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     // Financial or posting requests are outside the assistant's scope, even inside other commands.
     if (/\b(?:invoices?|billing|bills?|payments?|pay|credit|ledger|post(?:ing)?|send)\b/i.test(t)) {
       return { kind: "unsupported", reason: "Invoices, payments, credit and posting are not handled by the assistant. It only edits and prepares draft orders for your approval." };
+    }
+    // Navigation (no data read or changed). Before the question rules: "show documents that need review"
+    // means the list of documents, not the issues of the document on screen.
+    const DOCS = /\b(?:documents?|slips?|uploads?)\b/i;
+    if (/^(?:show|open|list|see|go to|take me to)\b/i.test(t) && DOCS.test(t) && /\b(?:needs?|needing|requires?|to)\s+(?:a\s+)?review\b|\bpending\b|\bto check\b/i.test(t)) {
+      return { kind: "navigate", to: "needs_review" };
+    }
+    // Upload before "documents": "go to the upload page" is the upload screen.
+    if (/^(?:upload\s+(?:a\s+|the\s+|another\s+|new\s+)?(?:document|slip|photo|file|scan)s?|(?:open|go to|take me to)\s+(?:the\s+)?upload(?:\s+(?:page|screen))?)$/i.test(t)) {
+      return { kind: "navigate", to: "upload" };
+    }
+    if (/^(?:show|open|list|see|go to|take me to)(?:\s+(?:me|all|the|my))*\s+(?:documents?|slips?|uploads?)(?:\s+(?:list|page))?$/i.test(t)) {
+      return { kind: "navigate", to: "documents" };
+    }
+    // "Read this document": offered only; reading starts on the employee's explicit action.
+    if (/^(?:read|extract)(?:\s+(?:this|the|that|my))?(?:\s+(?:document|slip|page|photo|scan|it))?(?:\s+now)?$/i.test(t) && !/^read$/i.test(t)) {
+      return { kind: "read_document" };
     }
     // Agent task (D-034): "Process today's distributor slips and prepare draft orders for each retailer."
     if (
@@ -277,6 +296,17 @@ export class RuleBasedInterpreter implements CommandInterpreter {
       const unit = n ? words[n.used] : undefined;
       const name = n ? words.slice(n.used + 1).join(" ").replace(/^of\s+/i, "") : "";
       if (n && unit && name) return this.ok({ action: "add_order_line", quantity: n.value, unit: strip(unit), product_name: strip(name), retailer: strip(m[2]) });
+    }
+    // Code-mixed Hindi/Punjabi/English (D-050): only after the English rules found nothing.
+    if (!codeMixed) {
+      const mixed = fromCodeMixed(t);
+      if (mixed && "reason" in mixed) return { kind: "unsupported", reason: mixed.reason };
+      if (mixed?.action) return this.ok(mixed.action, [mixed.understood, ...mixed.notes]);
+      if (mixed?.english) {
+        const r = await this.interpret(mixed.english, context, true);
+        if (r.kind === "action") return { kind: "action", action: r.action, notes: [mixed.understood, ...mixed.notes, ...(r.notes ?? [])] };
+        return r;
+      }
     }
     return { kind: "unsupported", reason: "I could not understand that as an order change. Try e.g. \"Change Colgate quantity to 30 for Raju General Store\"." };
   }

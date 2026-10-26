@@ -1,10 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import type { ProposedAction } from "@/domain/orders";
 import type { ReviewOp } from "@/domain/review";
 import type { Field, FieldSnapshot, Issue, OrderDraft, Presence, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "@/domain/types";
 import { formatDate } from "./api";
+import type { FeedbackCell, FeedbackCells } from "./row-feedback";
 
 export type RunOp = (op: ReviewOp) => Promise<void>;
 
@@ -103,11 +105,13 @@ export function FieldCell({
       {field.status === "unclear" && <span className="tag unclear">UNCLEAR</span>}
       {field.status === "missing" && <span className={`tag missing`}>{required ? "MISSING" : "not written"}</span>}
       {field.status === "not_applicable" && <span className="tag na">N/A</span>}
-      {field.status !== "missing" && (
-        <span className={`tag ${field.source === "manual" ? "manual" : "ai"}`} title={field.source === "manual" ? "Set by you" : "Read from the document by AI"}>
-          {field.source === "manual" ? "EDITED" : "AI"}
-        </span>
-      )}
+      {/* Provenance: only exceptions carry a visible tag, so values sit on one line as in the Figma table. */}
+      {field.status !== "missing" &&
+        (field.source === "manual" ? (
+          <span className="tag manual" title="Set by you">EDITED</span>
+        ) : (
+          <span className="visually-hidden">(read from the document)</span>
+        ))}
       {issues.filter((i) => i.severity === "warning").map((i) => (
         <span key={i.code} className="tag unclear" style={{ color: "var(--warning)", borderColor: "#e0b000" }} title={i.message}>CHECK</span>
       ))}
@@ -115,14 +119,46 @@ export function FieldCell({
   );
 }
 
-const ROW_COLUMNS: { key: RowFieldKey; label: string; required: boolean; num?: boolean }[] = [
-  { key: "productName", label: "Product / item description", required: true },
-  { key: "quantity", label: "Qty", required: true, num: true },
-  { key: "unit", label: "Unit", required: true },
-  { key: "rate", label: "Selling rate", required: false, num: true },
-  { key: "discountOrScheme", label: "Discount / scheme", required: false },
+const ROW_COLUMNS: { key: RowFieldKey; label: string; header: string; required: boolean; num?: boolean }[] = [
+  { key: "productName", label: "Product / item description", header: "Item name", required: true },
+  { key: "quantity", label: "Qty", header: "Quantity", required: true, num: true },
+  { key: "unit", label: "Unit", header: "Units", required: true },
+  { key: "rate", label: "Selling rate", header: "Selling rate", required: false, num: true },
+  { key: "discountOrScheme", label: "Discount / scheme", header: "Discount / scheme", required: false },
 ];
 
+/**
+ * Column widths from the Figma column dividers (442:108…442:167: lines at 173, 317,
+ * 467, 642 and 870 px of a 1165 px table). The row actions, which the design does not
+ * draw, get a narrow last column (64 px) so the table (1119 px) fits beside the sidebar at
+ * 1440 px even with a vertical scrollbar (1440 − 292 − 15 = 1133; OPEN-Q50). The six Figma
+ * columns are unchanged.
+ */
+/**
+ * A button or menu action whose failure the page already shows (error banner, reload on conflict):
+ * the rejection is handled here so it does not surface as an unhandled promise rejection. Field
+ * editors await `run` themselves to show the error next to the field.
+ */
+function fire(run: (op: ReviewOp) => Promise<void>, op: ReviewOp) {
+  run(op).catch(() => undefined);
+}
+
+const COL_WIDTHS = [173, 144, 150, 175, 228, 185, 64];
+const TABLE_WIDTH = COL_WIDTHS.reduce((a, b) => a + b, 0);
+
+/**
+ * Row-change feedback [Figma 592:32, D-055]: `pending` cells are targeted by an undecided proposal
+ * (outlined); `applied` cells were just changed by a proposal the server confirmed as saved (the
+ * green sweep plays once). Only the item cell and the changed value's cell are marked.
+ */
+export interface RowFeedback {
+  pending: FeedbackCells;
+  applied: FeedbackCells;
+  /** Changes with each applied proposal so the sweep replays on the same row. */
+  appliedKey: number;
+}
+
+/** One retailer's lines as the Figma item table [442:29 header bar, 442:38 body]. */
 function RowsTable({
   context,
   rows,
@@ -130,6 +166,8 @@ function RowsTable({
   issues,
   disabled,
   run,
+  delivery,
+  feedback,
 }: {
   /** Prefix that makes every control's accessible name unique on the page. */
   context: string;
@@ -138,63 +176,114 @@ function RowsTable({
   issues: Issue[];
   disabled: boolean;
   run: RunOp;
+  /** The retailer's delivery date / instructions (stored once per retailer), shown on its first line. */
+  delivery?: React.ReactNode;
+  feedback?: RowFeedback;
 }) {
-  if (rows.length === 0) return <p className="muted small">No product rows.</p>;
+  // A waiting proposal is the current state of its cells: its outline replaces an earlier sweep there.
+  const fbClass = (rowId: string, cell: FeedbackCell) =>
+    feedback?.pending.get(rowId)?.has(cell) ? "fb-pending" : feedback?.applied.get(rowId)?.has(cell) ? "fb-applied" : "";
+  if (rows.length === 0) {
+    return (
+      <>
+        {delivery && <div className="small" style={{ marginBottom: 8 }}><span className="lbl">Delivery date: </span>{delivery}</div>}
+        <p className="muted small">No product rows.</p>
+      </>
+    );
+  }
   return (
-    <table className="grid">
-      <thead>
-        <tr>
-          <th>S.No.</th>
-          {ROW_COLUMNS.map((c) => (
-            <th key={c.key} className={c.num ? "num" : undefined}>{c.label}</th>
-          ))}
-          <th>Retailer</th>
-          <th><span className="visually-hidden">Actions</span></th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row, i) => (
-          <tr key={row.id} data-row-id={row.id}>
-            <td>{i + 1}</td>
+    <div className="table-scroll">
+      {/* Exactly the columns' width: stretching to the page would move the Figma column positions. */}
+      <table className="items" style={{ width: TABLE_WIDTH, minWidth: TABLE_WIDTH }}>
+        <colgroup>
+          {COL_WIDTHS.map((w, i) => <col key={i} style={{ width: w }} />)}
+        </colgroup>
+        <thead>
+          <tr>
             {ROW_COLUMNS.map((c) => (
-              <td key={c.key}>
-                <FieldCell
-                  id={fieldAnchor(row.id, c.key)}
-                  label={`${context}, row ${i + 1}, ${c.label}`}
-                  field={row[c.key]}
-                  required={c.required}
-                  disabled={disabled}
-                  issues={issues.filter((x) => x.rowId === row.id && x.field === c.key)}
-                  onSave={(status, value) => run({ op: "set_row_field", rowId: row.id, field: c.key, status, value })}
-                />
-              </td>
+              <th key={c.key} scope="col">{c.header}</th>
             ))}
-            <td>
-              <select
-                aria-label={`${context}, row ${i + 1}, retailer`}
-                value={row.groupId ?? ""}
-                disabled={disabled}
-                onChange={(e) => run({ op: "move_row", rowId: row.id, toGroupId: e.target.value || null })}
-              >
-                <option value="">— Unassigned —</option>
-                {groups.map((g, gi) => (
-                  <option key={g.id} value={g.id}>{g.retailerName.value ?? `Retailer ${gi + 1} (no name)`}</option>
-                ))}
-              </select>
-            </td>
-            <td>
-              <button className="btn link" disabled={disabled} aria-label={`${context}, row ${i + 1}, delete`} onClick={() => run({ op: "delete_row", rowId: row.id })}>
-                Delete
-              </button>
-            </td>
+            <th scope="col" className="left">Delivery date</th>
+            <th scope="col"><span className="visually-hidden">Retailer and actions</span></th>
           </tr>
-        ))}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {rows.map((row, i) => (
+            <tr
+              key={feedback?.applied.has(row.id) ? `${row.id}@${feedback.appliedKey}` : row.id}
+              data-row-id={row.id} // which line the voice assistant's "this product" refers to
+            >
+              {ROW_COLUMNS.map((c, ci) => {
+                const cell = (
+                  <FieldCell
+                    id={fieldAnchor(row.id, c.key)}
+                    label={`${context}, row ${i + 1}, ${c.label}`}
+                    field={row[c.key]}
+                    required={c.required}
+                    disabled={disabled}
+                    issues={issues.filter((x) => x.rowId === row.id && x.field === c.key)}
+                    onSave={(status, value) => run({ op: "set_row_field", rowId: row.id, field: c.key, status, value })}
+                  />
+                );
+                return (
+                  <td key={c.key} className={[ci > 0 ? "divided" : "", fbClass(row.id, c.key)].filter(Boolean).join(" ") || undefined}>
+                    {ci === 0 ? (
+                      <div className="item">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src="/figma/dot.png" alt="" width={12} height={12} />
+                        {cell}
+                      </div>
+                    ) : (
+                      cell
+                    )}
+                  </td>
+                );
+              })}
+              <td className={["divided left", i === 0 ? fbClass(row.id, "delivery") : ""].filter(Boolean).join(" ")}>{i === 0 ? delivery : null}</td>
+              <td className="row-actions">
+                {/* Not in Figma: one control for the line's move/delete actions, so a row stays 35px tall.
+                    Both still become server proposals that the employee confirms (D-021). */}
+                <select
+                  aria-label={`${context}, row ${i + 1}, line actions`}
+                  value=""
+                  disabled={disabled}
+                  onChange={(e) => {
+                    const choice = e.target.value;
+                    if (choice === "delete") fire(run, { op: "delete_row", rowId: row.id });
+                    else if (choice) fire(run, { op: "move_row", rowId: row.id, toGroupId: choice === "unassigned" ? null : choice.slice(3) });
+                  }}
+                >
+                  <option value="">Line…</option>
+                  <optgroup label="Move to">
+                    {groups.filter((g) => g.id !== row.groupId).map((g) => (
+                      <option key={g.id} value={`to:${g.id}`}>{g.retailerName.value ?? `Retailer ${groups.indexOf(g) + 1} (no name)`}</option>
+                    ))}
+                    {row.groupId !== null && <option value="unassigned">Unassigned</option>}
+                  </optgroup>
+                  <option value="delete">Delete line</option>
+                </select>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
-export function ReviewEditor({ review, issues, disabled, run }: { review: ReviewState; issues: Issue[]; disabled: boolean; run: RunOp }) {
+export function ReviewEditor({
+  review,
+  issues,
+  disabled,
+  run,
+  feedback,
+}: {
+  review: ReviewState;
+  issues: Issue[];
+  disabled: boolean;
+  run: RunOp;
+  feedback?: RowFeedback;
+}) {
   const unassigned = review.rows.filter((r) => r.groupId === null);
   return (
     <div>
@@ -207,18 +296,31 @@ export function ReviewEditor({ review, issues, disabled, run }: { review: Review
             </span>
           </div>
           <div className="group-body">
-            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} />
+            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} feedback={feedback} />
           </div>
         </div>
       )}
 
       {review.groups.map((g, gi) => {
         const groupIssues = issues.filter((i) => i.groupId === g.id && !i.rowId);
+        const delivery = (
+          <FieldCell
+            id={fieldAnchor(g.id, "deliveryOrInstructions")}
+            label={`Delivery date or instructions for retailer ${gi + 1}`}
+            field={g.deliveryOrInstructions}
+            required={false}
+            disabled={disabled}
+            issues={groupIssues.filter((i) => i.field === "deliveryOrInstructions")}
+            onSave={(status, value) => run({ op: "set_group_field", groupId: g.id, field: "deliveryOrInstructions", status, value })}
+          />
+        );
         return (
           <section key={g.id} className="group" aria-label={`Retailer ${gi + 1}`} id={fieldAnchor(g.id)}>
             <div className="group-head">
-              <div>
-                <div className="lbl small">Retailer {gi + 1} / Kirana store</div>
+              {/* [Figma 442:26] store icon + "Retailer / Kirana store name" title, here the retailer's (editable) name. */}
+              <div className="page-title">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src="/figma/online-shop.png" alt="" width={24} height={24} />
                 <FieldCell
                   id={fieldAnchor(g.id, "retailerName")}
                   label={`Retailer ${gi + 1} name`}
@@ -229,34 +331,31 @@ export function ReviewEditor({ review, issues, disabled, run }: { review: Review
                   onSave={(status, value) => run({ op: "set_group_field", groupId: g.id, field: "retailerName", status, value })}
                 />
               </div>
-              <div>
-                <div className="lbl small">Delivery date / instructions</div>
-                <FieldCell
-                  id={fieldAnchor(g.id, "deliveryOrInstructions")}
-                  label={`Delivery date or instructions for retailer ${gi + 1}`}
-                  field={g.deliveryOrInstructions}
-                  required={false}
-                  disabled={disabled}
-                  issues={groupIssues.filter((i) => i.field === "deliveryOrInstructions")}
-                  onSave={(status, value) => run({ op: "set_group_field", groupId: g.id, field: "deliveryOrInstructions", status, value })}
-                />
-              </div>
               <div style={{ marginLeft: "auto" }}>
-                <button className="btn link" disabled={disabled} onClick={() => run({ op: "delete_group", groupId: g.id })}>
+                <button className="btn link" disabled={disabled} onClick={() => fire(run, { op: "delete_group", groupId: g.id })}>
                   Remove retailer
                 </button>
               </div>
             </div>
             <div className="group-body">
-              <RowsTable context={`Retailer ${gi + 1}`} rows={review.rows.filter((r) => r.groupId === g.id)} groups={review.groups} issues={issues} disabled={disabled} run={run} />
-              <button className="btn" style={{ marginTop: 6 }} disabled={disabled} onClick={() => run({ op: "add_row", groupId: g.id })}>
+              <RowsTable
+                context={`Retailer ${gi + 1}`}
+                rows={review.rows.filter((r) => r.groupId === g.id)}
+                groups={review.groups}
+                issues={issues}
+                disabled={disabled}
+                run={run}
+                delivery={delivery}
+                feedback={feedback}
+              />
+              <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_row", groupId: g.id })}>
                 + Add product row
               </button>
             </div>
           </section>
         );
       })}
-      <button className="btn" disabled={disabled} onClick={() => run({ op: "add_group" })}>+ Add retailer</button>
+      <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_group" })}>+ Add retailer</button>
     </div>
   );
 }
@@ -295,9 +394,12 @@ export function AgentPanel({
   onCancel,
   onRequestCorrection,
   correcting,
+  blockedReason,
 }: {
   proposed: ProposedAction;
   busy: boolean;
+  /** When set, approval waits (e.g. a proposed change is still undecided); shown to the user. */
+  blockedReason?: string;
   onApprove: () => void;
   onCancel: () => void;
   onRequestCorrection: () => void;
@@ -322,7 +424,7 @@ export function AgentPanel({
         </ul>
       )}
       <div className="actions">
-        <button className="btn primary" disabled={!proposed.canConfirm || busy} onClick={onApprove}>
+        <button className="btn primary" disabled={!proposed.canConfirm || busy || Boolean(blockedReason)} onClick={onApprove}>
           {busy ? "Working…" : "Approve & populate"}
         </button>
         <button className="btn" disabled={busy} onClick={onRequestCorrection}>Request correction</button>
@@ -331,6 +433,7 @@ export function AgentPanel({
       {!proposed.canConfirm && (
         <p className="small muted">Approve is available once every item under &ldquo;Needs your input&rdquo; is resolved.</p>
       )}
+      {proposed.canConfirm && blockedReason && <p className="small muted">{blockedReason}</p>}
     </section>
   );
 }
@@ -349,7 +452,7 @@ function WasNote({ original }: { original?: FieldSnapshot }) {
  * (header · item grid · footer). Labels are Diamond's as photographed (D-010);
  * the Sale/Invoice screen itself has not been seen yet (OPEN-Q15).
  */
-export function OrderForms({ orders }: { orders: OrderDraft[] }) {
+export function OrderForms({ orders, linkToOrder = false }: { orders: OrderDraft[]; linkToOrder?: boolean }) {
   return (
     <section aria-labelledby="orders-h">
       <h2 id="orders-h">Order-entry forms ({orders.length})</h2>
@@ -364,6 +467,12 @@ export function OrderForms({ orders }: { orders: OrderDraft[] }) {
             <span>
               {o.source?.demo && <span className="badge demo">DEMO DATA</span>} <span className="badge populated">Draft</span>{" "}
               <span className="badge">Not entered in Diamond</span>
+              {linkToOrder && (
+                <>
+                  {" "}
+                  <Link href={`/orders/${o.id}`} className="small">Open draft and its history</Link>
+                </>
+              )}
             </span>
           </div>
           {o.source && (

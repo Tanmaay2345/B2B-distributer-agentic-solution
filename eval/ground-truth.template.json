@@ -1,0 +1,22 @@
+{
+  "_note": "TEMPLATE for the controlled real-document test (DESIGN.md §I.2, §J.0.7). Copy to eval/private/cases.json (git-ignored) and put each sanitized document at eval/private/images/<id>.jpg (or .png/.webp/.pdf). Write the answer key BY HAND from the paper, before running any extraction. One entry per document. Cell values: a string = clearly written (copy it exactly as written, including the salesperson's spelling and units); null = nothing written; {\"unclear\": \"what you can see\"} = written but not legible even to a person; {\"na\": \"-\"} = explicitly marked not applicable (a dash, 'nil', 'no scheme'). List every line in page order, including duplicate lines, under the store it belongs to; lines whose store cannot be told go in 'unassigned'. The names below are FICTIONAL examples — replace them.",
+  "cases": [
+    {
+      "id": "p01-example",
+      "description": "Describe the document (single/multi store, handwriting quality, language) — no real names.",
+      "font": "real-document",
+      "retailers": [
+        {
+          "name": "STORE-A",
+          "instructions": "deliver Monday",
+          "rows": [
+            { "product": "Parle-G 70g", "qty": "10", "unit": "cs", "rate": "48", "discount": null },
+            { "product": "Maggi Masala 70g", "qty": { "unclear": "1?" }, "unit": "box", "rate": null, "discount": "1+1 free" },
+            { "product": "Maggi Masala 70g", "qty": "2", "unit": "box", "rate": null, "discount": { "na": "-" } }
+          ]
+        }
+      ],
+      "unassigned": []
+    }
+  ]
+}

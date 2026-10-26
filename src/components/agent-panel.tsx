@@ -4,9 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { TERMINAL_STATES, WORKING_STATES, type AgentDocumentStatus, type AgentReportRow } from "@/domain/agent";
 import type { Transcription } from "@/domain/actions";
 import type { AgentTaskView } from "@/server/agent/orchestrator";
+import type { WorkspaceOutcome } from "@/server/service";
+import type { NavigationTarget } from "@/server/voice/ports";
+import { workspaceMessage } from "./workspace-command";
 import { ApiError, api, postJson } from "./api";
 import { ConfirmDialog } from "./confirm-dialog";
-import { startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
+import { micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 
 /**
  * Minimal panel for the deterministic agent (D-034, Phase 1): start a task by typing or
@@ -40,7 +43,16 @@ const RECOVERY_STATES = new Set(["awaiting_clarification", "awaiting_approval", 
 const newRequestId = () => crypto.randomUUID();
 export const DEFAULT_REQUEST = "Process today's distributor slips and prepare draft orders for each retailer.";
 
-export function AgentPanel({ onChanged, startRecording = startMicRecording }: { onChanged?: () => void; startRecording?: StartRecording }) {
+export function AgentPanel({
+  onChanged,
+  onNavigate,
+  startRecording = startMicRecording,
+}: {
+  onChanged?: () => void;
+  /** A spoken/typed "show documents that need review" etc. (D-046): the page navigates or filters. */
+  onNavigate?: (to: NavigationTarget) => void;
+  startRecording?: StartRecording;
+}) {
   const [task, setTask] = useState<AgentTaskView | null>(null);
   const [text, setText] = useState(DEFAULT_REQUEST);
   const [answer, setAnswer] = useState("");
@@ -55,6 +67,8 @@ export function AgentPanel({ onChanged, startRecording = startMicRecording }: { 
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** What the server understood when the request was not the agent task (navigation, "which document?", …). */
+  const [notice, setNotice] = useState<string | null>(null);
   const recorder = useRef<Recorder | null>(null);
 
   const show = useCallback((t: AgentTaskView) => {
@@ -108,33 +122,70 @@ export function AgentPanel({ onChanged, startRecording = startMicRecording }: { 
   }
 
   const base = task ? `/api/agent/tasks/${task.id}` : "";
-  const start = (body: { text?: string; transcriptionId?: string }) => send("/api/agent/tasks", body);
+  /**
+   * The same box understands navigation and the agent task (D-046): the words go to the shared
+   * command endpoint first; only the agent task starts a task (with the same words or recording).
+   */
+  async function start(body: { text?: string; transcriptionId?: string }) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    let outcome: WorkspaceOutcome;
+    try {
+      outcome = await postJson<WorkspaceOutcome>("/api/commands", { ...body, requestId: newRequestId() });
+    } catch (e) {
+      setError(`${(e as ApiError).message} Nothing was started.`);
+      setBusy(false);
+      return;
+    }
+    setBusy(false);
+    if (outcome.status === "agent_task") return send("/api/agent/tasks", body);
+    if (outcome.status === "navigate") onNavigate?.(outcome.to);
+    setNotice(workspaceMessage(outcome));
+  }
 
   async function speak() {
     setError(null);
     if (!listening) {
       try {
-        recorder.current = await startRecording(() => void speak());
+        // The auto-stop calls stopAndSend, which reads the recorder from the ref (no stale "not listening" state).
+        recorder.current = await startRecording(() => void stopAndSend());
         setListening(true);
       } catch (e) {
-        setError((e as Error).message);
+        setError(startFailureMessage(e));
       }
       return;
     }
+    await stopAndSend();
+  }
+
+  async function stopAndSend() {
     const rec = recorder.current;
     recorder.current = null;
     setListening(false);
     if (!rec) return;
     setBusy(true);
+    let audio: Uint8Array;
+    try {
+      audio = await rec.stop(); // the browser recorder refuses empty, too-short and silent recordings
+    } catch (e) {
+      setError(`${(e as Error).message} Nothing was sent.`);
+      setBusy(false);
+      return;
+    }
     try {
       const form = new FormData();
-      form.append("audio", new Blob([(await rec.stop()) as BlobPart], { type: "audio/wav" }), "request.wav");
+      form.append("audio", new Blob([audio as BlobPart], { type: "audio/wav" }), "request.wav");
       form.append("requestId", newRequestId());
+      micLog("upload started", { endpoint: "/api/voice/transcriptions", mimeType: "audio/wav", bytes: audio.length });
       const { transcription } = await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form });
+      micLog("upload succeeded", { transcriptionId: transcription.id });
       setBusy(false);
       await start({ transcriptionId: transcription.id });
     } catch (e) {
-      setError(`${(e as Error).message} Nothing was started.`);
+      const err = e as ApiError;
+      micLog(err.code === "NETWORK" ? "upload failed: not delivered" : "upload delivered, server answered with an error", { code: err.code ?? err.name });
+      setError(err.code === "NETWORK" ? `The recording could not be sent: ${err.message} Nothing was started.` : `${err.message} Nothing was started.`);
       setBusy(false);
     }
   }
@@ -151,6 +202,11 @@ export function AgentPanel({ onChanged, startRecording = startMicRecording }: { 
         </div>
       )}
 
+      {notice && (
+        <div className="banner info" role="status">
+          {notice}
+        </div>
+      )}
       {terminal && (
         <form
           className="voice-text"
@@ -165,7 +221,7 @@ export function AgentPanel({ onChanged, startRecording = startMicRecording }: { 
             Start
           </button>
           <button className="btn" type="button" onClick={() => void speak()} disabled={busy}>
-            {listening ? "Stop and send" : "🎤 Speak"}
+            {listening ? "Stop and send" : "Speak"}
           </button>
         </form>
       )}
