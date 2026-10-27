@@ -275,6 +275,15 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
   const restored = waiting.filter((p) => p.id !== assistantProposal?.id && p.id !== pending?.id);
   const undecided = commandPending || restored.length > 0;
   const reviewing = batch.status === "in_review";
+  /** Says plainly that the values are a test answer key or sample data, not an AI reading (D-014). */
+  const demoNotice = batch.extraction?.demo ? (
+    <div className="banner warning" role="note">
+      {batch.extraction.provider === "synthetic"
+        ? (reviewing ? "Synthetic test mode: the values above are this test slip's answer key, not an AI reading of the image." : "Synthetic test mode: the values below are this test slip's answer key, not an AI reading of the image.")
+        : (reviewing ? "Demo mode: the values above are built-in sample data, not read from your file." : "Demo mode: the values below are built-in sample data, not read from your file.")}{" "}
+      No AI provider is enabled (see DESIGN.md D-014).
+    </div>
+  ) : null;
   // Row-change feedback: outline on rows an undecided proposal targets, fill on rows just changed.
   const feedback = {
     // The proposal just applied may still be on screen for a moment; it is no longer waiting.
@@ -354,14 +363,7 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
       {closedProposals.length > 0 && (
         <WaitingProposals proposals={[]} closed={closedProposals} busy={busy} onDecide={() => {}} onDismissClosed={() => setClosedProposals([])} />
       )}
-      {batch.extraction?.demo && (
-        <div className="banner warning" role="note">
-          {batch.extraction.provider === "synthetic"
-            ? "Synthetic test mode: the values below are this test slip's answer key, not an AI reading of the image."
-            : "Demo mode: the values below are built-in sample data, not read from your file."}{" "}
-          No AI provider is enabled (see DESIGN.md D-014).
-        </div>
-      )}
+      {!reviewing && demoNotice}
 
       {reviewing && batch.review && proposed ? (
         <>
@@ -374,6 +376,8 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
               by you, <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
             </p>
           </section>
+          {/* Below the tables while reviewing, so the screen starts with the retailer title as in Figma 442:2 (D-060). */}
+          {demoNotice}
           <AgentPanel
             proposed={proposed}
             busy={busy}
