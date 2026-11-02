@@ -119,12 +119,13 @@ export function FieldCell({
   );
 }
 
-const ROW_COLUMNS: { key: RowFieldKey; label: string; header: string; required: boolean; num?: boolean }[] = [
+/** `header` is Figma 442:2's wording as drawn (D-061); `spoken`, when set, is what screen readers announce instead. */
+const ROW_COLUMNS: { key: RowFieldKey; label: string; header: string; spoken?: string; required: boolean; num?: boolean }[] = [
   { key: "productName", label: "Product / item description", header: "Item name", required: true },
-  { key: "quantity", label: "Qty", header: "Quantity", required: true, num: true },
+  { key: "quantity", label: "Qty", header: "Quality", spoken: "Quantity", required: true, num: true },
   { key: "unit", label: "Unit", header: "Units", required: true },
   { key: "rate", label: "Selling rate", header: "Selling rate", required: false, num: true },
-  { key: "discountOrScheme", label: "Discount / scheme", header: "Discount / scheme", required: false },
+  { key: "discountOrScheme", label: "Discount / scheme", header: "Discount schema", spoken: "Discount or scheme", required: false },
 ];
 
 /**
@@ -201,7 +202,7 @@ function RowsTable({
         <thead>
           <tr>
             {ROW_COLUMNS.map((c) => (
-              <th key={c.key} scope="col">{c.header}</th>
+              <th key={c.key} scope="col" aria-label={c.spoken}>{c.header}</th>
             ))}
             <th scope="col" className="left">Delivery date</th>
             <th scope="col"><span className="visually-hidden">Retailer and actions</span></th>

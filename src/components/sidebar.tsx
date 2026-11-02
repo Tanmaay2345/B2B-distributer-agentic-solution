@@ -22,7 +22,8 @@ export function Sidebar() {
       <Link href="/" className="brand">
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src="/figma/small-business.png" alt="" width={24} height={24} />
-        Distributor Workspace
+        {/* Spelled as drawn in Figma 442:2 (D-061). */}
+        Distributer Workspace
       </Link>
       <ul className="nav">
         {ITEMS.map((item) => (
