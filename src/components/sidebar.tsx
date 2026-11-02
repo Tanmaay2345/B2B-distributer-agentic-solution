@@ -8,11 +8,11 @@ import { usePathname } from "next/navigation";
 const ITEMS: { label: string; icon: string; href?: string; match?: (path: string) => boolean; unavailable?: string }[] = [
   // The review screen is drawn with "Upload Doc" selected (442:2), so it belongs to this item.
   { label: "Upload Doc", icon: "/figma/document.png", href: UPLOAD_HREF, match: (p) => p === "/" || p.startsWith("/batches/") },
-  { label: "Documents", icon: "/figma/folder.png", href: "/documents", match: (p) => p.startsWith("/documents") || p.startsWith("/orders/") },
-  // No backend yet (no order list endpoint, no retailer master data, voice disabled) — shown, not usable.
-  { label: "Order", icon: "/figma/purchase-order.png", unavailable: "Not available yet: there is no order list on the server. Draft orders open from their document's page." },
-  { label: "Retailers", icon: "/figma/shop.png", unavailable: "Not available yet: no retailer master data exists on the server." },
-  { label: "Voice Assistant", icon: "/figma/micro.png", unavailable: "Not available yet: the voice screens are not built and no paid speech provider is approved. Type instructions on the review page instead." },
+  { label: "Documents", icon: "/figma/folder.png", href: "/documents", match: (p) => p.startsWith("/documents") },
+  // D-062: draft orders, retailers named in the documents, and the assistant.
+  { label: "Order", icon: "/figma/purchase-order.png", href: "/orders", match: (p) => p.startsWith("/orders") },
+  { label: "Retailers", icon: "/figma/shop.png", href: "/retailers", match: (p) => p.startsWith("/retailers") },
+  { label: "Voice Assistant", icon: "/figma/micro.png", href: "/assistant", match: (p) => p.startsWith("/assistant") },
 ];
 
 export function Sidebar() {

@@ -18,6 +18,7 @@ import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@
 import { suggestByVariant } from "@/domain/spoken-variants";
 import { NOT_SAVED } from "./voice/codemix";
 import type { ProposedAction } from "@/domain/orders";
+import { summariseRetailers, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
 import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
 import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft } from "@/domain/types";
@@ -176,7 +177,7 @@ export type ActionOutcome =
    */
   | { status: "approval_requested"; proposed: ProposedAction; blocking: Issue[]; message: string; transcript: string | null }
   /** Go to a screen (no data read or changed); the page navigates. */
-  | { status: "navigate"; to: NavigationTarget; transcript: string | null }
+  | { status: "navigate"; to: NavigationTarget; retailer?: string; transcript: string | null }
   /** "Read this document" for a document that is not read yet: reading is OFFERED; the employee starts it (D-045). */
   | { status: "read_offered"; batchId: string; documentName: string; transcript: string | null };
 
@@ -207,6 +208,16 @@ export type WorkspaceOutcome =
   | { status: "needs_document"; message: string; transcript: string }
   /** A plain answer about the current document's state; nothing to do. */
   | { status: "info"; message: string; transcript: string };
+
+/** A document in review on the Order list: its retailers have no draft order until it is approved. */
+export interface AwaitingReview {
+  batchId: string;
+  documentName: string;
+  uploadedAt: string;
+  demo: boolean;
+  retailers: { name: string | null; lineCount: number }[];
+  unassignedLines: number;
+}
 
 export interface CommandInput {
   text?: string;
@@ -312,11 +323,14 @@ export class BatchService {
       view: (batchId: string) => this.view(actor, batchId),
       /** Which extractor is configured, and whether using it means an external, paid request. */
       extractionInfo: () => this.extractionInfo(),
+      voiceInfo: () => this.voiceInfo(),
       list: () => this.list(actor),
       document: (batchId: string) => this.document(actor, batchId),
       extraction: (batchId: string) => this.extraction(actor, batchId),
       audit: (batchId: string) => this.audit(actor, batchId),
       order: (orderId: string) => this.order(actor, orderId),
+      orders: () => this.orders(actor),
+      retailers: () => this.retailers(actor),
       previewAction: (batchId: string, action: unknown, via: "manual" | "voice" | "text_command" = "manual", requestId?: string) =>
         this.previewAction(actor, batchId, action, via, { requestId }),
       confirmProposal: (batchId: string, proposalId: string, opts: { confirmedValue?: string } = {}) => this.confirmProposal(actor, batchId, proposalId, opts),
@@ -1042,7 +1056,7 @@ export class BatchService {
     const openFirst = (what: string): WorkspaceOutcome => ({ status: "needs_document", message: `${what} Open the document first (Documents → choose it), then say it again.`, transcript: text });
     switch (interpretation.kind) {
       case "navigate":
-        return { status: "navigate", to: interpretation.to, transcript: text };
+        return { status: "navigate", to: interpretation.to, ...(interpretation.retailer ? { retailer: interpretation.retailer } : {}), transcript: text };
       case "query":
         // Outside a document, "what needs review" means the list of documents needing review.
         return interpretation.query === "needs_review" ? { status: "navigate", to: "needs_review", transcript: text } : openFirst("Which document?");
@@ -1117,7 +1131,7 @@ export class BatchService {
       case "query":
         return { ...this.answer(review, interpretation.query), transcript: text };
       case "navigate":
-        return { status: "navigate", to: interpretation.to, transcript: text };
+        return { status: "navigate", to: interpretation.to, ...(interpretation.retailer ? { retailer: interpretation.retailer } : {}), transcript: text };
       case "read_document": {
         const reason = "This document has already been read. Correct a value in the table, or say which value to change.";
         await reject("unsupported", reason);
@@ -1279,6 +1293,12 @@ export class BatchService {
     return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()) };
   }
 
+  /** Whether spoken commands can be transcribed here, and by what (no key or other detail is returned). */
+  voiceInfo(): { provider: string; enabled: boolean; offlineTest: boolean } {
+    const provider = this.deps.speech?.provider ?? "disabled";
+    return { provider, enabled: provider !== "disabled", offlineTest: provider === "mock" };
+  }
+
   extractionInfo(): { provider: string; enabled: boolean; external: boolean } {
     const provider = this.deps.extractor.provider;
     // Only known offline extractors count as free; anything else is treated as external and paid.
@@ -1309,6 +1329,41 @@ export class BatchService {
       (e) => e.entity.id === order.id || (e.target?.kind === "row" && lineIds.has(e.target.id)) || (e.target?.kind === "group" && e.target.id === order.retailerGroupId),
     );
     return { order, audit };
+  }
+
+  /**
+   * The Order list (D-062): every draft order this organisation approved (one per retailer per
+   * document, never merged), newest first, and the documents still in review, which have no
+   * order yet. Read-only: approval stays on the document's own page.
+   */
+  async orders(actor: Actor): Promise<{ orders: OrderDraft[]; awaitingReview: AwaitingReview[] }> {
+    const batches = await this.deps.repo.listBatches(actor.orgId);
+    const orders = await this.orgOrders(actor, batches);
+    const awaitingReview = batches
+      .filter((b) => b.status === "in_review" && b.review)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((b) => ({
+        batchId: b.id,
+        documentName: b.document.originalName,
+        uploadedAt: b.createdAt,
+        demo: b.extraction?.demo ?? false,
+        retailers: b.review!.groups.map((g) => ({ name: g.retailerName.value, lineCount: b.review!.rows.filter((r) => r.groupId === g.id).length })),
+        unassignedLines: b.review!.rows.filter((r) => r.groupId === null).length,
+      }));
+    return { orders, awaitingReview };
+  }
+
+  /** Retailers named in this organisation's orders and documents in review (no master data exists, D-062). */
+  async retailers(actor: Actor): Promise<RetailerSummary[]> {
+    const batches = await this.deps.repo.listBatches(actor.orgId);
+    return summariseRetailers(await this.orgOrders(actor, batches), batches);
+  }
+
+  private async orgOrders(actor: Actor, batches: Batch[]): Promise<OrderDraft[]> {
+    const ids = batches.flatMap((b) => (b.status === "populated" && b.population ? b.population.orderIds : []));
+    if (ids.length === 0) return [];
+    const orders = (await this.deps.repo.getOrders(ids)).filter((o) => orgOf(o) === actor.orgId); // defence in depth
+    return orders.sort((a, b) => b.source.approvedAt.localeCompare(a.source.approvedAt) || a.header.partyName.localeCompare(b.header.partyName));
   }
 
   // -------------------------------------------------------------------------

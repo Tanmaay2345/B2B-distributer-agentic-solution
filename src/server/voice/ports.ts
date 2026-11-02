@@ -130,13 +130,14 @@ export type Interpretation =
   | { kind: "approve" }
   /** A multi-document task for the agent (D-034), e.g. "Process today's distributor slips…". */
   | { kind: "task"; task: "process_documents"; day: "today" }
-  /** Go to a screen (no data is read or changed): the documents needing review, all documents, or upload. */
-  | { kind: "navigate"; to: NavigationTarget }
+  /** Go to a screen (no data is read or changed): documents (all or needing review), upload, orders or retailers.
+   *  `retailer` narrows the order list to one retailer's orders, as said ("show the orders for Raju General Store"). */
+  | { kind: "navigate"; to: NavigationTarget; retailer?: string }
   /** "Read this document": only OFFERS reading of the current document; the employee then starts it (D-045). */
   | { kind: "read_document" }
   | { kind: "unsupported"; reason: string };
 
-export type NavigationTarget = "needs_review" | "documents" | "upload";
+export type NavigationTarget = "needs_review" | "documents" | "upload" | "orders" | "retailers";
 
 export interface CommandInterpreter {
   readonly provider: string;

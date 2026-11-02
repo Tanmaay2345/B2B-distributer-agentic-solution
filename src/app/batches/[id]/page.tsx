@@ -69,6 +69,17 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
   const editKeys = useRef(new Map<string, string>());
   /** Control that opened a confirmation, so keyboard focus can return to it afterwards. */
   const trigger = useRef<HTMLElement | null>(null);
+  /** Opened from the Voice Assistant page (?assistant=1, D-062): bring the assistant into view once, ready to type or speak. */
+  const assistantShown = useRef(false);
+  const reviewingNow = view?.batch.status === "in_review";
+  useEffect(() => {
+    if (assistantShown.current || !reviewingNow) return;
+    if (new URLSearchParams(window.location.search).get("assistant") !== "1") return;
+    assistantShown.current = true;
+    const panel = document.querySelector<HTMLElement>('section[aria-labelledby="command-h"]');
+    panel?.scrollIntoView({ block: "start" });
+    panel?.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+  }, [reviewingNow]);
   const dialogOpen = Boolean(pending) || askCancelUpload;
   useEffect(() => {
     if (dialogOpen || busy || !trigger.current) return;
@@ -400,7 +411,7 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
               disabled={busy}
               send={(text, requestId) => postJson<ActionOutcome>(`${base}/commands`, { text, requestId, context: commandContext() })}
               sendVoice={sendVoice}
-              onNavigate={(to) => router.push(navigationHref(to))}
+              onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
               decide={decideCommand}
               resolveClarification={async (clarificationId, candidateId) => {
                 try {
@@ -479,7 +490,7 @@ export default function BatchPage({ params }: { params: Promise<{ id: string }> 
           {batch.status === "cancelled" && <div className="banner warning">This upload was cancelled. Nothing was populated.</div>}
 
           {/* The assistant (typed or spoken, D-046). "Read this document" is only offered; the button below it reads. */}
-          <WorkspaceCommand batchId={id} onNavigate={(to) => router.push(navigationHref(to))} onRead={() => readDocument()} />
+          <WorkspaceCommand batchId={id} onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))} onRead={() => readDocument()} />
 
           {batch.status === "populated" && (
             <>

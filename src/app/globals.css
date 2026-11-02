@@ -313,3 +313,8 @@ table.grid td.num, table.grid th.num { text-align: right; }
   .nav { flex-direction: row; flex-wrap: wrap; gap: 8px; }
   .main { padding: 24px 16px; }
 }
+
+/* ---- Order, Retailers, Voice Assistant lists (D-062): same tokens as Documents ---- */
+.section-title { margin: 24px 0 8px; font-size: 18px; font-weight: 500; color: var(--text); }
+.order-lines { margin: 0; padding-left: 16px; }
+.order-lines li { margin: 0 0 2px; }

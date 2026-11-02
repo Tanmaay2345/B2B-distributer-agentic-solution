@@ -1,7 +1,12 @@
 import { assertBodySize, handle, readForm } from "@/server/http";
-import { authenticated } from "@/server/route";
+import { authenticated, scoped } from "@/server/route";
 import { ServiceError } from "@/server/service";
 import { MAX_AUDIO_BYTES } from "@/server/voice/ports";
+
+/** Whether voice input is on for this installation and which provider transcribes it (signed-in callers only). */
+export async function GET(request: Request) {
+  return handle(async () => scoped(request).voiceInfo());
+}
 
 /**
  * Transcribe a short voice command (multipart: audio, language?, requestId?, batchId?).

@@ -112,7 +112,7 @@ export function CommandAssistant({
   /** Microphone access (replaced in tests). */
   startRecording?: StartRecording;
   /** "Show documents that need review" etc. (D-046): the page navigates. */
-  onNavigate?: (to: NavigationTarget) => void;
+  onNavigate?: (to: NavigationTarget, retailer?: string) => void;
   /**
    * Confirms or rejects on the server; `confirmedValue` is the number the employee checked.
    * Resolves with the proposal actually applied when it differs (a corrected number). Rejects with ApiError on failure.
@@ -144,7 +144,10 @@ export function CommandAssistant({
     setOutcomeState(o);
     onPendingChange?.(o?.status === "proposal_created");
     onProposalChange?.(o?.status === "proposal_created" ? o.proposal : null);
-    if (o?.status === "navigate") onNavigate?.(o.to);
+    if (o?.status === "navigate") {
+      if (o.retailer) onNavigate?.(o.to, o.retailer);
+      else onNavigate?.(o.to);
+    }
   };
 
   async function submit(e: React.FormEvent) {

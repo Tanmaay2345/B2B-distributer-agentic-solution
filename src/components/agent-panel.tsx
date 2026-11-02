@@ -50,7 +50,7 @@ export function AgentPanel({
 }: {
   onChanged?: () => void;
   /** A spoken/typed "show documents that need review" etc. (D-046): the page navigates or filters. */
-  onNavigate?: (to: NavigationTarget) => void;
+  onNavigate?: (to: NavigationTarget, retailer?: string) => void;
   startRecording?: StartRecording;
 }) {
   const [task, setTask] = useState<AgentTaskView | null>(null);
@@ -140,7 +140,10 @@ export function AgentPanel({
     }
     setBusy(false);
     if (outcome.status === "agent_task") return send("/api/agent/tasks", body);
-    if (outcome.status === "navigate") onNavigate?.(outcome.to);
+    if (outcome.status === "navigate") {
+      if (outcome.retailer) onNavigate?.(outcome.to, outcome.retailer);
+      else onNavigate?.(outcome.to);
+    }
     setNotice(workspaceMessage(outcome));
   }
 

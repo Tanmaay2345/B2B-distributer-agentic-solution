@@ -49,7 +49,7 @@ function Documents() {
         Documents
       </h1>
       {/* The deterministic agent works across these documents (D-034/D-035); it refreshes the list when it changes something. */}
-      <AgentPanel onChanged={load} onNavigate={(to) => router.push(navigationHref(to))} />
+      <AgentPanel onChanged={load} onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))} />
       {error && (
         <>
           <ErrorNote error={error} />

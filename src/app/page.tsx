@@ -39,7 +39,7 @@ function UploadPage() {
       <WorkspaceCommand
         key={doc ?? "none"}
         batchId={doc ?? undefined}
-        onNavigate={(to) => router.push(navigationHref(to))}
+        onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
         onRead={() => setReadRequest((n) => n + 1)}
       />
     </>

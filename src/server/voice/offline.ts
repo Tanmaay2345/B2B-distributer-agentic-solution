@@ -250,6 +250,15 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     if (/^(?:show|open|list|see|go to|take me to)(?:\s+(?:me|all|the|my))*\s+(?:documents?|slips?|uploads?)(?:\s+(?:list|page))?$/i.test(t)) {
       return { kind: "navigate", to: "documents" };
     }
+    // "Show the pending orders for Raju General Store": the order list, narrowed to the retailer as said
+    // (the page matches it exactly; a name it does not know shows no orders rather than a guess).
+    if ((m = t.match(/^(?:show|open|list|see|go to|take me to)(?:\s+(?:me|all|the|my))*(?:\s+(?:pending|draft|open))?\s+orders?(?:\s+(?:list|page))?(?:\s+(?:for|of)\s+(.+))?$/i))) {
+      const retailer = m[1]?.trim();
+      return retailer ? { kind: "navigate", to: "orders", retailer } : { kind: "navigate", to: "orders" };
+    }
+    if (/^(?:show|open|list|see|go to|take me to)(?:\s+(?:me|all|the|my))*\s+(?:retailers?|shops?|kirana stores?)(?:\s+(?:list|page))?$/i.test(t)) {
+      return { kind: "navigate", to: "retailers" };
+    }
     // "Read this document": offered only; reading starts on the employee's explicit action.
     if (/^(?:read|extract)(?:\s+(?:this|the|that|my))?(?:\s+(?:document|slip|page|photo|scan|it))?(?:\s+now)?$/i.test(t) && !/^read$/i.test(t)) {
       return { kind: "read_document" };

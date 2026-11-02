@@ -6,24 +6,38 @@ import type { WorkspaceOutcome } from "@/server/service";
 import type { NavigationTarget } from "@/server/voice/ports";
 import { ApiError, api, newRequestId, postJson } from "./api";
 import { ErrorNote } from "./assistant";
+import { UPLOAD_HREF } from "./opening";
 import { MAX_RECORDING_MS, micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 
 /** Where each navigation intent goes (D-046). */
-export function navigationHref(to: NavigationTarget): string {
-  return to === "needs_review" ? "/documents?filter=attention" : to === "documents" ? "/documents" : "/";
+export function navigationHref(to: NavigationTarget, retailer?: string): string {
+  switch (to) {
+    case "needs_review":
+      return "/documents?filter=attention";
+    case "documents":
+      return "/documents";
+    case "orders":
+      return retailer ? `/orders?retailer=${encodeURIComponent(retailer)}` : "/orders";
+    case "retailers":
+      return "/retailers";
+    case "upload":
+      return UPLOAD_HREF;
+  }
 }
 
 const NAV_TEXT: Record<NavigationTarget, string> = {
   needs_review: "Showing the documents that need review.",
   documents: "Showing all documents.",
   upload: "Opening the upload screen.",
+  orders: "Showing the draft orders.",
+  retailers: "Showing the retailers.",
 };
 
 /** One line describing what the server answered (nothing in a workspace answer changed data). */
 export function workspaceMessage(o: WorkspaceOutcome): string {
   switch (o.status) {
     case "navigate":
-      return NAV_TEXT[o.to];
+      return o.to === "orders" && o.retailer ? `Showing the draft orders for “${o.retailer}”.` : NAV_TEXT[o.to];
     case "needs_document":
     case "info":
       return o.message;
@@ -57,7 +71,7 @@ export function WorkspaceCommand({
 }: {
   /** The document on screen, if any (its names help the recognition; "read this document" refers to it). */
   batchId?: string;
-  onNavigate: (to: NavigationTarget) => void;
+  onNavigate: (to: NavigationTarget, retailer?: string) => void;
   /** Starts reading the current document through the page's own Read action (incl. paid confirmation). */
   onRead?: () => Promise<unknown> | void;
   startRecording?: StartRecording;
@@ -83,7 +97,10 @@ export function WorkspaceCommand({
     try {
       const o = await postJson<WorkspaceOutcome>("/api/commands", { ...body, requestId: newRequestId(), ...(batchId ? { context: { batchId } } : {}) });
       setOutcome(o);
-      if (o.status === "navigate") onNavigate(o.to);
+      if (o.status === "navigate") {
+        if (o.retailer) onNavigate(o.to, o.retailer);
+        else onNavigate(o.to);
+      }
     } catch (e) {
       const err = e as ApiError;
       setError({ message: err.message, code: err.code });

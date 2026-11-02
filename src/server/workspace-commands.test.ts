@@ -69,6 +69,10 @@ describe("workspace commands (no document in review)", () => {
     expect((await command({ text: "what needs review" })).data).toMatchObject({ status: "navigate", to: "needs_review" }); // outside a document: the list
     expect((await command({ text: "go to the upload page" })).data).toMatchObject({ status: "navigate", to: "upload" });
     expect((await command({ text: "show documents" })).data).toMatchObject({ status: "navigate", to: "documents" });
+    // D-062: the order list (optionally one retailer's, as said) and the retailer list.
+    expect((await command({ text: "Show the pending orders for Raju General Store." })).data).toMatchObject({ status: "navigate", to: "orders", retailer: "Raju General Store" });
+    expect((await command({ text: "show orders" })).data).toEqual({ status: "navigate", to: "orders", transcript: "show orders" });
+    expect((await command({ text: "show me the retailers" })).data).toMatchObject({ status: "navigate", to: "retailers" });
     expect(await snapshot()).toBe(before);
     expect(extract).not.toHaveBeenCalled();
   });
