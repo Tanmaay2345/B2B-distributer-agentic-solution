@@ -5,6 +5,7 @@ import { PostgresRepository } from "./adapters/postgres";
 import { SupabaseDocumentStorage, type StorageBucket } from "./adapters/supabase-storage";
 import type { AuthContext } from "./auth";
 import { SupabaseIdentity } from "./supabase-auth";
+import { databaseUrlProblem } from "./database-target";
 import { ClaudeExtractor } from "./extractors/claude";
 import { DisabledExtractor, MisconfiguredExtractor } from "./extractors/disabled";
 import { FixtureExtractor } from "./extractors/fixture";
@@ -128,6 +129,9 @@ export function supabaseConfig(env: NodeJS.ProcessEnv = process.env): SupabaseCo
     .filter(([, v]) => /PASTE_|_HERE\b/.test(v))
     .map(([k]) => k);
   if (placeholders.length) throw new ConfigurationError(`Replace the placeholder value of ${placeholders.join(", ")} in .env.local with the value from Supabase.`);
+  // A malformed connection string otherwise surfaces as a bare "Invalid URL" on every request (500, "Something went wrong").
+  const urlProblem = databaseUrlProblem(config.databaseUrl);
+  if (urlProblem) throw new ConfigurationError(`${urlProblem}. Expected postgresql://postgres.<project-ref>:<password>@<pooler host>:6543/postgres.`);
   if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(config.url)) throw new ConfigurationError("SUPABASE_URL must be the project's https URL.");
   if (config.secretKey.startsWith("sb_publishable_")) throw new ConfigurationError("SUPABASE_SECRET_KEY holds a publishable key; use the project's secret (service role) key.");
   if ((env.AUTH_MODE || "") !== "supabase") throw new ConfigurationError("PERSISTENCE=supabase requires AUTH_MODE=supabase.");

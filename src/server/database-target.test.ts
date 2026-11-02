@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeDatabaseTarget } from "./database-target";
+import { databaseUrlProblem, describeDatabaseTarget } from "./database-target";
 
 /** The log description of DATABASE_URL: host, port and user shape only — never the password. */
 describe("describeDatabaseTarget", () => {
@@ -18,5 +18,13 @@ describe("describeDatabaseTarget", () => {
     expect(describeDatabaseTarget(`DATABASE_URL=postgresql://postgres:${SECRET}@h/postgres`)).not.toContain(SECRET);
     expect(describeDatabaseTarget(`postgresql://postgres.x:[YOUR-PASSWORD]@h:6543/postgres`)).toMatch(/brackets/);
     expect(describeDatabaseTarget("")).toBe("DATABASE_URL is empty");
+  });
+
+  it("names a URL whose @<host> part is missing (Preview 2026-11-02), never echoing the password", () => {
+    const d = describeDatabaseTarget(`postgresql://postgres:${SECRET}-.supabase.co:5432/postgres`);
+    expect(d).toBe("DATABASE_URL has no @ between the password and the host (the @<host> part is missing)");
+    expect(d).not.toContain(SECRET);
+    expect(databaseUrlProblem(`postgresql://postgres:${SECRET}-.supabase.co:5432/postgres`)).toBe(d);
+    expect(databaseUrlProblem(`postgresql://postgres.ref:${SECRET}@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres`)).toBeNull();
   });
 });

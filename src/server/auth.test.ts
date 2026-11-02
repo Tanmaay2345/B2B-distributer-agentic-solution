@@ -145,4 +145,18 @@ describe("Supabase configuration", () => {
     expect(() => supabaseConfig({ ...full, SUPABASE_SECRET_KEY: "sb_publishable_xxx" })).toThrow(/publishable/);
     expect(() => supabaseConfig({ ...full, AUTH_MODE: "dev" })).toThrow(/AUTH_MODE=supabase/);
   });
+
+  // Preview 2026-11-02: a DATABASE_URL without "@host" made every API call fail with a bare "Invalid URL" (500).
+  it("refuses a malformed DATABASE_URL as a setup problem, naming the mistake but never the password", () => {
+    const broken = "postgresql://postgres:s3cretPassw0rd-.supabase.co:5432/postgres";
+    let error: Error | null = null;
+    try {
+      supabaseConfig({ ...full, DATABASE_URL: broken });
+    } catch (e) {
+      error = e as Error;
+    }
+    expect(error?.name).toBe("ConfigurationError");
+    expect(error?.message).toMatch(/no @ between the password and the host/);
+    expect(error?.message).not.toContain("s3cretPassw0rd");
+  });
 });
