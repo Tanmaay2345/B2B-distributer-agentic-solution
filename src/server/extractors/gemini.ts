@@ -272,7 +272,7 @@ export class GeminiExtractor implements Extractor {
           if (controller.signal.aborted) {
             attempt.outcome = "timed_out";
             attempt.stopReason = "time limit reached; request cancelled";
-            throw timeoutError;
+            throw this.timedOut(timeoutError);
           }
           attempt.outcome = "error";
           attempt.error = describeGeminiError(error, (t) => this.redact(t));
@@ -284,13 +284,26 @@ export class GeminiExtractor implements Extractor {
           attempt.waitSeconds = plan / 1000;
           await Promise.race([this.sleep(plan), expired]).catch((e) => {
             attempt.stopReason = "time limit reached while waiting to retry";
-            throw e;
+            throw e === timeoutError ? this.timedOut(timeoutError) : e;
           });
         }
       }
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * The time limit was reached. Logs the attempts (no key, no document) and, when Google had already answered
+   * 503 "high demand" or 429, says so: the model is overloaded, not silent (Preview 2026-11-02: 503 after 19 s,
+   * then the retry hung until the limit).
+   */
+  private timedOut(fallback: ExtractionError): ExtractionError {
+    console.error("gemini extraction timed out:", JSON.stringify(this.lastAttempts.map((a) => ({ n: a.n, seconds: Math.round(a.seconds), outcome: a.outcome, httpStatus: a.error?.httpStatus ?? null }))));
+    const busy = this.lastAttempts.find((a) => a.error?.httpStatus === 503 || a.error?.httpStatus === 429)?.error;
+    if (!busy) return fallback;
+    const said = busy.httpStatus === 503 ? `HTTP 503 ("high demand")` : "HTTP 429 (rate limit)";
+    return new ExtractionError(`Gemini (${this.model}) is overloaded at Google: it answered ${said} and then did not finish within ${Math.round(this.timeoutMs / 1000)} s. Nothing was read. Retry later, or enter the order manually.`);
   }
 
   /** Milliseconds to wait before the next attempt, or the reason there is none. */

@@ -206,7 +206,8 @@ describe("Gemini time limit cancels the request", () => {
     const pending = extractor.extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
     await vi.advanceTimersByTimeAsync(16_200);
     vi.useRealTimers();
-    expect((await pending).message).toMatch(/did not answer within 16 s/);
+    // Google had answered 429, so the limit is reported as a rate limit, not as silence.
+    expect((await pending).message).toMatch(/answered HTTP 429 \(rate limit\) and then did not finish within 16 s/);
     expect(extractor.lastAttempts[0].stopReason).toBe("time limit reached while waiting to retry");
     expect(signals[0].aborted).toBe(true);
   });
@@ -261,5 +262,49 @@ describe("safe error details", () => {
     expect(JSON.stringify(d)).not.toContain(FAKE_KEY);
     expect(isHardQuota(d)).toBe(false);
     expect(describeGeminiError(new TypeError("fetch failed"))).toMatchObject({ kind: "network", errorName: "TypeError" });
+  });
+});
+
+describe("an overloaded model is named, not reported as silence", () => {
+  // Preview 2026-11-02: gemini-3.8-flash answered 503 "high demand" after 19 s, the retry then hung until the limit.
+  it("after a 503 the time-limit message says Google is overloaded, and the attempts are logged without the key", async () => {
+    quiet();
+    let calls = 0;
+    const client: GeminiClient = {
+      interactions: {
+        create: async (_p, options) => {
+          calls++;
+          if (calls === 1) {
+            throw Object.assign(new Error(`503 gemini-3.8-flash is currently experiencing high demand (key ${FAKE_KEY})`), {
+              status: 503,
+              error: { error: { code: 503, status: "UNAVAILABLE", message: "high demand" } },
+              headers: new Headers({ "retry-after": "0" }),
+            });
+          }
+          return new Promise((_, reject) => options!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
+        },
+      } as GeminiClient["interactions"],
+    };
+    // 0 s wait + 15 s minimum attempt fits in 16.1 s, so the retry is sent; it then hangs until the limit.
+    const extractor = new GeminiExtractor({ client, timeoutMs: 16_100, sleep: async () => {}, now: Date.now });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pending = extractor.extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(16_200);
+    vi.useRealTimers();
+    const error = await pending;
+    expect(error.message).toMatch(/is overloaded at Google: it answered HTTP 503 \("high demand"\) and then did not finish within 16 s\. Nothing was read\./);
+    expect(extractor.lastAttempts.map((a) => a.outcome)).toEqual(["error", "timed_out"]);
+    const logged = log.mock.calls.map((c: unknown[]) => c.join(" ")).join("\n");
+    expect(logged).toMatch(/gemini extraction timed out:.*"httpStatus":503/);
+    expect(logged).not.toContain(FAKE_KEY);
+  });
+
+  it("a plain hang with no earlier answer keeps the 'did not answer' message", async () => {
+    quiet();
+    const client: GeminiClient = {
+      interactions: { create: async (_p, options) => new Promise((_, reject) => options!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")))) } as GeminiClient["interactions"],
+    };
+    const error = await new GeminiExtractor({ client, timeoutMs: 300 }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
+    expect(error.message).toMatch(/did not answer within 0 s/);
   });
 });
