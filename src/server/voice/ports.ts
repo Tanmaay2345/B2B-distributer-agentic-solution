@@ -127,8 +127,9 @@ export type CommandQuery = "needs_review" | "missing_info" | "summary" | "quanti
  * the employee to approve through the normal approval step (never auto-approves).
  */
 export type Interpretation =
-  /** `notes`: things the employee should double-check, shown with the confirmation (e.g. a possibly misheard number). */
-  | { kind: "action"; action: DataAction; notes?: string[] }
+  /** `notes`: things the employee should double-check, shown with the confirmation (e.g. a possibly misheard number).
+   *  `alternatives`: other numbers the spoken value may have been ("34" heard for "thirty for"), D-068. */
+  | { kind: "action"; action: DataAction; notes?: string[]; alternatives?: string[] }
   | { kind: "query"; query: CommandQuery }
   | { kind: "undo" }
   | { kind: "approve" }

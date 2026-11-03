@@ -17,6 +17,7 @@ import {
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import { suggestByVariant } from "@/domain/spoken-variants";
 import { NOT_SAVED } from "./voice/codemix";
+import { doubtQuestion, mergeAlternatives, soundAlikeNumbers } from "./voice/number-doubt";
 import type { ProposedAction } from "@/domain/orders";
 import { summariseRetailers, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
@@ -619,7 +620,7 @@ export class BatchService {
     batchId: string,
     rawAction: unknown,
     via: ChangeVia,
-    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; corrected?: boolean; batch?: Batch },
+    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; alternatives?: string[]; corrected?: boolean; batch?: Batch },
   ): Promise<ActionOutcome> {
     const parsed = ActionSchema.safeParse(rawAction);
     if (!parsed.success) {
@@ -676,6 +677,13 @@ export class BatchService {
       await this.deps.repo.saveClarification(clarification, undefined, [this.clarificationEvent(batch, actor.userId, clarification, "clarification_requested")]);
       return { ...base, clarificationId: clarification.id, expiresAt: clarification.expiresAt };
     }
+    // A number the employee typed as a correction is theirs: it is not asked for again.
+    const valueCheck = extra.corrected ? valueCheckOf(batch, plan.ops, "text_command", false) : valueCheckOf(batch, plan.ops, via, Boolean(extra.notes?.length));
+    // A spoken number that sounds like another ("34" / "30 for", "fourteen" / "forty") names both (D-068).
+    if (valueCheck && via === "voice" && !extra.corrected) {
+      const alternatives = mergeAlternatives(valueCheck.value, extra.alternatives, soundAlikeNumbers(valueCheck.value));
+      if (alternatives.length) valueCheck.alternatives = alternatives;
+    }
     const now = this.now();
     const proposal: Proposal = {
       id: this.newId(),
@@ -691,10 +699,13 @@ export class BatchService {
       ops: plan.ops,
       preview: plan.preview,
       requiresConfirmation: plan.requiresConfirmation || action.action === "revert_change",
-      // A number the employee typed as a correction is theirs: it is not asked for again.
-      valueCheck: extra.corrected ? valueCheckOf(batch, plan.ops, "text_command", false) : valueCheckOf(batch, plan.ops, via, Boolean(extra.notes?.length)),
-      // Interpreter notes (e.g. a possibly misheard number) come first so the employee reads them before confirming.
-      reasons: [...(extra.notes ?? []), ...(action.action === "revert_change" ? [...plan.reasons, "Reverting restores an earlier value."] : plan.reasons)],
+      valueCheck,
+      // A sound-alike question, then interpreter notes (e.g. a possibly misheard number), so the employee reads them before confirming.
+      reasons: [
+        ...(valueCheck?.alternatives?.length ? [doubtQuestion(valueCheck.field, valueCheck.value, valueCheck.alternatives)] : []),
+        ...(extra.notes ?? []),
+        ...(action.action === "revert_change" ? [...plan.reasons, "Reverting restores an earlier value."] : plan.reasons),
+      ],
       transcriptionId: extra.transcriptionId ?? null,
       transcript,
       requestId: extra.requestId ?? null,
@@ -1190,6 +1201,7 @@ export class BatchService {
       case "action": {
         let action: Action;
         let notes: string[] = [];
+        let alternatives: string[] | undefined;
         if (interpretation.kind === "undo") {
           const undo = await this.planUndo(actor, batch);
           if ("reason" in undo) {
@@ -1200,6 +1212,7 @@ export class BatchService {
         } else {
           action = interpretation.action;
           notes = interpretation.notes ?? [];
+          alternatives = interpretation.alternatives;
           if ("product" in action && typeof action.product === "object" && action.product.id === FOCUSED_LINE.id) {
             const focused = input.context?.focusedRowId;
             if (!focused || !review.rows.some((r) => r.id === focused)) {
@@ -1213,7 +1226,7 @@ export class BatchService {
         }
         let outcome: ActionOutcome;
         try {
-          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes, batch });
+          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes, alternatives, batch });
         } catch (error) {
           if (error instanceof ServiceError && (error.code === "VALIDATION_FAILED" || error.code === "REVERT_NOT_POSSIBLE")) await reject("invalid", error.message);
           throw error;

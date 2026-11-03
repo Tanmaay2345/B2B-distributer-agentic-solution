@@ -71,6 +71,17 @@ const TENS: Record<string, number> = { twenty: 20, thirty: 30, forty: 40, fifty:
 const DIGITS = /^-?\d+(?:[.,]\d+)*$/;
 
 /**
+ * Devanagari (०-९) and Gurmukhi (੦-੯) digits become 0-9, and "thirty-four" becomes "thirty four", so a number reads
+ * the same in any script or spelling the speech service returns (D-068). Nothing else in the sentence changes.
+ */
+export function normaliseSpokenNumbers(text: string): string {
+  return text
+    .replace(/[\u0966-\u096F]/g, (d) => String(d.charCodeAt(0) - 0x0966))
+    .replace(/[\u0A66-\u0A6F]/g, (d) => String(d.charCodeAt(0) - 0x0a66))
+    .replace(new RegExp(`\\b(${Object.keys(TENS).join("|")})-(${Object.keys(SMALL).filter((w) => SMALL[w] >= 1 && SMALL[w] <= 9).join("|")})\\b`, "gi"), "$1 $2");
+}
+
+/**
  * Reads one number from the start of `words` — digits ("30", "1,000", "-3") or English
  * number words ("thirty four", "three hundred", "one hundred and twenty") — and says how
  * many words it used. Stops at the first word that is not part of a number, so in
@@ -126,7 +137,7 @@ function looksLikeRetailer(spoken: string, context: InterpretContext): boolean {
   });
 }
 
-type Slots = { action: Record<string, unknown>; notes: string[] } | { reason: string };
+type Slots = { action: Record<string, unknown>; notes: string[]; alternatives?: string[] } | { reason: string };
 
 /**
  * "change/set/update/make … <field> … to <value> …" as explicit slots: product, field,
@@ -147,6 +158,7 @@ function parseUpdate(body: string, context: InterpretContext): Slots | null {
   if (fieldHits.length !== 1) return fieldHits.length === 0 ? null : { reason: "I heard more than one field to change. Change one field at a time." };
   const field = FIELD_WORDS[fieldHits[0].toLowerCase()];
   const notes: string[] = [];
+  const alternatives: string[] = [];
 
   // Left side: which line, and possibly which retailer.
   let productText: string | null = null;
@@ -194,7 +206,11 @@ function parseUpdate(body: string, context: InterpretContext): Slots | null {
     else if (looksLikeRetailer(tail.join(" "), context)) {
       retailerRight = tail.join(" ");
       notes.push(`No "for" was heard between ${value} and the retailer name. Check that the ${field === "quantity" ? "quantity" : "value"} is right.`);
-      if (/4$/.test(value)) notes.push(`Speech recognition can hear "thirty for …" as "34". Check that you meant ${value}.`);
+      if (/4$/.test(value)) {
+        notes.push(`Speech recognition can hear "thirty for …" as "34". Check that you meant ${value}.`);
+        // "<n>4 <retailer>" may be "<n>0 for <retailer>" (Stage B): offered as the other number, never chosen (D-068).
+        if (NUMERIC_FIELDS.has(field) && /^[2-9]4$/.test(value)) alternatives.push(String(Number(value) - 4));
+      }
     } else return { reason: `I understood the new value as ${value}, but not "${tail.join(" ")}". Say it again, e.g. "… to ${value} for <retailer>".` };
   }
   if (retailerLeft && retailerRight && strip(retailerLeft).toLowerCase() !== strip(retailerRight).toLowerCase()) {
@@ -210,6 +226,7 @@ function parseUpdate(body: string, context: InterpretContext): Slots | null {
       ...(retailer ? { retailer: strip(retailer) } : {}),
     },
     notes,
+    alternatives,
   };
 }
 
@@ -224,7 +241,7 @@ export class RuleBasedInterpreter implements CommandInterpreter {
 
   /** `codeMixed` is set when re-reading a code-mixed command's English form (no second rewrite). */
   async interpret(text: string, context: InterpretContext, codeMixed = false): Promise<Interpretation> {
-    const t = text
+    const t = normaliseSpokenNumbers(text)
       .trim()
       .replace(/\s+/g, " ")
       .replace(/^(?:please|ok(?:ay)?|hey)[, ]+/i, "")
@@ -296,7 +313,7 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     if ((m = t.match(/^(?:change|set|update|make)\s+(.+)$/i))) {
       const slots = parseUpdate(m[1], context);
       if (slots && "reason" in slots) return { kind: "unsupported", reason: slots.reason };
-      if (slots) return this.ok(slots.action, slots.notes);
+      if (slots) return this.ok(slots.action, slots.notes, slots.alternatives);
     }
     // "move Kurkure from Laxmi Provision to Sai Krupa Mart" / "move Kurkure to Sai Krupa Mart"
     if ((m = t.match(/^move\s+(.+?)\s+from\s+(.+?)\s+to\s+(.+)$/i))) {
@@ -327,18 +344,21 @@ export class RuleBasedInterpreter implements CommandInterpreter {
       if (mixed?.action) return this.ok(mixed.action, [mixed.understood, ...mixed.notes]);
       if (mixed?.english) {
         const r = await this.interpret(mixed.english, context, true);
-        if (r.kind === "action") return { kind: "action", action: r.action, notes: [mixed.understood, ...mixed.notes, ...(r.notes ?? [])] };
+        if (r.kind === "action") {
+          const alternatives = [...(mixed.alternatives ?? []), ...(r.alternatives ?? [])];
+          return { kind: "action", action: r.action, notes: [mixed.understood, ...mixed.notes, ...(r.notes ?? [])], ...(alternatives.length ? { alternatives } : {}) };
+        }
         return r;
       }
     }
     return { kind: "unsupported", reason: "I could not understand that as an order change. Try e.g. \"Change Colgate quantity to 30 for Raju General Store\"." };
   }
 
-  private ok(candidate: Record<string, unknown>, notes: string[] = []): Interpretation {
+  private ok(candidate: Record<string, unknown>, notes: string[] = [], alternatives: string[] = []): Interpretation {
     const parsed = ActionSchema.safeParse(candidate);
     if (!parsed.success || parsed.data.action === "revert_change") {
       return { kind: "unsupported", reason: "The command was understood but is not a permitted change." };
     }
-    return notes.length ? { kind: "action", action: parsed.data, notes } : { kind: "action", action: parsed.data };
+    return { kind: "action", action: parsed.data, ...(notes.length ? { notes } : {}), ...(alternatives.length ? { alternatives } : {}) };
   }
 }

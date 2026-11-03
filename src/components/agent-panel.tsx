@@ -399,7 +399,7 @@ export function AgentPanel({
               </ul>
               {p.valueCheck && (
                 <div className="value-check">
-                  <label htmlFor="agent-value">{p.valueCheck.mustRetype ? `Type the ${p.valueCheck.field} to confirm it:` : `Confirm the new ${p.valueCheck.field}:`}</label>
+                  <label htmlFor="agent-value">{p.valueCheck.alternatives?.length ? `${[p.valueCheck.value, ...p.valueCheck.alternatives].join(" or ")}? Type the exact ${p.valueCheck.field}:` : p.valueCheck.mustRetype ? `Type the ${p.valueCheck.field} to confirm it:` : `Confirm the new ${p.valueCheck.field}:`}</label>
                   <input id="agent-value" inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} disabled={busy} autoComplete="off" />
                   <span className="small muted"> was {p.valueCheck.before ?? "not set or unreadable"}</span>
                 </div>

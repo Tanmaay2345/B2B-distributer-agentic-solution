@@ -147,7 +147,7 @@ export type AgentPending =
       issueKey: string;
       question: string;
       reasons: string[];
-      valueCheck: { field: string; value: string; before: string | null; mustRetype?: boolean } | null;
+      valueCheck: { field: string; value: string; before: string | null; mustRetype?: boolean; alternatives?: string[] } | null;
       error: string | null;
     }
   | { kind: "approval"; documents: { batchId: string; name: string; revision: number; retailers: string[] }[] };

@@ -6,6 +6,7 @@ import type { FieldSnapshot } from "@/domain/types";
 import type { ActionOutcome } from "@/server/service";
 import type { NavigationTarget } from "@/server/voice/ports";
 import { newRequestId, type ApiError } from "./api";
+import { valueCheckLabel } from "./value-check";
 import { DevRecordingLink, MAX_RECORDING_MS, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
 
@@ -82,7 +83,7 @@ export function ProposalCard({ proposal, busy, onDecide, label = "Proposed chang
       {check && (
         <p className="value-check">
           <label htmlFor={`value-${proposal.id}`}>
-            {check.mustRetype ? `Type the ${check.field} you meant (it may have been misheard):` : `New ${check.field} — check it, or correct it here:`}
+            {valueCheckLabel(check)}
           </label>{" "}
           <input id={`value-${proposal.id}`} inputMode="decimal" maxLength={20} value={value} disabled={busy} onChange={(e) => setValue(e.target.value)} />
           <span className="small muted"> was {check.before ?? "not set or unreadable"}</span>

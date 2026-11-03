@@ -76,7 +76,7 @@ describe("30 versus 34", () => {
   it("the Stage B transcript is not applied by a bare Apply or a different number; it can be corrected to 30, then undone", async () => {
     const { a, batch } = await setup();
     const p = proposalOf(await say(a, batch.id, "change colgate quantity to 34 raju general store"));
-    expect(p.valueCheck).toEqual({ field: "quantity", value: "34", before: "24", mustRetype: true });
+    expect(p.valueCheck).toEqual({ field: "quantity", value: "34", before: "24", mustRetype: true, alternatives: ["30"] });
     expect(p.preview.question).toBe('Change the quantity of "Colgate 100g" for Raju General Store from "24" to "34"?');
 
     // 1. Apply without confirming the number → refused, nothing changes.
@@ -118,7 +118,7 @@ describe("30 versus 34", () => {
   it("even a clearly phrased spoken 30 is not pre-filled (D-052): it must be typed, and applies only with 30 confirmed", async () => {
     const { a, batch } = await setup();
     const p = proposalOf(await say(a, batch.id, "Change Colgate quantity to 30 for Raju General Store"));
-    expect(p.valueCheck).toEqual({ field: "quantity", value: "30", before: "24", mustRetype: true });
+    expect(p.valueCheck).toEqual({ field: "quantity", value: "30", before: "24", mustRetype: true, alternatives: ["13"] });
     expect(await code(a.confirmProposal(batch.id, p.id))).toBe("CONFIRMATION_REQUIRED");
     expect(await code(a.confirmProposal(batch.id, p.id, { confirmedValue: "34" }))).toBe("CONFIRMATION_REQUIRED");
     await a.confirmProposal(batch.id, p.id, { confirmedValue: "30" });

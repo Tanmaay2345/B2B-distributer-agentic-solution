@@ -149,7 +149,7 @@ describe("spoken command outcomes", () => {
   it("added line: the spoken quantity must be typed; it can be corrected, and only the corrected number is saved", async () => {
     const { a, id } = await setup();
     const p = proposalOf(await say(a, id, "Raju General Store lai Vim Bar de 30 pcs add kar do"));
-    expect(p.valueCheck).toEqual({ field: "quantity", value: "30", before: null, mustRetype: true });
+    expect(p.valueCheck).toEqual({ field: "quantity", value: "30", before: null, mustRetype: true, alternatives: ["13"] });
     expect(await code(a.confirmProposal(id, p.id))).toBe("CONFIRMATION_REQUIRED");
     expect((await snapshot(a, id)).rows.some((r) => r.startsWith("vim bar"))).toBe(false);
     const corrected = proposalOf(await a.correctProposal(id, p.id, "20"));

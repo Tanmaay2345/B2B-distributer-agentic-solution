@@ -6,6 +6,7 @@ import { encodeWav } from "@/lib/wav";
 import type { ActionOutcome, BatchView } from "@/server/service";
 import { ApiError, api, postJson } from "./api";
 import { ConfirmDialog } from "./confirm-dialog";
+import { valueCheckLabel } from "./value-check";
 
 /**
  * Minimal voice/typed command control for the review screen (D-028). It only talks to
@@ -500,9 +501,7 @@ export function VoiceAssistant({
           {proposal?.valueCheck && (
             <div className="value-check">
               <label htmlFor="voice-value-check">
-                {proposal.valueCheck.mustRetype
-                  ? `Type the ${proposal.valueCheck.field} you meant (it may have been misheard):`
-                  : `New ${proposal.valueCheck.field} — check it, or correct it here:`}
+                {valueCheckLabel(proposal.valueCheck)}
               </label>
               <input
                 id="voice-value-check"

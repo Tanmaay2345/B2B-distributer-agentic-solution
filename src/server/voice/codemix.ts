@@ -15,13 +15,14 @@
  * action; delivery text is stored exactly as spoken ("kal" means yesterday or tomorrow, so it is
  * never turned into a date). Anything else that looks code-mixed is refused naming the part understood.
  */
+import { MIXED_SOUND_ALIKES } from "./number-doubt";
 import { readNumber } from "./offline";
 
 /** Start of the note for a part of a command that was understood but not saved; the server keeps it visible through a clarification. */
 export const NOT_SAVED = "Not saved: ";
 
 /** Either an English form for the rule grammar, or (delivery instructions) a structured action; or a refusal. */
-export type CodeMixed = { english?: string; action?: Record<string, unknown>; understood: string; notes: string[] } | { reason: string };
+export type CodeMixed = { english?: string; action?: Record<string, unknown>; understood: string; notes: string[]; alternatives?: string[] } | { reason: string };
 
 // "lee" is how Gnani en-IN wrote Punjabi "lai" (ਲਈ) in the 2026-10-24 evaluation.
 const FOR = String.raw`(?:ke\s+liye|ke\s+liey|ke\s+lie|keliye|ke\s+waste|ke\s+vaaste|lai|layi|lyi|lee|vaaste|waaste)`;
@@ -30,24 +31,46 @@ const VERB = String.raw`(?:kar\s+do|kardo|kar\s+de|kar\s+dena|kar\s+dijiye|kar\s
 const OF = String.raw`(?:de|da|di|ke|ka|ki)`;
 const QTY = String.raw`(?:quantity|qty|matra|maatra)`;
 
-/** Hindi / Punjabi number words (Latin script), read only in the quantity slot. "do" (2) is never read from "kar do". */
+/**
+ * Hindi / Punjabi number words (Latin script), read only in the quantity slot. "do" (2) is never read from "kar do".
+ * Spellings are the common romanisations; a word not listed is refused ("No clear quantity"), never guessed (D-068).
+ */
 const MIXED_NUMBERS: Record<string, number> = {
   ek: 1, ikk: 1, ik: 1, do: 2, teen: 3, tinn: 3, tin: 3, char: 4, chaar: 4, paanch: 5, panch: 5, panj: 5, chhe: 6, che: 6, chhey: 6,
-  saat: 7, satt: 7, aath: 8, atth: 8, nau: 9, das: 10, dus: 10, gyarah: 11, barah: 12, baarah: 12, pandrah: 15, bees: 20, vih: 20, pachees: 25,
-  tees: 30, tis: 30, tih: 30, chaalis: 40, chalis: 40, chaali: 40, pachaas: 50, pachas: 50, panjah: 50, sau: 100,
+  saat: 7, satt: 7, aath: 8, atth: 8, nau: 9, das: 10, dus: 10,
+  gyarah: 11, gyaarah: 11, gyaran: 11, barah: 12, baarah: 12, baran: 12, baaran: 12, terah: 13, tera: 13, chaudah: 14, chauda: 14, choda: 14,
+  pandrah: 15, pandra: 15, pandran: 15, solah: 16, sola: 16, satrah: 17, satra: 17, atharah: 18, athara: 18, unnis: 19, unnees: 19,
+  bees: 20, bis: 20, vih: 20, ikkees: 21, ikkis: 21, bais: 22, baees: 22, teis: 23, teyis: 23, chaubees: 24, chaubis: 24, chauvi: 24,
+  pachees: 25, pachis: 25, pachchi: 25, chhabbees: 26, chhabbis: 26, sattaees: 27, sattais: 27, atthaees: 28, atthais: 28, untees: 29, untis: 29,
+  tees: 30, tis: 30, tih: 30, ikatees: 31, iktees: 31, battees: 32, battis: 32, taintees: 33, tetis: 33, chauntees: 34, chautees: 34, chautis: 34,
+  paintees: 35, paintis: 35, chhattees: 36, chhattis: 36, saintees: 37, saintis: 37, adtees: 38, artis: 38, untaalis: 39, untalis: 39,
+  chaalis: 40, chalis: 40, chaali: 40, pachaas: 50, pachas: 50, panjah: 50, saath: 60, sath: 60, sattar: 70, assi: 80, nabbe: 90, sau: 100,
 };
 
+/** The number read from a Hindi/Punjabi word, with what it was heard as and any sound-alike (D-068). */
+function mixedWord(word: string): { value: string; note: string; alternatives: string[] } {
+  const value = String(MIXED_NUMBERS[word]);
+  return { value, note: `"${word}" was read as ${value}.`, alternatives: MIXED_SOUND_ALIKES[word] ?? [] };
+}
+
+type HeardNumber = { value: string; notes: string[]; alternatives: string[] };
 /** A whole slot that is exactly one number: digits, English words ("thirty four"), or one Hindi/Punjabi number word. */
-function slotNumber(words: string[]): string | null {
-  if (words.length === 1 && words[0] in MIXED_NUMBERS) return String(MIXED_NUMBERS[words[0]]);
+function slotNumber(words: string[]): HeardNumber | null {
+  if (words.length === 1 && Object.hasOwn(MIXED_NUMBERS, words[0])) {
+    const w = mixedWord(words[0]);
+    return { value: w.value, notes: [w.note], alternatives: w.alternatives };
+  }
   const n = readNumber(words);
-  return n && n.used === words.length ? n.value : null;
+  return n && n.used === words.length ? { value: n.value, notes: [], alternatives: [] } : null;
 }
 /** A leading number and what follows it ("30 boxes" → 30 + boxes). */
-function leadingNumber(words: string[]): { value: string; rest: string[] } | null {
-  if (words.length && words[0] in MIXED_NUMBERS) return { value: String(MIXED_NUMBERS[words[0]]), rest: words.slice(1) };
+function leadingNumber(words: string[]): (HeardNumber & { rest: string[] }) | null {
+  if (words.length && Object.hasOwn(MIXED_NUMBERS, words[0])) {
+    const w = mixedWord(words[0]);
+    return { value: w.value, notes: [w.note], alternatives: w.alternatives, rest: words.slice(1) };
+  }
   const n = readNumber(words);
-  return n ? { value: n.value, rest: words.slice(n.used) } : null;
+  return n ? { value: n.value, notes: [], alternatives: [], rest: words.slice(n.used) } : null;
 }
 
 const DELIVERY_WORDS = /\b(?:kal|parso|parson|delivery|deliver\w*|bhej\w*|bhejo)\b/;
@@ -89,8 +112,8 @@ export function fromCodeMixed(text: string): CodeMixed | null {
   if ((m = main.match(new RegExp(String.raw`^(.+?)\s+${FOR}\s+(.+?)\s+${QTY}\s+(.+?)\s+${VERB}$`)))) {
     const n = slotNumber(m[3].split(" "));
     if (!n) return { reason: `No clear quantity was heard ("${m[3]}"). Nothing was changed; say the number again.` };
-    const english = `change ${clean(m[2])} quantity to ${n} for ${clean(m[1])}`;
-    return { english, understood: understood(english), notes: notSaved(clean(m[1])) };
+    const english = `change ${clean(m[2])} quantity to ${n.value} for ${clean(m[1])}`;
+    return { english, understood: understood(english), notes: [...n.notes, ...notSaved(clean(m[1]))], alternatives: n.alternatives };
   }
   // The product is missing: "<retailer> ke liye quantity <n> kar do"
   if ((m = main.match(new RegExp(String.raw`^(.+?)\s+${FOR}\s+${QTY}\b.*$`)))) {
@@ -100,8 +123,8 @@ export function fromCodeMixed(text: string): CodeMixed | null {
   if ((m = main.match(new RegExp(String.raw`^(.+?)\s+${QTY}\s+(.+?)\s+${VERB}$`))) && !MIXED_MARKERS.test(` ${m[1]} `)) {
     const n = slotNumber(m[2].split(" "));
     if (!n) return { reason: `No clear quantity was heard ("${m[2]}"). Nothing was changed; say the number again.` };
-    const english = `change ${clean(m[1])} quantity to ${n}`;
-    return { english, understood: understood(english), notes: notSaved(null) };
+    const english = `change ${clean(m[1])} quantity to ${n.value}`;
+    return { english, understood: understood(english), notes: [...n.notes, ...notSaved(null)], alternatives: n.alternatives };
   }
   // Add a line: "<retailer> lai <product> de <n> <unit> add kar do" (product optional → asked for)
   if ((m = main.match(new RegExp(String.raw`^(.+?)\s+(?:${FOR}|${IN})\s+(?:(.+?)\s+${OF}\s+)?(.+?)\s+add\s+${VERB}$`)))) {
@@ -111,7 +134,7 @@ export function fromCodeMixed(text: string): CodeMixed | null {
     if (!unit) return { reason: "No unit was heard (boxes, cartons, packets…). Nothing was changed." };
     if (!m[2]) return { reason: `Which product? "${m[3]}" for ${clean(m[1])} names no product. Nothing was changed.` };
     const english = `add ${amount.value} ${unit} ${clean(m[2])} for ${clean(m[1])}`;
-    return { english, understood: understood(english), notes: notSaved(clean(m[1])) };
+    return { english, understood: understood(english), notes: [...amount.notes, ...notSaved(clean(m[1]))], alternatives: amount.alternatives };
   }
   // Looks code-mixed but matches no supported shape: say which part was understood.
   if (MIXED_MARKERS.test(` ${t} `)) {

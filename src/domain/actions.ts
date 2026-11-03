@@ -118,6 +118,8 @@ export interface Proposal {
     before: string | null;
     /** The number may have been misheard (interpreter warnings): the employee must type it, not just accept it. */
     mustRetype?: boolean;
+    /** Spoken numbers that sound alike ("34" / "30", "fourteen" / "forty"): asked about, never chosen (D-068). */
+    alternatives?: string[];
   } | null;
   reasons: string[];
   transcriptionId: string | null;
