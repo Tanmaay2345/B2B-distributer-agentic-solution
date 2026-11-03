@@ -18,6 +18,7 @@ import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type Sp
 import type { BatchRepository, Extractor } from "./ports";
 import { AgentService } from "./agent/orchestrator";
 import { BatchService, DEFAULT_DEMO_LIMITS, DEFAULT_ORG_LIMITS } from "./service";
+import { previewDatabaseProblem } from "./supabase-project";
 
 /** Private Storage bucket created by supabase/migrations (D-042). */
 export const DOCUMENTS_BUCKET = "documents";
@@ -135,6 +136,9 @@ export function supabaseConfig(env: NodeJS.ProcessEnv = process.env): SupabaseCo
   if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(config.url)) throw new ConfigurationError("SUPABASE_URL must be the project's https URL.");
   if (config.secretKey.startsWith("sb_publishable_")) throw new ConfigurationError("SUPABASE_SECRET_KEY holds a publishable key; use the project's secret (service role) key.");
   if ((env.AUTH_MODE || "") !== "supabase") throw new ConfigurationError("PERSISTENCE=supabase requires AUTH_MODE=supabase.");
+  // Preview must not use the Production database once PRODUCTION_SUPABASE_REF is set (D-070).
+  const previewProblem = previewDatabaseProblem(env);
+  if (previewProblem) throw new ConfigurationError(previewProblem);
   return config;
 }
 

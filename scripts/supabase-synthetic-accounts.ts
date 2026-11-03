@@ -21,7 +21,8 @@ const ACCOUNTS = [
   { key: "A", org: `${SYNTHETIC_PREFIX} — Distributor A`, email: "kirana-synthetic-a@example.com" },
   { key: "B", org: `${SYNTHETIC_PREFIX} — Distributor B`, email: "kirana-synthetic-b@example.com" },
 ] as const;
-const ENV_FILE = ".env.supabase-test.local";
+// SUPABASE_TEST_ENV_FILE lets the Preview project keep its own file (D-070), so Production test sign-ins are never overwritten.
+const ENV_FILE = process.env.SUPABASE_TEST_ENV_FILE?.trim() || ".env.supabase-test.local";
 
 function readEnvFile(): Record<string, string> {
   if (!existsSync(ENV_FILE)) return {};

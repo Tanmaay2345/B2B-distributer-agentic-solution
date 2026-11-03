@@ -1,7 +1,7 @@
 /**
  * Read-only check of the Supabase connection (DESIGN.md §E.18):  npm run check:supabase
  *
- * Uses .env.local. Verifies, without changing anything and without printing any secret:
+ * Uses .env.local (or, for the separate Preview project, .env.preview.local via `npm run check:supabase:preview`). Verifies, without changing anything and without printing any secret:
  *   1. the settings the app needs are present and consistent;
  *   2. DATABASE_URL connects, and the schema from supabase/migrations is there (tables, RLS, policies);
  *   3. SUPABASE_SECRET_KEY works for Storage and the private `documents` bucket exists;
@@ -11,6 +11,7 @@
 import { createClient } from "@supabase/supabase-js";
 import postgres from "postgres";
 import { DOCUMENTS_BUCKET, persistenceMode, supabaseConfig } from "../src/server/container";
+import { supabaseProjectRef } from "../src/server/supabase-project";
 
 const TABLES = ["organizations", "memberships", "batches", "batch_edits", "extractions", "approvals", "draft_orders", "draft_order_lines", "transcriptions", "proposals", "clarifications", "audit_events"];
 let failures = 0;
@@ -28,6 +29,12 @@ async function main() {
     if (persistenceMode() !== "supabase") bad("PERSISTENCE is not \"supabase\" — the app would keep using the local store (DATA_DIR).");
     config = supabaseConfig();
     ok(`all Supabase settings present; project ${new URL(config.url).host}`);
+    // D-070: which project this is, and whether it is the Production one (refs are not secret).
+    const ref = supabaseProjectRef(config.url);
+    const production = process.env.PRODUCTION_SUPABASE_REF?.trim().toLowerCase();
+    if (supabaseProjectRef(config.databaseUrl) !== ref) bad("DATABASE_URL and SUPABASE_URL belong to different Supabase projects.");
+    if (production && ref === production) bad(`this is the Production project (${production}); a Preview database must be a different project.`);
+    else if (production) ok(`not the Production project (${production})`);
     if (process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() !== config.url) bad("NEXT_PUBLIC_SUPABASE_URL must equal SUPABASE_URL (the sign-in page uses it).");
     for (const k of Object.keys(process.env)) if (k.startsWith("NEXT_PUBLIC_") && /SECRET|SERVICE|DATABASE|PASSWORD/i.test(k)) bad(`${k}: a NEXT_PUBLIC_ variable is sent to every browser — never put a secret in one.`);
   } catch (e) {
