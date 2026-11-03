@@ -32,7 +32,27 @@ export interface RetailerSummary {
   /** Documents still in review that name this retailer (no order yet). */
   pending: RetailerPendingRef[];
   lastActivity: string;
+  /**
+   * What this retailer ordered (D-073), from its draft orders and documents in review: one entry per product and
+   * unit (different units are never added together). `quantity` is null when a quantity was missing or unclear.
+   */
+  products: RetailerProduct[];
+  /** Delivery notes as written on its slips / orders, newest first, without repeats. */
+  deliveryNotes: string[];
 }
+
+export interface RetailerProduct {
+  name: string;
+  unit: string | null;
+  quantity: number | null;
+  lines: number;
+}
+
+/**
+ * Store details the data model does not hold yet (no retailer master data, D-062). Shown as "not recorded" for each
+ * store rather than assumed: stores differ in category and needs, so nothing is filled in for them.
+ */
+export const RETAILER_DETAILS_NOT_RECORDED = ["Category", "Contact", "Address"] as const;
 
 export function retailerKey(name: string): string {
   return name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
@@ -45,7 +65,7 @@ export function summariseRetailers(orders: OrderDraft[], batches: Batch[]): Reta
     const key = retailerKey(name);
     let r = byKey.get(key);
     if (!r) {
-      r = { key, name: name.trim().replace(/\s+/g, " "), orders: [], pending: [], lastActivity: at };
+      r = { key, name: name.trim().replace(/\s+/g, " "), orders: [], pending: [], lastActivity: at, products: [], deliveryNotes: [] };
       byKey.set(key, r);
     }
     if (at > r.lastActivity) {
@@ -55,9 +75,28 @@ export function summariseRetailers(orders: OrderDraft[], batches: Batch[]): Reta
     return r;
   };
 
+  const notes = new Map<string, { text: string; at: string }[]>();
+  const note = (r: RetailerSummary, text: string | null | undefined, at: string) => {
+    const t = text?.trim();
+    if (t) notes.set(r.key, [...(notes.get(r.key) ?? []), { text: t, at }]);
+  };
+  const product = (r: RetailerSummary, name: string | null | undefined, unit: string | null | undefined, quantity: unknown) => {
+    const n = name?.trim();
+    if (!n) return;
+    const u = unit?.trim() || null;
+    let p = r.products.find((x) => x.name.toLowerCase() === n.toLowerCase() && (x.unit ?? "").toLowerCase() === (u ?? "").toLowerCase());
+    if (!p) r.products.push((p = { name: n, unit: u, quantity: 0, lines: 0 }));
+    p.lines += 1;
+    const q = typeof quantity === "number" ? quantity : typeof quantity === "string" && quantity.trim() !== "" ? Number(quantity) : NaN;
+    p.quantity = p.quantity === null || !Number.isFinite(q) ? null : p.quantity + q;
+  };
+
   for (const o of orders) {
     if (!o.header.partyName.trim()) continue;
-    entry(o.header.partyName, o.source.approvedAt).orders.push({
+    const r = entry(o.header.partyName, o.source.approvedAt);
+    for (const l of o.lines) product(r, l.itemName, l.unit, l.qnty);
+    note(r, o.header.narration, o.source.approvedAt);
+    r.orders.push({
       orderId: o.id,
       batchId: o.batchId,
       documentName: o.source.documentName,
@@ -73,7 +112,12 @@ export function summariseRetailers(orders: OrderDraft[], batches: Batch[]): Reta
     for (const g of b.review.groups) {
       const name = g.retailerName.value?.trim();
       if (!name) continue; // an unnamed retailer is a review issue on the document, not a retailer
-      entry(name, b.createdAt).pending.push({
+      const r = entry(name, b.createdAt);
+      for (const row of b.review.rows.filter((x) => x.groupId === g.id)) {
+        product(r, row.productName.value, row.unit.value, row.quantity.status === "present" ? row.quantity.value : null);
+      }
+      note(r, g.deliveryOrInstructions.value, b.createdAt);
+      r.pending.push({
         batchId: b.id,
         documentName: b.document.originalName,
         uploadedAt: b.createdAt,
@@ -86,6 +130,12 @@ export function summariseRetailers(orders: OrderDraft[], batches: Batch[]): Reta
   for (const r of all) {
     r.orders.sort((a, b) => b.approvedAt.localeCompare(a.approvedAt));
     r.pending.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
+    r.products.sort((a, b) => a.name.localeCompare(b.name) || (a.unit ?? "").localeCompare(b.unit ?? ""));
+    const seen = new Set<string>();
+    r.deliveryNotes = (notes.get(r.key) ?? [])
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .map((n) => n.text)
+      .filter((t) => !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase()));
   }
   return all.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity) || a.name.localeCompare(b.name));
 }

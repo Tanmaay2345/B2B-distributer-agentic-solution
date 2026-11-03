@@ -43,7 +43,7 @@ describe("workspace assistant box", () => {
     await waitFor(() => expect(onNavigate).toHaveBeenCalledWith("needs_review"));
     expect(calls[0].body).toMatchObject({ text: "show documents that need review", context: { batchId: "b1" } });
     expect(screen.getByText("Showing the documents that need review.")).toBeTruthy();
-    expect(navigationHref("needs_review")).toBe("/records?filter=attention");
+    expect(navigationHref("needs_review")).toBe("/retailers?all=1&filter=attention");
   });
 
   it("only OFFERS reading: nothing is read until 'Read document' is pressed; 'Not now' reads nothing", async () => {

@@ -8,7 +8,7 @@ import { ErrorNote } from "@/components/assistant";
 import { retailerKey } from "@/domain/retailers";
 import type { OrderDraft } from "@/domain/types";
 import type { AwaitingReview } from "@/server/service";
-import { recordHref } from "@/components/opening";
+import { documentHref } from "@/components/opening";
 
 /**
  * Order (D-062): the organisation's draft orders, one per retailer per approved document (never
@@ -112,7 +112,7 @@ function Orders() {
                         </ul>
                       </td>
                       <td className="small">
-                        <Link href={recordHref(o.batchId)}>{o.source.documentName}</Link>
+                        <Link href={documentHref(o.batchId)}>{o.source.documentName}</Link>
                       </td>
                       <td>{formatDate(o.header.voucherDate)}</td>
                       <td>
@@ -145,7 +145,7 @@ function Orders() {
                   {awaiting.map((d) => (
                     <tr key={d.batchId}>
                       <td>
-                        <Link href={recordHref(d.batchId)}>{d.documentName}</Link> {d.demo && <span className="badge demo">DEMO DATA</span>}
+                        <Link href={documentHref(d.batchId)}>{d.documentName}</Link> {d.demo && <span className="badge demo">DEMO DATA</span>}
                       </td>
                       <td>{new Date(d.uploadedAt).toLocaleString("en-IN")}</td>
                       <td className="small">
@@ -157,7 +157,7 @@ function Orders() {
                         {!key && d.unassignedLines > 0 && <div className="muted">{d.unassignedLines} line(s) without a retailer</div>}
                       </td>
                       <td>
-                        <Link className="btn" href={recordHref(d.batchId)}>Continue review</Link>
+                        <Link className="btn" href={documentHref(d.batchId)}>Continue review</Link>
                       </td>
                     </tr>
                   ))}

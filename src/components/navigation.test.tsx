@@ -3,13 +3,13 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent } from "@/domain/types";
 import { ActivityPanel } from "./activity";
-import { RECORDS_HREF, UPLOAD_HREF, recordHref } from "./opening";
+import { RETAILERS_HREF, RETAILERS_OVERVIEW_HREF, UPLOAD_HREF, documentHref } from "./opening";
 import { DocumentList, reviewStatus } from "./status";
 
 /**
- * D-072: Records is the central place for uploaded documents and their data; Upload Doc only uploads. The old
- * addresses keep working, the overview shows processing and review status, and the activity says how each change
- * arrived (spoken, typed, in the app, automatic, undo).
+ * D-072/D-073: the extracted information lives in Retailers (retailer-wise tables per document, plus the store
+ * directory); Upload Doc only uploads; Order keeps the draft orders. Old addresses (/records…, /batches/:id,
+ * /documents) keep working, the overview shows status and review status, and the activity says how each change arrived.
  */
 let pathname = "/";
 vi.mock("next/navigation", async (real) => ({ ...(await real<typeof import("next/navigation")>()), usePathname: () => pathname }));
@@ -18,11 +18,15 @@ afterEach(cleanup);
 describe("sidebar", () => {
   it.each([
     ["/", "Upload Doc"],
-    ["/records", "Records"],
-    ["/records/b1", "Records"],
-    ["/batches/b1", "Records"],
-    ["/documents", "Records"],
+    ["/retailers", "Retailers"],
+    ["/retailers/documents/b1", "Retailers"],
+    ["/retailers/raju%20general%20store", "Retailers"],
+    ["/records/b1", "Retailers"],
+    ["/batches/b1", "Retailers"],
+    ["/documents", "Retailers"],
     ["/orders", "Order"],
+    ["/orders/o1", "Order"],
+    ["/assistant", "Voice Assistant"],
   ])("%s highlights %s, and only it", async (path, active) => {
     pathname = path;
     const { Sidebar } = await import("./sidebar");
@@ -32,7 +36,7 @@ describe("sidebar", () => {
     expect(current.map((a) => a.textContent)).toEqual([active]);
   });
 
-  it("lists Upload Doc then Records, and no separate Documents item", async () => {
+  it("lists Upload Doc, Retailers, Order, Voice Assistant — in that order, nothing else", async () => {
     pathname = "/";
     const { Sidebar } = await import("./sidebar");
     render(<Sidebar />);
@@ -40,32 +44,36 @@ describe("sidebar", () => {
     expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
       ["Distributer Workspace", "/"],
       ["Upload Doc", UPLOAD_HREF],
-      ["Records", RECORDS_HREF],
+      ["Retailers", RETAILERS_HREF],
       ["Order", "/orders"],
-      ["Retailers", "/retailers"],
       ["Voice Assistant", "/assistant"],
     ]);
   });
 });
 
 describe("addresses", () => {
-  it("a document opens in Records; ids are encoded", () => {
-    expect(recordHref("a3f1613f-90ef")).toBe("/records/a3f1613f-90ef");
-    expect(recordHref("a/b")).toBe("/records/a%2Fb");
+  it("a document's extracted tables open in Retailers; ids are encoded", () => {
+    expect(documentHref("a3f1613f-90ef")).toBe("/retailers/documents/a3f1613f-90ef");
+    expect(documentHref("a/b")).toBe("/retailers/documents/a%2Fb");
+    expect(RETAILERS_OVERVIEW_HREF).toBe("/retailers?all=1");
   });
 
   const target = (e: unknown) => String((e as { digest?: string }).digest).split(";").slice(2, -2).join(";");
-  it("/batches/:id (with its query) and /documents?filter= redirect to Records", async () => {
+  it("/batches/:id and /records/:id (with their query), /documents and /records redirect to Retailers", async () => {
     const { default: oldDoc } = await import("@/app/batches/[id]/page");
+    const { default: oldRecord } = await import("@/app/records/[id]/page");
     const { default: oldList } = await import("@/app/documents/page");
-    await expect(oldDoc({ params: Promise.resolve({ id: "b1" }), searchParams: Promise.resolve({ assistant: "1" }) })).rejects.toSatisfy((e) => target(e) === "/records/b1?assistant=1");
-    await expect(oldDoc({ params: Promise.resolve({ id: "b1" }), searchParams: Promise.resolve({}) })).rejects.toSatisfy((e) => target(e) === "/records/b1");
-    await expect(oldList({ searchParams: Promise.resolve({ filter: "attention" }) })).rejects.toSatisfy((e) => target(e) === "/records?filter=attention");
-    await expect(oldList({ searchParams: Promise.resolve({}) })).rejects.toSatisfy((e) => target(e) === "/records");
+    const { default: oldRecords } = await import("@/app/records/page");
+    await expect(oldDoc({ params: Promise.resolve({ id: "b1" }), searchParams: Promise.resolve({ assistant: "1" }) })).rejects.toSatisfy((e) => target(e) === "/retailers/documents/b1?assistant=1");
+    await expect(oldDoc({ params: Promise.resolve({ id: "b1" }), searchParams: Promise.resolve({}) })).rejects.toSatisfy((e) => target(e) === "/retailers/documents/b1");
+    await expect(oldRecord({ params: Promise.resolve({ id: "b2" }), searchParams: Promise.resolve({}) })).rejects.toSatisfy((e) => target(e) === "/retailers/documents/b2");
+    await expect(oldList({ searchParams: Promise.resolve({ filter: "attention" }) })).rejects.toSatisfy((e) => target(e) === "/retailers?all=1&filter=attention");
+    await expect(oldList({ searchParams: Promise.resolve({}) })).rejects.toSatisfy((e) => target(e) === "/retailers?all=1");
+    await expect(oldRecords({ searchParams: Promise.resolve({}) })).rejects.toSatisfy((e) => target(e) === "/retailers?all=1");
   });
 });
 
-describe("Records overview", () => {
+describe("documents overview (in Retailers)", () => {
   it("review status: to fix, ready, approved, or not in review", () => {
     expect(reviewStatus({ status: "in_review", blockingCount: 3 })).toBe("3 to fix before approval");
     expect(reviewStatus({ status: "in_review", blockingCount: 0 })).toBe("Ready to approve");
@@ -84,7 +92,7 @@ describe("Records overview", () => {
     expect(headers).toEqual(["Uploaded", "File", "Status", "Review", "Next step", "Retailers", "Product lines"]);
     const row = screen.getAllByRole("row")[1];
     expect(row.textContent).toContain("Ready to approve");
-    expect(within(row).getByRole("link", { name: "s02-e2e-run3.jpg" }).getAttribute("href")).toBe("/records/a3f1613f");
+    expect(within(row).getByRole("link", { name: "s02-e2e-run3.jpg" }).getAttribute("href")).toBe("/retailers/documents/a3f1613f");
     expect(within(row).getAllByRole("cell").slice(-2).map((c) => c.textContent)).toEqual(["3", "6"]);
   });
 });
@@ -112,5 +120,12 @@ describe("activity history", () => {
     expect(items[2]).toMatch(/^Spoken.*Spoken — heard as: “change colgate quantity to 30 for raju general store”/);
     expect(items[3]).toMatch(/^Automatic.*Extraction completed/);
     expect(items[4]).toMatch(/^In app.*Uploaded s02.jpg/);
+  });
+});
+
+describe("store directory cards (D-073)", () => {
+  it("each store has its own card; category, contact and address show as not recorded — never assumed", async () => {
+    const { RETAILER_DETAILS_NOT_RECORDED } = await import("@/domain/retailers");
+    expect([...RETAILER_DETAILS_NOT_RECORDED]).toEqual(["Category", "Contact", "Address"]);
   });
 });

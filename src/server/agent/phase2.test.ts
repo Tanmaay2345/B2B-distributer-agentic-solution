@@ -660,7 +660,7 @@ describe("Step 8 — the final report covers every selected document", () => {
     expect(t.state).toBe("partially_completed");
     const rows = t.outcome!.documents!;
     const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
-    expect(byName["s02.png"]).toMatchObject({ result: "approved", read: true, corrections: 0, link: `/records/${s02.id}`, reason: null });
+    expect(byName["s02.png"]).toMatchObject({ result: "approved", read: true, corrections: 0, link: `/retailers/documents/${s02.id}`, reason: null });
     expect(byName["s02.png"].orderIds).toHaveLength(3);
     expect(byName["s04.png"]).toMatchObject({ result: "needs_attention", read: true, corrections: 1, orderIds: [], reason: expect.stringMatching(/Unit is missing/) });
     expect(byName["s01.png"]).toMatchObject({ result: "failed", read: false, reason: expect.stringMatching(/Extraction failed unexpectedly/) });

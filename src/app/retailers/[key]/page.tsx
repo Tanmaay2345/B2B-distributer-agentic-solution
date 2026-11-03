@@ -4,8 +4,8 @@ import Link from "next/link";
 import { use, useCallback, useEffect, useState } from "react";
 import { api, formatDate, type ApiError } from "@/components/api";
 import { ErrorNote } from "@/components/assistant";
-import type { RetailerSummary } from "@/domain/retailers";
-import { recordHref } from "@/components/opening";
+import { RETAILER_DETAILS_NOT_RECORDED, type RetailerSummary } from "@/domain/retailers";
+import { documentHref } from "@/components/opening";
 
 /** One retailer: its draft orders and the documents in review that name it (D-062). */
 export default function RetailerPage({ params }: { params: Promise<{ key: string }> }) {
@@ -49,7 +49,61 @@ export default function RetailerPage({ params }: { params: Promise<{ key: string
             <img src="/figma/online-shop.png" alt="" width={24} height={24} />
             {retailer.name}
           </h1>
-          <p className="small muted">Profile details (address, phone, Diamond party code) are not stored yet; only what the documents show.</p>
+          <h2 className="section-title">Store details</h2>
+          <dl className="retailer-details" aria-label="Store details">
+            {RETAILER_DETAILS_NOT_RECORDED.map((label) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd className="muted">Not recorded</dd>
+              </div>
+            ))}
+            <div>
+              <dt>Diamond party code</dt>
+              <dd className="muted">Not recorded</dd>
+            </div>
+            <div>
+              <dt>Delivery notes</dt>
+              <dd>
+                {retailer.deliveryNotes.length === 0 ? (
+                  <span className="muted">None on its documents</span>
+                ) : (
+                  retailer.deliveryNotes.map((n) => <div key={n}>“{n}”</div>)
+                )}
+              </dd>
+            </div>
+          </dl>
+          <p className="small muted">
+            Category, contact and address are not stored for any store yet (no retailer master data), so nothing is assumed here; the rest comes
+            from this store&apos;s own documents and orders.
+          </p>
+
+          <h2 className="section-title">Products ordered ({retailer.products.length})</h2>
+          {retailer.products.length === 0 ? (
+            <p className="muted">No products yet.</p>
+          ) : (
+            <div className="table-scroll">
+              <table className="grid list-table">
+                <thead>
+                  <tr>
+                    <th>Product</th>
+                    <th>Unit</th>
+                    <th className="num">Total quantity</th>
+                    <th className="num">Lines</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {retailer.products.map((p) => (
+                    <tr key={`${p.name}|${p.unit ?? ""}`}>
+                      <td>{p.name}</td>
+                      <td>{p.unit ?? <span className="muted">not written</span>}</td>
+                      <td className="num">{p.quantity ?? <span className="muted" title="A quantity was missing or unclear">?</span>}</td>
+                      <td className="num">{p.lines}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           <h2 className="section-title">Draft orders ({retailer.orders.length})</h2>
           {retailer.orders.length === 0 ? (
@@ -73,7 +127,7 @@ export default function RetailerPage({ params }: { params: Promise<{ key: string
                         <Link href={`/orders/${o.orderId}`}>Draft order</Link> {o.demo && <span className="badge demo">DEMO DATA</span>}
                       </td>
                       <td className="small">
-                        <Link href={recordHref(o.batchId)}>{o.documentName}</Link>
+                        <Link href={documentHref(o.batchId)}>{o.documentName}</Link>
                       </td>
                       <td>{formatDate(o.voucherDate)}</td>
                       <td>{new Date(o.approvedAt).toLocaleString("en-IN")}</td>
@@ -103,12 +157,12 @@ export default function RetailerPage({ params }: { params: Promise<{ key: string
                   {retailer.pending.map((d) => (
                     <tr key={d.batchId}>
                       <td>
-                        <Link href={recordHref(d.batchId)}>{d.documentName}</Link>
+                        <Link href={documentHref(d.batchId)}>{d.documentName}</Link>
                       </td>
                       <td>{new Date(d.uploadedAt).toLocaleString("en-IN")}</td>
                       <td className="num">{d.lineCount}</td>
                       <td>
-                        <Link className="btn" href={recordHref(d.batchId)}>Continue review</Link>
+                        <Link className="btn" href={documentHref(d.batchId)}>Continue review</Link>
                       </td>
                     </tr>
                   ))}

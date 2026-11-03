@@ -1,0 +1,539 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { use, useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, STATUS_LABEL, api, newRequestId, postJson } from "@/components/api";
+import { ActivityPanel } from "@/components/activity";
+import { CommandAssistant, ErrorNote, WaitingProposals } from "@/components/assistant";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { AgentPanel, IssuesPanel, OrderForms, ReviewEditor } from "@/components/review";
+import { StatusStepper } from "@/components/status";
+import { feedbackCells, type FeedbackCells } from "@/components/row-feedback";
+import { RELOAD_CODES } from "@/components/workflow";
+import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
+import type { Proposal, Transcription } from "@/domain/actions";
+import type { ReviewOp } from "@/domain/review";
+import type { AuditEvent } from "@/domain/types";
+import type { ActionOutcome, BatchView, ProposalDecision } from "@/server/service";
+import { RETAILERS_OVERVIEW_HREF } from "@/components/opening";
+
+/** Refresh while the document is being read. An "uploaded" document is not being read (uploads do not start reading). */
+const POLL_STATUSES = new Set(["extracting"]);
+
+export default function BatchPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = use(params);
+  const router = useRouter();
+  const base = `/api/batches/${id}`;
+  const [view, setView] = useState<BatchView | null>(null);
+  const [error, setError] = useState<{ message: string; code?: string } | null>(null);
+  /** Append-only audit trail (null until loaded, or when it could not be loaded). */
+  const [audit, setAudit] = useState<AuditEvent[] | null>(null);
+  /** True while a typed-command proposal awaits the employee's decision (approval waits for it). */
+  const [commandPending, setCommandPending] = useState(false);
+  /** The proposal the assistant box is showing (not repeated in the waiting list). */
+  const [assistantProposal, setAssistantProposal] = useState<Proposal | null>(null);
+  /** The caller's undecided proposals stored on the server (restored after a reload, OPEN-Q45). */
+  const [waiting, setWaiting] = useState<Proposal[]>([]);
+  /** Proposals decided or found closed in this page; a decision is final, so they never wait again. */
+  const decidedIds = useRef(new Set<string>());
+  /** Proposals that expired or went stale since they were made (told once, not applied). */
+  const [closedProposals, setClosedProposals] = useState<Proposal[]>([]);
+  /** Rows changed by the last applied proposal, valid for the revision it produced [Figma 442:1571–442:2028]. */
+  const [applied, setApplied] = useState<{ cells: FeedbackCells; revision: number; proposalId: string } | null>(null);
+  /**
+   * A decided or closed proposal leaves the waiting list at once, so its cells are not outlined until the
+   * next (slow) reload of the list (D-055).
+   */
+  const forgetWaiting = (...ids: string[]) => {
+    for (const i of ids) decidedIds.current.add(i); // a list request already in flight must not bring them back
+    setWaiting((w) => w.filter((p) => !ids.includes(p.id)));
+  };
+  /** Only a decision the server reports as applied (saved) starts the sweep (D-055). */
+  const markApplied = (decision: { status: string; proposal: Proposal; view?: BatchView }, asked?: Proposal) => {
+    if (decision.status === "applied" || decision.status === "rejected") forgetWaiting(decision.proposal.id, ...(asked ? [asked.id] : []));
+    if (decision.status === "applied" && decision.proposal.appliedRevision !== null) {
+      setApplied({ cells: feedbackCells([decision.proposal], decision.view?.batch.review ?? view?.batch.review ?? null), revision: decision.proposal.appliedRevision, proposalId: decision.proposal.id });
+    }
+  };
+  /** Line the employee last clicked or focused; commands can call it "this product". */
+  const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [correcting, setCorrecting] = useState(false);
+  /** A destructive edit waiting for the employee's decision in the in-page dialog. */
+  const [pending, setPending] = useState<Proposal | null>(null);
+  const [askCancelUpload, setAskCancelUpload] = useState(false);
+  /**
+   * Idempotency keys of edits whose answer never arrived, by edit + revision: retrying the same
+   * edit reuses its key, so the server replays instead of applying it twice (requestId).
+   */
+  const editKeys = useRef(new Map<string, string>());
+  /** Control that opened a confirmation, so keyboard focus can return to it afterwards. */
+  const trigger = useRef<HTMLElement | null>(null);
+  /** Opened from the Voice Assistant page (?assistant=1, D-062): bring the assistant into view once, ready to type or speak. */
+  const assistantShown = useRef(false);
+  const reviewingNow = view?.batch.status === "in_review";
+  useEffect(() => {
+    if (assistantShown.current || !reviewingNow) return;
+    if (new URLSearchParams(window.location.search).get("assistant") !== "1") return;
+    assistantShown.current = true;
+    const panel = document.querySelector<HTMLElement>('section[aria-labelledby="command-h"]');
+    panel?.scrollIntoView({ block: "start" });
+    panel?.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+  }, [reviewingNow]);
+  const dialogOpen = Boolean(pending) || askCancelUpload;
+  useEffect(() => {
+    if (dialogOpen || busy || !trigger.current) return;
+    const el = trigger.current;
+    trigger.current = null;
+    // If the control is gone (e.g. its line was deleted), continue from the review heading.
+    (document.contains(el) ? el : document.getElementById("review-h"))?.focus();
+  }, [dialogOpen, busy]);
+
+  const load = useCallback(async () => {
+    try {
+      setView(await api<BatchView>(base));
+    } catch (e) {
+      const err = e as ApiError;
+      setError({ message: err.message, code: err.code });
+    }
+  }, [base]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const loadProposals = useCallback(async () => {
+    try {
+      const r = await api<{ proposals: Proposal[]; closed: Proposal[] }>(`${base}/proposals`);
+      setWaiting(r.proposals.filter((p) => !decidedIds.current.has(p.id)));
+      if (r.closed.length) setClosedProposals((prev) => [...prev, ...r.closed.filter((c) => !prev.some((p) => p.id === c.id))]);
+    } catch {
+      setWaiting([]); // nothing can be decided from a list that could not be loaded
+    }
+  }, [base]);
+
+  const status = view?.batch.status;
+  const revision = view?.batch.revision;
+  useEffect(() => {
+    if (status !== undefined) loadProposals();
+  }, [status, revision, loadProposals]);
+  // The audit trail changes with every revision or status change; reload it then.
+  useEffect(() => {
+    if (status === undefined) return;
+    api<{ events: AuditEvent[] }>(`${base}/audit`).then((r) => setAudit(r.events), () => setAudit(null));
+  }, [base, status, revision]);
+  useEffect(() => {
+    if (!status || !POLL_STATUSES.has(status)) return;
+    const t = setInterval(load, 1500);
+    return () => clearInterval(t);
+  }, [status, load]);
+
+  /** Message from the server when reading would use a paid external service (asked before anything is read). */
+  const [paidAsk, setPaidAsk] = useState<string | null>(null);
+  /**
+   * "Read document" / "Retry extraction" (D-045): only on this explicit action. The server claims the
+   * document before answering; a paid reader is used only after the employee confirms in the dialog.
+   */
+  const readDocument = (allowPaid = false) =>
+    act(async () => {
+      try {
+        await postJson(`${base}/extract`, allowPaid ? { allowPaid: true } : {});
+        setPaidAsk(null);
+      } catch (e) {
+        if ((e as ApiError).code !== "PAID_CONFIRMATION_REQUIRED") throw e;
+        setPaidAsk((e as ApiError).message); // nothing was read
+      }
+      return api<BatchView>(base);
+    });
+
+  /** Runs an action; on concurrency conflicts reloads so the user sees the current truth. */
+  async function act(fn: () => Promise<BatchView>, rethrow = false) {
+    setBusy(true);
+    setError(null);
+    try {
+      setView(await fn());
+    } catch (e) {
+      const err = e as ApiError;
+      if (RELOAD_CODES.has(err.code)) await load();
+      if (rethrow && err.code === "INVALID_EDIT") throw err; // shown inline next to the field
+      setError({ message: err.message, code: err.code });
+      if (rethrow) throw err;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * Field edits apply immediately. Destructive edits (delete/move line, remove retailer)
+   * come back as a server-side proposal that must be confirmed (D-021, P-016).
+   */
+  const runOp = (op: ReviewOp) => {
+    trigger.current = document.activeElement as HTMLElement | null;
+    const expectedRevision = view!.batch.revision;
+    const key = JSON.stringify([op, expectedRevision]);
+    const requestId = editKeys.current.get(key) ?? newRequestId();
+    editKeys.current.set(key, requestId);
+    return act(async () => {
+      let result;
+      try {
+        result = await postJson<BatchView | { status: "proposal_created"; proposal: Proposal }>(`${base}/edits`, { op, expectedRevision, requestId });
+      } catch (e) {
+        if ((e as ApiError).code !== "NETWORK") editKeys.current.delete(key); // the server answered: a retry is a new request
+        throw e;
+      }
+      editKeys.current.delete(key);
+      if (!("status" in result && result.status === "proposal_created")) return result as BatchView;
+      setPending(result.proposal); // nothing has changed yet; the in-page dialog asks first
+      return view!;
+    }, true);
+  };
+
+  /**
+   * Confirms or rejects one proposal on the server. A spoken/typed quantity or rate is only
+   * applied with the exact number the employee checked (D-033): a different number first
+   * becomes a corrected proposal (validated on the server), which is confirmed with it.
+   */
+  const settle = async (proposal: Proposal, confirmChange: boolean, confirmedValue?: string) => {
+    if (!confirmChange) return postJson<ProposalDecision>(`${base}/proposals/${proposal.id}/reject`, {});
+    let target = proposal;
+    const check = proposal.valueCheck;
+    if (check && confirmedValue !== undefined && Number(confirmedValue) !== Number(check.value)) {
+      const corrected = await postJson<ActionOutcome>(`${base}/proposals/${proposal.id}/correct`, { value: confirmedValue });
+      if (corrected.status !== "proposal_created") throw new ApiError("VALIDATION_FAILED", "The correction could not be prepared. Nothing was changed.");
+      target = corrected.proposal; // the old proposal is superseded on the server
+    }
+    return postJson<ProposalDecision>(`${base}/proposals/${target.id}/confirm`, target.valueCheck ? { confirmedValue } : {});
+  };
+
+  /** Commands refer to the selected line as "this product" (validated on the server). */
+  const commandContext = () => (focusedRowId ? { focusedRowId } : undefined);
+  const trackFocus = (e: React.SyntheticEvent) => {
+    const row = (e.target as HTMLElement).closest?.("[data-row-id]");
+    if (row) setFocusedRowId(row.getAttribute("data-row-id"));
+  };
+
+  /** Recorded command: transcribed on the server (refused when speech is off), then interpreted like typed text. */
+  const sendVoice = async (audio: Uint8Array) => {
+    const form = new FormData();
+    form.append("audio", new Blob([audio as BlobPart], { type: "audio/wav" }), "command.wav");
+    form.append("requestId", newRequestId());
+    form.append("batchId", id);
+    const { transcription } = await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form });
+    return postJson<ActionOutcome>(`${base}/commands`, { transcriptionId: transcription.id, requestId: newRequestId(), context: commandContext() });
+  };
+
+  /** Applies (confirm) or discards (cancel) the pending proposal on the server. */
+  const decide = (confirmChange: boolean) => {
+    const proposal = pending;
+    if (!proposal) return;
+    return act(async () => {
+      try {
+        const decision = await postJson<ProposalDecision>(`${base}/proposals/${proposal.id}/${confirmChange ? "confirm" : "reject"}`, {});
+        markApplied(decision, proposal);
+        return decision.view;
+      } finally {
+        setPending(null);
+        loadProposals();
+      }
+    });
+  };
+
+  /** Applies or discards a proposal restored from the server; the server re-checks it first. */
+  const decideWaiting = (proposal: Proposal, confirmChange: boolean, confirmedValue?: string) =>
+    act(async () => {
+      try {
+        const decision = await settle(proposal, confirmChange, confirmedValue);
+        markApplied(decision, proposal);
+        return decision.view;
+      } finally {
+        loadProposals();
+      }
+    });
+
+  /** Asks the server for a revert proposal; it is applied only if confirmed in the dialog. */
+  const proposeRevert = (event: AuditEvent) => {
+    trigger.current = document.activeElement as HTMLElement | null;
+    return act(async () => {
+      const outcome = await postJson<ActionOutcome>(`${base}/audit/${event.id}/revert`, {});
+      if (outcome.status === "proposal_created") setPending(outcome.proposal);
+      return view!;
+    });
+  };
+
+  /** Typed-command proposals: confirm/reject on the server; reload when the page may be out of date. */
+  const decideCommand = async (proposal: Proposal, confirmChange: boolean, confirmedValue?: string) => {
+    try {
+      const decision = await settle(proposal, confirmChange, confirmedValue);
+      markApplied(decision, proposal);
+      setView(decision.view);
+      return decision.proposal; // the corrected proposal when the number was changed
+    } catch (e) {
+      if ((e as ApiError).code === "PROPOSAL_CLOSED" || (e as ApiError).code === "STALE_PROPOSAL") forgetWaiting(proposal.id);
+      if (RELOAD_CODES.has((e as ApiError).code)) await load();
+      throw e;
+    } finally {
+      loadProposals();
+    }
+  };
+
+  if (!view) {
+    return error ? <ErrorNote error={error} /> : <p className="muted">Loading…</p>;
+  }
+
+  const { batch, issues, proposed, orders, metrics } = view;
+  const isPdf = batch.document.mimeType === "application/pdf";
+  const manual = batch.edits.some((e) => e.action === "manual_entry_started");
+  const restored = waiting.filter((p) => p.id !== assistantProposal?.id && p.id !== pending?.id);
+  const undecided = commandPending || restored.length > 0;
+  const reviewing = batch.status === "in_review";
+  /** Says plainly that the values are a test answer key or sample data, not an AI reading (D-014). */
+  const demoNotice = batch.extraction?.demo ? (
+    <div className="banner warning" role="note">
+      {batch.extraction.provider === "synthetic"
+        ? (reviewing ? "Synthetic test mode: the values above are this test slip's answer key, not an AI reading of the image." : "Synthetic test mode: the values below are this test slip's answer key, not an AI reading of the image.")
+        : (reviewing ? "Demo mode: the values above are built-in sample data, not read from your file." : "Demo mode: the values below are built-in sample data, not read from your file.")}{" "}
+      No AI provider is enabled (see DESIGN.md D-014).
+    </div>
+  ) : null;
+  // Row-change feedback: outline on rows an undecided proposal targets, fill on rows just changed.
+  const feedback = {
+    // The proposal just applied may still be on screen for a moment; it is no longer waiting.
+    pending: feedbackCells([assistantProposal, pending, ...restored].filter((p) => p?.id !== applied?.proposalId), batch.review),
+    applied: applied && applied.revision === batch.revision ? applied.cells : new Map(),
+    appliedKey: applied?.revision ?? 0,
+  };
+
+  /** Document name, status and processing steps (above the content, or below the table while reviewing). */
+  const docHeader = (asHeading: boolean) => (
+    <>
+      <p className="small"><Link href={RETAILERS_OVERVIEW_HREF}>← All documents and stores</Link></p>
+      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginBottom: 16 }}>
+        {asHeading ? (
+          <h1 className="page-title" style={{ margin: 0 }}>{batch.document.originalName}</h1>
+        ) : (
+          <p className="page-title" style={{ margin: 0 }}>{batch.document.originalName}</p>
+        )}
+        <span className={`badge ${batch.status}`} aria-live="polite">{STATUS_LABEL[batch.status]}</span>
+        {batch.extraction?.demo && <span className="badge demo">DEMO DATA — document was not read</span>}
+      </div>
+      <StatusStepper status={batch.status} manual={manual} />
+    </>
+  );
+  const docViewer = (
+    <section className="panel doc-viewer" aria-label="Uploaded document">
+      <h2>Salesperson document</h2>
+      {isPdf ? (
+        <iframe src={`${base}/document`} title="Uploaded PDF" />
+      ) : (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={`${base}/document`} alt="Uploaded salesperson record" />
+      )}
+      <p className="small muted">
+        {(batch.document.sizeBytes / 1024).toFixed(0)} KB · uploaded {new Date(batch.createdAt).toLocaleString("en-IN")}
+      </p>
+    </section>
+  );
+
+  return (
+    <>
+      {pending && (
+        <ConfirmDialog
+          question={pending.preview.question}
+          details={pending.reasons}
+          confirmLabel={pending.preview.confirmLabel}
+          busy={busy}
+          onConfirm={() => decide(true)}
+          onCancel={() => decide(false)}
+        />
+      )}
+      {paidAsk && (
+        <ConfirmDialog
+          question="Read this document with a paid service?"
+          details={[paidAsk, "The document is sent to that external service and the reading is charged."]}
+          confirmLabel="Read with paid service"
+          cancelLabel="Don't read"
+          busy={busy}
+          onConfirm={() => void readDocument(true)}
+          onCancel={() => setPaidAsk(null)}
+        />
+      )}
+      {askCancelUpload && (
+        <ConfirmDialog
+          question="Cancel this upload? Nothing will be populated and this document can no longer be reviewed. You can upload it again later."
+          confirmLabel="Cancel upload"
+          cancelLabel="Keep upload"
+          busy={busy}
+          onConfirm={() => act(() => postJson<BatchView>(`${base}/cancel`, {})).finally(() => setAskCancelUpload(false))}
+          onCancel={() => setAskCancelUpload(false)}
+        />
+      )}
+      {!reviewing && docHeader(true)}
+      {reviewing && <h1 className="visually-hidden">Review {batch.document.originalName}</h1>}
+
+      {error && <ErrorNote error={error} />}
+      {closedProposals.length > 0 && (
+        <WaitingProposals proposals={[]} closed={closedProposals} busy={busy} onDecide={() => {}} onDismissClosed={() => setClosedProposals([])} />
+      )}
+      {!reviewing && demoNotice}
+
+      {reviewing && batch.review && proposed ? (
+        <>
+          {/* [Figma 442:2] The review screen starts with the retailer title and its item table (D-041). */}
+          <section aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
+            <h2 id="review-h" tabIndex={-1} className="visually-hidden">Review extracted information</h2>
+            <ReviewEditor review={batch.review} issues={issues} disabled={busy} run={runOp} feedback={feedback} />
+            <p className="small muted">
+              Click a value to correct it. Values without a tag were read from the document; <span className="tag manual">EDITED</span> = set
+              by you, <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
+            </p>
+          </section>
+          {/* Below the tables while reviewing, so the screen starts with the retailer title as in Figma 442:2 (D-060). */}
+          {demoNotice}
+          <AgentPanel
+            proposed={proposed}
+            busy={busy}
+            blockedReason={undecided ? "Decide on the proposed changes below before approving." : undefined}
+            correcting={correcting}
+            onApprove={() => act(() => postJson<BatchView>(`${base}/confirm`, { revision: proposed.revision }))}
+            onRequestCorrection={() => {
+              setCorrecting(true);
+              document.getElementById("issues-h")?.scrollIntoView({ behavior: "smooth" });
+            }}
+            onCancel={() => {
+              trigger.current = document.activeElement as HTMLElement | null;
+              setAskCancelUpload(true);
+            }}
+          />
+          <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} />
+          <section className="panel" aria-labelledby="command-h">
+            <h2 id="command-h">Ask the assistant to change something</h2>
+            <CommandAssistant
+              disabled={busy}
+              send={(text, requestId) => postJson<ActionOutcome>(`${base}/commands`, { text, requestId, context: commandContext() })}
+              sendVoice={sendVoice}
+              onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
+              decide={decideCommand}
+              resolveClarification={async (clarificationId, candidateId) => {
+                try {
+                  return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId });
+                } catch (e) {
+                  if (RELOAD_CODES.has((e as ApiError).code)) await load();
+                  throw e;
+                }
+              }}
+              cancelClarification={(clarificationId) => postJson(`${base}/clarifications/${clarificationId}/cancel`, {})}
+              closedProposalIds={closedProposals.map((p) => p.id)}
+              onPendingChange={setCommandPending}
+              onProposalChange={(p) => {
+                setAssistantProposal(p);
+                loadProposals();
+              }}
+            />
+          </section>
+          <IssuesPanel issues={issues} />
+          {batch.review.documentNotes.length > 0 && (
+            <div className="banner info">
+              <strong>Notes from the document:</strong>
+              <ul className="small">{batch.review.documentNotes.map((n, i) => <li key={i}>{n}</li>)}</ul>
+            </div>
+          )}
+          <section aria-label="Document" style={{ marginTop: 32 }}>
+            {docHeader(false)}
+            {docViewer}
+          </section>
+        </>
+      ) : (
+        <div className="workspace">
+          {docViewer}
+          <div>
+          {POLL_STATUSES.has(batch.status) && !view.canRetryExtraction && (
+            <div className="banner info" role="status">Reading the document… this usually takes under a minute. If the reading service is busy, this page says so and you can retry or enter the order manually.</div>
+          )}
+
+          {batch.status === "uploaded" && (
+            <div className="panel">
+              <div className="banner info" role="status">
+                Uploaded and stored. This document has not been read yet — nothing was sent to a reading service.
+              </div>
+              <div className="agent actions" style={{ display: "flex", gap: 8 }}>
+                <button className="btn primary" disabled={busy} onClick={() => void readDocument()}>
+                  {busy ? "Starting…" : "Read document"}
+                </button>
+                <button className="btn danger" disabled={busy} onClick={(e) => { trigger.current = e.currentTarget; setAskCancelUpload(true); }}>
+                  Cancel upload
+                </button>
+              </div>
+            </div>
+          )}
+
+          {view.canRetryExtraction && (
+            <div className="panel">
+              <div className="banner error" role="alert">
+                {batch.status === "extracting"
+                  ? "Extraction did not finish (the server may have restarted). You can retry it or enter the order manually."
+                  : `Extraction failed: ${batch.extraction?.error ?? "unknown error"}`}
+              </div>
+              <div className="agent actions" style={{ display: "flex", gap: 8 }}>
+                <button className="btn primary" disabled={busy} onClick={() => void readDocument()}>
+                  Retry extraction
+                </button>
+                <button className="btn" disabled={busy} onClick={() => act(() => postJson<BatchView>(`${base}/manual`, {}))}>
+                  Enter manually instead
+                </button>
+                <button className="btn danger" disabled={busy} onClick={(e) => { trigger.current = e.currentTarget; setAskCancelUpload(true); }}>
+                  Cancel upload
+                </button>
+              </div>
+            </div>
+          )}
+
+          {batch.status === "cancelled" && <div className="banner warning">This upload was cancelled. Nothing was populated.</div>}
+
+          {/* The assistant (typed or spoken, D-046). "Read this document" is only offered; the button below it reads. */}
+          <WorkspaceCommand batchId={id} onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))} onRead={() => readDocument()} />
+
+          {batch.status === "populated" && (
+            <>
+              <div className="banner ok" role="status">
+                Approved {batch.population && new Date(batch.population.populatedAt).toLocaleString("en-IN")}: populated{" "}
+                {orders.length} order-entry form{orders.length === 1 ? "" : "s"}, one per retailer.
+                {metrics && (
+                  <span className="small">
+                    {" "}
+                    {metrics.corrections} correction{metrics.corrections === 1 ? "" : "s"} during review
+                    {metrics.reviewSeconds !== null && ` · review took ${Math.max(1, Math.round(metrics.reviewSeconds / 60))} min`}
+                  </span>
+                )}
+              </div>
+              <OrderForms orders={orders} linkToOrder />
+            </>
+          )}
+
+          </div>
+        </div>
+      )}
+
+      {audit && audit.length > 0 ? (
+        <ActivityPanel
+          events={audit}
+          disabled={busy}
+          onRevert={batch.status === "in_review" ? proposeRevert : undefined}
+        />
+      ) : batch.edits.length > 0 && (
+        // Records from before the audit trail existed (v1.0) only have the batch's own change log.
+        <details className="panel">
+          <summary>Change history ({batch.edits.length})</summary>
+          <ol className="small">
+            {batch.edits.map((e, i) => (
+              <li key={i}>
+                {new Date(e.at).toLocaleTimeString("en-IN")} — {e.summary}
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
+    </>
+  );
+}
+

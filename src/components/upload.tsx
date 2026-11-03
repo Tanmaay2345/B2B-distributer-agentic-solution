@@ -9,7 +9,7 @@ import { SignInPrompt } from "./assistant";
 import { ConfirmDialog } from "./confirm-dialog";
 import { StatusStepper } from "./status";
 import { recoveryHint } from "./workflow";
-import { recordHref } from "./opening";
+import { documentHref } from "./opening";
 
 /** What the upload screen needs from the backend (the page passes the real API calls). */
 export interface UploadDeps {
@@ -234,7 +234,7 @@ export function UploadPanel({
               {state.error.code === "UNAUTHENTICATED" ? <SignInPrompt what="and upload documents" /> : recoveryHint(state.error.code) && <span className="hint">{recoveryHint(state.error.code)}</span>}
               {state.error.batchId && (
                 <span className="hint">
-                  <Link href={recordHref(state.error.batchId)}>Open the existing upload in Records</Link>
+                  <Link href={documentHref(state.error.batchId)}>Open the existing upload in Retailers</Link>
                 </span>
               )}
             </div>
@@ -406,8 +406,8 @@ function Tracking({
           </button>
         )}
         {(status === "uploaded" || status === "in_review" || status === "populated") && (
-          <Link className={`btn${status === "uploaded" ? "" : " primary"}`} href={recordHref(batchId)}>
-            Open in Records
+          <Link className={`btn${status === "uploaded" ? "" : " primary"}`} href={documentHref(batchId)}>
+            Open in Retailers
           </Link>
         )}
         {(status === "extraction_failed" || stuck) && doc?.canRetryExtraction && (
