@@ -7,7 +7,7 @@ import { api, type ApiError } from "@/components/api";
 import { ErrorNote } from "@/components/assistant";
 import type { BatchSummary } from "@/components/status";
 import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
-import { recordHref } from "@/components/opening";
+import { documentHref } from "@/components/opening";
 
 /**
  * Voice Assistant (D-062). Spoken or typed instructions go through the same server path as everywhere
@@ -101,7 +101,7 @@ export default function AssistantPage() {
                     <td className="num">{d.retailerCount}</td>
                     <td className="num">{d.rowCount}</td>
                     <td>
-                      <Link className="btn primary" href={`${recordHref(d.id)}?assistant=1`}>
+                      <Link className="btn primary" href={`${documentHref(d.id)}?assistant=1`}>
                         Open with assistant
                       </Link>
                     </td>

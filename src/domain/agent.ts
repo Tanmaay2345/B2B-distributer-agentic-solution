@@ -230,7 +230,7 @@ export function reportRows(docs: AgentDocument[]): AgentReportRow[] {
     return {
       batchId: d.batchId,
       name: d.name,
-      link: `/records/${d.batchId}`, // the document workspace in Records (D-072)
+      link: `/retailers/documents/${d.batchId}`, // the document's retailer-wise tables in Retailers (D-073)
       result,
       // Only a successful read counts ("reading attempted, failed: …" does not).
       read: d.done.some((x) => /^read \(/.test(x)),

@@ -10,7 +10,7 @@ import { workspaceMessage } from "./workspace-command";
 import { ApiError, api, postJson } from "./api";
 import { ConfirmDialog } from "./confirm-dialog";
 import { micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
-import { recordHref } from "./opening";
+import { documentHref } from "./opening";
 
 /**
  * Minimal panel for the deterministic agent (D-034, Phase 1): start a task by typing or
@@ -253,7 +253,7 @@ export function AgentPanel({
                 {task.documents.map((d) => (
                   <tr key={d.batchId}>
                     <td>
-                      <a href={recordHref(d.batchId)}>{d.name}</a>
+                      <a href={documentHref(d.batchId)}>{d.name}</a>
                     </td>
                     <td>{DOC_STATUS[d.status]}</td>
                     <td className="small">

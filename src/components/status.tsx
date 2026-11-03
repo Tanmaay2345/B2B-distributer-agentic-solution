@@ -5,7 +5,7 @@ import { useState } from "react";
 import type { BatchStatus } from "@/domain/types";
 import { STATUS_LABEL } from "./api";
 import { NEEDS_ATTENTION, NEXT_STEP, lifecycleSteps } from "./workflow";
-import { recordHref } from "./opening";
+import { documentHref } from "./opening";
 
 export interface BatchSummary {
   id: string;
@@ -77,7 +77,7 @@ export function DocumentList({ batches, initialFilter }: { batches: BatchSummary
                 <tr key={b.id}>
                   <td>{new Date(b.createdAt).toLocaleString("en-IN")}</td>
                   <td>
-                    <Link href={recordHref(b.id)}>{b.originalName}</Link>
+                    <Link href={documentHref(b.id)}>{b.originalName}</Link>
                   </td>
                   <td>
                     <span className={`badge ${b.status}`}>{STATUS_LABEL[b.status] ?? b.status}</span>{" "}

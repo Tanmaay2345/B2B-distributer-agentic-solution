@@ -102,3 +102,36 @@ describe("retailers()", () => {
     expect(retailerKey("Raju Store")).not.toBe(retailerKey("Raju General Store"));
   });
 });
+
+describe("store directory (D-073): products and delivery notes per store, from existing records only", () => {
+  it("adds up each store's products per unit across orders and documents in review; never mixes stores or units", async () => {
+    const s = core.forActor(A);
+    const approved = await inReview(A, 1, "monday.png");
+    await s.confirm(approved.id, approved.revision);
+    await inReview(A, 2, "tuesday.png");
+    const retailers = await s.retailers();
+    const raju = retailers.find((r) => r.key === "raju general store")!;
+    const anna = retailers.find((r) => r.key === "annapurna stores")!;
+    expect(raju.products).toEqual([
+      { name: "Colgate 100g", unit: "piece", quantity: 48, lines: 2 },
+      { name: "Dettol Soap 75g", unit: "box", quantity: 2, lines: 2 },
+    ]);
+    expect(anna.products).toEqual([{ name: "Surf Excel 1kg", unit: "packet", quantity: 8, lines: 2 }]);
+    expect(raju.deliveryNotes).toEqual([]); // none written on these slips: nothing is filled in
+  });
+
+  it("keeps delivery notes as written, newest first; an unclear quantity is not added up", async () => {
+    const slip: ExtractionOutput = {
+      ...SLIP,
+      retailer_groups: [
+        { ...SLIP.retailer_groups[1], delivery_date_or_instructions: f("present", "Deliver before 10 am"), rows: [row("Surf Excel 1kg", "4", "packet"), { ...row("Surf Excel 1kg", "0", "packet"), quantity: { status: "unclear" as never, value: null, raw: "4?" } }] },
+      ],
+    };
+    const svc = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs2")), repo: new JsonFileRepository(path.join(dir, "db2.json")), extractor: new FixtureExtractor(slip) });
+    const s = svc.forActor(A);
+    await s.runExtraction((await s.upload({ bytes: png(9), originalName: "notes.png" })).id);
+    const [anna] = await s.retailers();
+    expect(anna.deliveryNotes).toEqual(["Deliver before 10 am"]);
+    expect(anna.products).toEqual([{ name: "Surf Excel 1kg", unit: "packet", quantity: null, lines: 2 }]);
+  });
+});

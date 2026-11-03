@@ -4,7 +4,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { ApiError, api, postForm, postJson } from "@/components/api";
 import { SignInPrompt } from "@/components/assistant";
-import { UPLOAD_HREF, openingDocument, recordHref, type ListedDocument } from "@/components/opening";
+import { UPLOAD_HREF, openingDocument, documentHref, type ListedDocument } from "@/components/opening";
 import { UploadPanel, type DocumentStatus, type UploadDeps } from "@/components/upload";
 import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
 
@@ -64,7 +64,7 @@ function OpeningScreen() {
       .then((data) => {
         if (cancelled) return;
         const target = openingDocument(Array.isArray(data) ? data : data.batches);
-        if (target) router.replace(recordHref(target));
+        if (target) router.replace(documentHref(target));
         else setState("upload");
       })
       .catch((e: ApiError) => !cancelled && setState({ error: e.message, code: e.code }));

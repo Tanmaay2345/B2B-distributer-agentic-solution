@@ -7,7 +7,7 @@ import { api, type ApiError } from "@/components/api";
 import { ErrorNote } from "@/components/assistant";
 import { OrderForms } from "@/components/review";
 import type { AuditEvent, OrderDraft } from "@/domain/types";
-import { RECORDS_HREF, recordHref } from "@/components/opening";
+import { documentHref } from "@/components/opening";
 
 /**
  * One draft order with the history of how its lines were reviewed (read-only:
@@ -25,7 +25,7 @@ export default function OrderPage({ params }: { params: Promise<{ orderId: strin
   if (!data) {
     return (
       <>
-        <p className="small"><Link href={RECORDS_HREF}>← Records</Link></p>
+        <p className="small"><Link href="/orders">← Order</Link></p>
         {error ? <ErrorNote error={error} /> : <p className="muted">Loading…</p>}
       </>
     );
@@ -34,7 +34,7 @@ export default function OrderPage({ params }: { params: Promise<{ orderId: strin
   return (
     <>
       <p className="small">
-        <Link href={RECORDS_HREF}>← Records</Link> · <Link href={recordHref(order.batchId)}>← Source document</Link>
+        <Link href="/orders">← Order</Link> · <Link href={documentHref(order.batchId)}>← Source document</Link>
       </p>
       <h1 className="page-title">Draft order for {order.header.partyName}</h1>
       <p className="small muted">Read-only: approved drafts cannot be edited in this application.</p>
