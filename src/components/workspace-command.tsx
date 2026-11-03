@@ -6,7 +6,7 @@ import type { WorkspaceOutcome } from "@/server/service";
 import type { NavigationTarget } from "@/server/voice/ports";
 import { ApiError, api, newRequestId, postJson } from "./api";
 import { ErrorNote, transcriptLabel } from "./assistant";
-import { UPLOAD_HREF } from "./opening";
+import { RECORDS_HREF, UPLOAD_HREF } from "./opening";
 import { MAX_RECORDING_MS, micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { nothingChanged } from "./workflow";
 
@@ -14,9 +14,9 @@ import { nothingChanged } from "./workflow";
 export function navigationHref(to: NavigationTarget, retailer?: string): string {
   switch (to) {
     case "needs_review":
-      return "/documents?filter=attention";
+      return `${RECORDS_HREF}?filter=attention`;
     case "documents":
-      return "/documents";
+      return RECORDS_HREF;
     case "orders":
       return retailer ? `/orders?retailer=${encodeURIComponent(retailer)}` : "/orders";
     case "retailers":

@@ -5,6 +5,7 @@ import { useState } from "react";
 import type { BatchStatus } from "@/domain/types";
 import { STATUS_LABEL } from "./api";
 import { NEEDS_ATTENTION, NEXT_STEP, lifecycleSteps } from "./workflow";
+import { recordHref } from "./opening";
 
 export interface BatchSummary {
   id: string;
@@ -14,6 +15,16 @@ export interface BatchSummary {
   demo: boolean;
   retailerCount: number;
   rowCount: number;
+  /** Problems that block approval (in review only); absent from older servers. */
+  blockingCount?: number;
+}
+
+/** Where the document stands in review (D-072): to fix, ready to approve, approved, or nothing to review yet. */
+export function reviewStatus(b: Pick<BatchSummary, "status" | "blockingCount">): string {
+  if (b.status === "populated") return "Approved — draft orders created";
+  if (b.status !== "in_review") return "—";
+  const n = b.blockingCount ?? 0;
+  return n > 0 ? `${n} to fix before approval` : "Ready to approve";
 }
 
 export type Filter = "attention" | "all" | BatchStatus;
@@ -21,7 +32,7 @@ const FILTER_ORDER: BatchStatus[] = ["in_review", "extraction_failed", "uploaded
 
 /**
  * The organisation's uploaded documents, filterable by status (as reported by
- * GET /api/batches). Selecting a row opens that document's review page.
+ * GET /api/batches). Selecting a row opens that document's workspace in Records (D-072).
  */
 export function DocumentList({ batches, initialFilter }: { batches: BatchSummary[]; initialFilter?: Filter }) {
   const attention = batches.filter((b) => NEEDS_ATTENTION.has(b.status)).length;
@@ -55,9 +66,10 @@ export function DocumentList({ batches, initialFilter }: { batches: BatchSummary
                 <th>Uploaded</th>
                 <th>File</th>
                 <th>Status</th>
+                <th>Review</th>
                 <th>Next step</th>
                 <th className="num">Retailers</th>
-                <th className="num">Rows</th>
+                <th className="num">Product lines</th>
               </tr>
             </thead>
             <tbody>
@@ -65,12 +77,13 @@ export function DocumentList({ batches, initialFilter }: { batches: BatchSummary
                 <tr key={b.id}>
                   <td>{new Date(b.createdAt).toLocaleString("en-IN")}</td>
                   <td>
-                    <Link href={`/batches/${b.id}`}>{b.originalName}</Link>
+                    <Link href={recordHref(b.id)}>{b.originalName}</Link>
                   </td>
                   <td>
                     <span className={`badge ${b.status}`}>{STATUS_LABEL[b.status] ?? b.status}</span>{" "}
                     {b.demo && <span className="badge demo">DEMO DATA</span>}
                   </td>
+                  <td className="small">{reviewStatus(b)}</td>
                   <td className="small">{NEXT_STEP[b.status as BatchStatus] ?? ""}</td>
                   <td className="num">{b.retailerCount}</td>
                   <td className="num">{b.rowCount}</td>

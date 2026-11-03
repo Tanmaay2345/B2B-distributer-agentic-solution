@@ -320,3 +320,13 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .order-lines li { margin: 0 0 2px; }
 .answer-table { margin-top: 8px; background: var(--surface); }
 .answer-table caption { text-align: left; font-weight: 500; padding: 4px 0; color: var(--text); }
+/* Records overview (D-072): totals above the document list. */
+.records-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; margin: 0 0 16px; }
+.records-summary > div { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--surface); }
+.records-summary dt { font-size: 13px; color: var(--text-head); }
+.records-summary dd { margin: 2px 0 0; font-size: 20px; font-weight: 500; color: var(--text); }
+/* Activity: how each change arrived (D-072). */
+.via-tag { display: inline-block; padding: 0 8px; margin-right: 6px; border-radius: 999px; font-size: 12px; font-weight: 500; border: 1px solid var(--border-strong); background: var(--surface-muted); color: var(--text); }
+.via-tag.voice { background: var(--ok-bg); border-color: var(--accent); color: var(--ok); }
+.via-tag.text_command { background: var(--manual-bg); border-color: #b9a6f2; color: #4b3a8c; }
+.via-tag.manual { background: var(--warning-bg); border-color: #e0b000; color: var(--warning); }
