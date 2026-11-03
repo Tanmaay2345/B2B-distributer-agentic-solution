@@ -286,9 +286,15 @@ function Tracking({
   const status = doc?.batch.status;
   /** The server asked for confirmation because the reader is a paid external service. */
   const [paidAsk, setPaidAsk] = useState<string | null>(null);
+  /**
+   * Why reading was refused (e.g. paid reading is off in the demo workspace, D-064). Kept here, not in the poll
+   * error, because the status refresh that follows every action clears that one and the refusal was never seen.
+   */
+  const [readRefused, setReadRefused] = useState<{ code?: string; message: string } | null>(null);
   /** Start reading (D-045). Only on this explicit action; the server claims the document before answering. */
   const read = (allowPaid = false) =>
     act(async () => {
+      setReadRefused(null);
       try {
         await deps.read(batchId, { allowPaid });
         setPaidAsk(null);
@@ -296,6 +302,11 @@ function Tracking({
         const err = e as ApiError;
         if (err.code === "PAID_CONFIRMATION_REQUIRED") {
           setPaidAsk(err.message); // nothing was read; ask first
+          return;
+        }
+        if (err.code === "FEATURE_DISABLED" || err.code === "UNAUTHENTICATED") {
+          setPaidAsk(null);
+          setReadRefused({ code: err.code, message: err.message }); // nothing was read; say why and offer manual entry
           return;
         }
         throw err;
@@ -355,6 +366,12 @@ function Tracking({
           onCancel={() => setPaidAsk(null)}
         />
       )}
+      {readRefused && status === "uploaded" && (
+        <p role="alert" style={{ margin: 0 }}>
+          <strong>Not read.</strong> {readRefused.message}
+          {readRefused.code === "UNAUTHENTICATED" && <SignInPrompt what="and read documents" />}
+        </p>
+      )}
       {stuck && <p role="alert" style={{ margin: 0 }}>Reading did not finish (the server may have restarted). Retry it or enter the order manually.</p>}
       {status === "extraction_failed" && (
         <p role="alert" style={{ margin: 0 }}>
@@ -380,6 +397,11 @@ function Tracking({
         {status === "uploaded" && (
           <button type="button" className="btn primary" disabled={acting} onClick={() => void read()}>
             {acting ? "Starting…" : "Read document"}
+          </button>
+        )}
+        {status === "uploaded" && readRefused?.code === "FEATURE_DISABLED" && (
+          <button type="button" className="btn primary" disabled={acting} onClick={() => act(() => deps.manual(batchId))}>
+            Enter manually instead
           </button>
         )}
         {(status === "uploaded" || status === "in_review" || status === "populated") && (

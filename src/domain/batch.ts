@@ -85,9 +85,12 @@ export function failExtraction(batch: Batch, error: string, meta: { provider: st
   };
 }
 
-/** Lets the accountant fill everything by hand when extraction is unusable. */
+/**
+ * Lets the accountant fill everything by hand when extraction is unusable: after a failed or stuck reading, or
+ * before any reading when automatic reading is not available (e.g. the demo workspace, D-064).
+ */
 export function startManualReview(batch: Batch, now: Date): Batch {
-  if (!canRetryExtraction(batch, now)) {
+  if (!(batch.status === "uploaded" || canRetryExtraction(batch, now))) {
     throw new BatchError("INVALID_STATE", `Cannot start manual entry while the batch is "${batch.status}".`);
   }
   const at = now.toISOString();

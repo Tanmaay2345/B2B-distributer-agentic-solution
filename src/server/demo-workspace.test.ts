@@ -65,3 +65,14 @@ describe("demo workspace visitors", () => {
     expect(await core.forActor(DEMO).list()).toEqual([]);
   });
 });
+
+describe("demo workspace: manual entry instead of paid reading", () => {
+  it("an uploaded document can be entered by hand without any reading, and opens for review", async () => {
+    const demo = core.forActor(DEMO);
+    const b = await demo.upload({ bytes: PNG, originalName: "manual.png" });
+    const started = await demo.startManualEntry(b.id);
+    expect(started.status).toBe("in_review");
+    expect(extract).not.toHaveBeenCalled();
+    expect((await demo.view(b.id)).batch.status).toBe("in_review");
+  });
+});
