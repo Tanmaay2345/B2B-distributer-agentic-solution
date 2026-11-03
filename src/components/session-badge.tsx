@@ -18,7 +18,7 @@ export async function SessionBadge() {
         ? `Local test session: synthetic account ${local} (no sign-in; development server only)`
         : preview
           ? `Demo preview — synthetic data: signed in as ${preview} without the sign-in screen (Vercel Preview only)`
-          : "Demo workspace — test data shared by every visitor; automatic reading and voice are off. Sign in for your own documents."}
+          : "Demo workspace — test data shared by every visitor; automatic reading and voice have a small daily limit. Sign in for your own documents."}
     </div>
   );
 }

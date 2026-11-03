@@ -100,6 +100,9 @@ function fingerprint(value: unknown): string {
 }
 
 /** Sliding one-minute window per key. In-process only (fine for one server; use a shared store when scaling). */
+/** D-065 defaults: at most this many paid Gemini readings / Gnani transcriptions per demo organisation per 24 h. */
+export const DEFAULT_DEMO_LIMITS = { readingsPerDay: 20, voicePerDay: 60, readingsPerMinute: 2 };
+
 class RateLimiter {
   private hits = new Map<string, number[]>();
   constructor(private perMinute: number, private now: () => Date) {}
@@ -246,6 +249,11 @@ export interface ServiceDeps {
   defaultLanguage?: SpeechLanguage;
   /** Per-user requests per minute for transcription and interpretation. */
   rateLimitPerMinute?: number;
+  /**
+   * Paid-provider budget for the public demo workspace (D-065): per demo organisation in any rolling 24 hours,
+   * counted from stored records (so it holds across server instances), plus a per-minute burst limit.
+   */
+  demoLimits?: { readingsPerDay: number; voicePerDay: number; readingsPerMinute: number };
   now?: () => Date;
   newId?: () => string;
 }
@@ -282,6 +290,8 @@ export class BatchService {
   private now: () => Date;
   private newId: () => string;
   private limiter: RateLimiter;
+  private demoLimits: { readingsPerDay: number; voicePerDay: number; readingsPerMinute: number };
+  private demoReadingLimiter: RateLimiter;
   private inflightTranscriptions = new Map<string, Promise<Transcription>>();
   private lastPurge = 0;
 
@@ -289,27 +299,19 @@ export class BatchService {
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? (() => crypto.randomUUID());
     this.limiter = new RateLimiter(deps.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE, this.now);
+    this.demoLimits = deps.demoLimits ?? DEFAULT_DEMO_LIMITS;
+    this.demoReadingLimiter = new RateLimiter(this.demoLimits.readingsPerMinute, this.now);
   }
 
   /** A view of the service bound to one actor (used by routes and tests). */
   forActor(actor: Actor) {
-    // The public Production demo workspace (D-064) never starts a paid external call.
-    const refusePaidForDemo = (what: "reading" | "voice") => {
-      if (!actor.demoWorkspace) return;
-      if (what === "reading" && !this.extractionInfo().external) return;
-      if (what === "voice" && (this.deps.speech?.provider ?? "disabled") !== "gnani") return;
-      throw new ServiceError(
-        "FEATURE_DISABLED",
-        what === "reading"
-          ? "Reading with a paid service is turned off in the demo workspace. Enter the order manually, or sign in to read documents automatically."
-          : "Voice input is turned off in the demo workspace. Type the instruction instead, or sign in to use voice.",
-      );
-    };
+    // The public Production demo workspace (D-064/D-065) may use the paid providers only within its budget.
+    const checkDemoBudget = (what: "reading" | "voice") => this.checkDemoBudget(actor, what);
     return {
       upload: (input: { bytes: Uint8Array; originalName: string }) => this.upload(actor, input),
       runExtraction: async (batchId: string) => {
         await this.requireBatch(actor, batchId);
-        refusePaidForDemo("reading");
+        await checkDemoBudget("reading");
         return this.runExtraction(batchId);
       },
       /**
@@ -320,7 +322,7 @@ export class BatchService {
        */
       startReading: async (batchId: string, opts: { allowPaid?: boolean } = {}) => {
         await this.requireBatch(actor, batchId);
-        refusePaidForDemo("reading");
+        await checkDemoBudget("reading");
         const info = this.extractionInfo();
         if (info.external && opts.allowPaid !== true) {
           throw new ServiceError("PAID_CONFIRMATION_REQUIRED", `Reading this document sends it to a paid external service (${info.provider}). Confirm before it is read.`, { provider: info.provider });
@@ -337,7 +339,7 @@ export class BatchService {
       view: (batchId: string) => this.view(actor, batchId),
       /** Which extractor is configured, and whether using it means an external, paid request. */
       extractionInfo: () => this.extractionInfo(),
-      voiceInfo: () => (actor.demoWorkspace && this.voiceInfo().provider === "gnani" ? { provider: "disabled", enabled: false, offlineTest: false } : this.voiceInfo()),
+      voiceInfo: () => this.voiceInfo(),
       list: () => this.list(actor),
       document: (batchId: string) => this.document(actor, batchId),
       extraction: (batchId: string) => this.extraction(actor, batchId),
@@ -355,7 +357,7 @@ export class BatchService {
       openProposals: (batchId: string) => this.openProposals(actor, batchId),
       proposeRevert: (batchId: string, eventId: string) => this.previewAction(actor, batchId, { action: "revert_change", audit_event_id: eventId }, "manual", {}),
       transcribe: async (input: TranscribeInput) => {
-        refusePaidForDemo("voice");
+        await checkDemoBudget("voice");
         return this.transcribe(actor, input);
       },
       interpretCommand: (batchId: string, input: CommandInput) => this.interpretCommand(actor, batchId, input),
@@ -1308,6 +1310,27 @@ export class BatchService {
     const { issues, proposed } = reviewSummary(batch);
     const orders = batch.population ? await this.deps.repo.getOrders(batch.population.orderIds) : [];
     return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()) };
+  }
+
+  /**
+   * Demo workspace budget (D-065). Real organisations are not limited here. Counts come from stored records, so the
+   * daily cap holds across server instances; the per-minute burst limit is per instance. Free providers are not limited.
+   */
+  private async checkDemoBudget(actor: Actor, what: "reading" | "voice"): Promise<void> {
+    if (!actor.demoWorkspace) return;
+    const paid = what === "reading" ? this.extractionInfo().external : (this.deps.speech?.provider ?? "disabled") === "gnani";
+    if (!paid) return;
+    if (what === "reading" && !this.demoReadingLimiter.take(`demo-read:${actor.orgId}`)) {
+      throw new ServiceError("RATE_LIMITED", "The demo workspace is reading other documents right now. Wait a minute and try again.");
+    }
+    const since = new Date(this.now().getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const used = await this.deps.repo.countPaidUsageSince(actor.orgId, since);
+    if (what === "reading" && used.readings >= this.demoLimits.readingsPerDay) {
+      throw new ServiceError("RATE_LIMITED", `The demo workspace has used its ${this.demoLimits.readingsPerDay} automatic readings for today. Enter the order manually, try again tomorrow, or sign in.`);
+    }
+    if (what === "voice" && used.transcriptions >= this.demoLimits.voicePerDay) {
+      throw new ServiceError("RATE_LIMITED", `The demo workspace has used its ${this.demoLimits.voicePerDay} voice commands for today. Type the instruction instead, try again tomorrow, or sign in.`);
+    }
   }
 
   /** Whether spoken commands can be transcribed here, and by what (no key or other detail is returned). */

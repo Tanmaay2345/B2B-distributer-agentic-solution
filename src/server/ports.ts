@@ -65,6 +65,11 @@ export interface BatchRepository {
   saveClarification(clarification: Clarification, expectedStatus?: Clarification["status"], events?: AuditEvent[]): Promise<boolean>;
   /** Retention: deletes transcriptions, clarifications and proposals created before `before`. */
   purge(before: string): Promise<{ proposals: number; transcriptions: number; clarifications: number }>;
+  /**
+   * Paid provider use by one organisation since a time (D-065 demo quotas), counted from records that already
+   * exist: readings that completed or failed, readings in progress, and transcriptions. Read-only.
+   */
+  countPaidUsageSince(orgId: string, since: string): Promise<{ readings: number; transcriptions: number }>;
   getTranscription(id: string): Promise<Transcription | null>;
   findTranscriptionByRequestId(orgId: string, requestId: string): Promise<Transcription | null>;
   saveTranscription(t: Transcription): Promise<void>;

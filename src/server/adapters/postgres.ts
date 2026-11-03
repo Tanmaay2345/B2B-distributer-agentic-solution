@@ -346,6 +346,16 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
     };
   }
 
+  async countPaidUsageSince(orgId: string, since: string): Promise<{ readings: number; transcriptions: number }> {
+    const [row] = await this.sql`
+      select
+        (select count(*) from batch_edits where org_id = ${orgId}::uuid and action = 'extraction_completed' and at >= ${since}::timestamptz)
+        + (select count(*) from audit_events where org_id = ${orgId}::uuid and action = 'extraction_failed' and at >= ${since}::timestamptz)
+        + (select count(*) from batches where org_id = ${orgId}::uuid and status = 'extracting') as readings,
+        (select count(*) from transcriptions where org_id = ${orgId}::uuid and created_at >= ${since}::timestamptz) as transcriptions`;
+    return { readings: Number(row.readings), transcriptions: Number(row.transcriptions) };
+  }
+
   async listAuditEvents(filter: { batchId?: string; entityId?: string }): Promise<AuditEvent[]> {
     const rows = await this.sql`
       select * from audit_events

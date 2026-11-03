@@ -26,28 +26,27 @@ beforeEach(async () => {
   transcribe = vi.fn(async () => ({ transcript: "show documents", language: "en-IN" }));
   const paidReader = { provider: "gemini", model: "gemini-test", demo: false, extract } as unknown as Extractor;
   const paidSpeech = { provider: "gnani", transcribe } as unknown as SpeechToText;
-  core = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo: new JsonFileRepository(path.join(dir, "db.json")), extractor: paidReader, speech: paidSpeech });
+  core = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo: new JsonFileRepository(path.join(dir, "db.json")), extractor: paidReader, speech: paidSpeech, demoLimits: { readingsPerDay: 1, voicePerDay: 0, readingsPerMinute: 5 } });
 });
 afterEach(async () => rm(dir, { recursive: true, force: true }));
 
 const code = (p: Promise<unknown>) => p.then(() => "OK", (e: { code?: string }) => e.code);
 
-describe("demo workspace visitors", () => {
-  it("can upload and list, but paid reading is refused before Gemini is called", async () => {
+describe("demo workspace visitors (D-065 budget)", () => {
+  it("may use paid reading within the daily budget, then get RATE_LIMITED before Gemini is called", async () => {
     const demo = core.forActor(DEMO);
-    const b = await demo.upload({ bytes: PNG, originalName: "demo.png" });
-    expect((await demo.list()).map((x) => x.id)).toEqual([b.id]);
-    expect(await code(demo.startReading(b.id, { allowPaid: true }))).toBe("FEATURE_DISABLED");
-    expect(await code(demo.runExtraction(b.id))).toBe("FEATURE_DISABLED");
-    expect(extract).not.toHaveBeenCalled();
-    expect((await demo.view(b.id)).batch.status).toBe("uploaded"); // nothing claimed or changed
+    const first = await demo.upload({ bytes: PNG, originalName: "demo.png" });
+    await (await demo.startReading(first.id, { allowPaid: true })).finish();
+    expect(extract).toHaveBeenCalledTimes(1);
+    const second = await demo.upload({ bytes: new Uint8Array([...PNG, 9]), originalName: "demo2.png" });
+    expect(await code(demo.startReading(second.id, { allowPaid: true }))).toBe("RATE_LIMITED");
+    expect(await code(demo.runExtraction(second.id))).toBe("RATE_LIMITED");
+    expect(extract).toHaveBeenCalledTimes(1);
   });
 
-  it("paid voice is refused before Gnani is called, and voice is reported as off", async () => {
-    const demo = core.forActor(DEMO);
-    expect(await code(demo.transcribe({ audio: new Uint8Array([1, 2, 3]) }))).toBe("FEATURE_DISABLED");
+  it("voice beyond the budget is refused before Gnani is called", async () => {
+    expect(await code(core.forActor(DEMO).transcribe({ audio: new Uint8Array([1, 2, 3]) }))).toBe("RATE_LIMITED");
     expect(transcribe).not.toHaveBeenCalled();
-    expect(await demo.voiceInfo()).toMatchObject({ enabled: false });
   });
 
   it("a signed-in user of the same deployment keeps paid reading (with confirmation)", async () => {

@@ -17,7 +17,7 @@ import { DisabledSpeechToText, MockSpeechToText, RuleBasedInterpreter } from "./
 import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type SpeechToText } from "./voice/ports";
 import type { BatchRepository, Extractor } from "./ports";
 import { AgentService } from "./agent/orchestrator";
-import { BatchService } from "./service";
+import { BatchService, DEFAULT_DEMO_LIMITS } from "./service";
 
 /** Private Storage bucket created by supabase/migrations (D-042). */
 export const DOCUMENTS_BUCKET = "documents";
@@ -149,6 +149,19 @@ function supabaseBackend(config: SupabaseConfig) {
   return { repo, storage };
 }
 
+/** D-065: optional overrides of the demo workspace's paid-provider budget (whole numbers ≥ 0). */
+export function demoLimits(env: NodeJS.ProcessEnv = process.env) {
+  const n = (name: string, fallback: number) => {
+    const v = Number(env[name]);
+    return Number.isInteger(v) && v >= 0 ? v : fallback;
+  };
+  return {
+    readingsPerDay: n("DEMO_READINGS_PER_DAY", DEFAULT_DEMO_LIMITS.readingsPerDay),
+    voicePerDay: n("DEMO_VOICE_PER_DAY", DEFAULT_DEMO_LIMITS.voicePerDay),
+    readingsPerMinute: n("DEMO_READINGS_PER_MINUTE", DEFAULT_DEMO_LIMITS.readingsPerMinute),
+  };
+}
+
 /** One service per server process (survives dev hot reloads). */
 export function getService(): BatchService {
   if (!globalForService.batchService) {
@@ -167,6 +180,7 @@ export function getService(): BatchService {
       speech: createSpeech(),
       interpreter: createInterpreter(),
       defaultLanguage: speechLanguage(),
+      demoLimits: demoLimits(),
     });
   }
   return globalForService.batchService;

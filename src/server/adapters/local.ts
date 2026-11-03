@@ -149,6 +149,18 @@ export class JsonFileRepository implements BatchRepository {
     return this.exclusive(async () => (await this.read()).extractions[batchId] ?? null);
   }
 
+  countPaidUsageSince(orgId: string, since: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const own = Object.values(db.batches).filter((b) => orgOf(b) === orgId);
+      const completed = own.reduce((n, b) => n + b.edits.filter((e) => e.action === "extraction_completed" && e.at >= since).length, 0);
+      const failed = db.auditEvents.filter((e) => e.orgId === orgId && e.action === "extraction_failed" && e.at >= since).length;
+      const inProgress = own.filter((b) => b.status === "extracting").length;
+      const transcriptions = Object.values(db.transcriptions).filter((t) => t.orgId === orgId && t.createdAt >= since).length;
+      return { readings: completed + failed + inProgress, transcriptions };
+    });
+  }
+
   listAuditEvents(filter: { batchId?: string; entityId?: string }) {
     return this.exclusive(async () =>
       (await this.read()).auditEvents.filter(
