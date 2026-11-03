@@ -102,7 +102,7 @@ describe("upload screen", () => {
     expect(screen.queryByText(/Reading the document/)).toBeNull(); // no reading was started
     expect(screen.queryByText(/Ready for review/)).toBeNull();
     expect(onUploaded).toHaveBeenCalledWith("b1");
-    expect(screen.getByRole("link", { name: "Open document" }).getAttribute("href")).toBe("/batches/b1");
+    expect(screen.getByRole("link", { name: "Open in Records" }).getAttribute("href")).toBe("/records/b1");
     expect(screen.getByRole("button", { name: "Upload another document" })).toBeTruthy();
     expect(deps.read).not.toHaveBeenCalled(); // nothing asks the server to read it
     const polls = deps.status.mock.calls.length;
@@ -171,7 +171,7 @@ describe("upload screen", () => {
     const { input, user } = setup(deps);
     await user.upload(input, file("slip.jpg", "image/jpeg"));
     await user.click(screen.getByRole("button", { name: "Upload" }));
-    expect((await screen.findByRole("link", { name: "Open the existing upload" })).getAttribute("href")).toBe("/batches/old-1");
+    expect((await screen.findByRole("link", { name: "Open the existing upload in Records" })).getAttribute("href")).toBe("/records/old-1");
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
     expect(screen.getByRole("button", { name: "Choose another file" })).toBeTruthy();
   });
@@ -304,7 +304,7 @@ describe("Read document (explicit, after upload)", () => {
     await screen.findByText(/Reading the document/);
     await screen.findByText(/Ready for review/, {}, { timeout: 2000 });
     expect(screen.getByText(/Test data: the values are this synthetic slip/)).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Open review" }).getAttribute("href")).toBe("/batches/b1");
+    expect(screen.getByRole("link", { name: "Open in Records" }).getAttribute("href")).toBe("/records/b1");
     expect(deps.read).toHaveBeenCalledTimes(1);
   });
 

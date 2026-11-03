@@ -21,7 +21,7 @@ describe("document list", () => {
     expect(names()).toEqual(["a.png", "c.png"]);
     const row = screen.getByRole("link", { name: "c.png" }).closest("tr")!;
     expect(within(row).getByText("Retry, or enter manually")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "a.png" }).getAttribute("href")).toBe("/batches/a");
+    expect(screen.getByRole("link", { name: "a.png" }).getAttribute("href")).toBe("/records/a");
   });
 
   it("filters by status and shows all documents on request", async () => {

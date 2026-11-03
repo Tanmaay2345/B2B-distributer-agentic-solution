@@ -5,6 +5,7 @@ import { use, useCallback, useEffect, useState } from "react";
 import { api, formatDate, type ApiError } from "@/components/api";
 import { ErrorNote } from "@/components/assistant";
 import type { RetailerSummary } from "@/domain/retailers";
+import { recordHref } from "@/components/opening";
 
 /** One retailer: its draft orders and the documents in review that name it (D-062). */
 export default function RetailerPage({ params }: { params: Promise<{ key: string }> }) {
@@ -72,7 +73,7 @@ export default function RetailerPage({ params }: { params: Promise<{ key: string
                         <Link href={`/orders/${o.orderId}`}>Draft order</Link> {o.demo && <span className="badge demo">DEMO DATA</span>}
                       </td>
                       <td className="small">
-                        <Link href={`/batches/${o.batchId}`}>{o.documentName}</Link>
+                        <Link href={recordHref(o.batchId)}>{o.documentName}</Link>
                       </td>
                       <td>{formatDate(o.voucherDate)}</td>
                       <td>{new Date(o.approvedAt).toLocaleString("en-IN")}</td>
@@ -102,12 +103,12 @@ export default function RetailerPage({ params }: { params: Promise<{ key: string
                   {retailer.pending.map((d) => (
                     <tr key={d.batchId}>
                       <td>
-                        <Link href={`/batches/${d.batchId}`}>{d.documentName}</Link>
+                        <Link href={recordHref(d.batchId)}>{d.documentName}</Link>
                       </td>
                       <td>{new Date(d.uploadedAt).toLocaleString("en-IN")}</td>
                       <td className="num">{d.lineCount}</td>
                       <td>
-                        <Link className="btn" href={`/batches/${d.batchId}`}>Continue review</Link>
+                        <Link className="btn" href={recordHref(d.batchId)}>Continue review</Link>
                       </td>
                     </tr>
                   ))}

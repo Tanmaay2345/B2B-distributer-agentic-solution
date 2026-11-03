@@ -1,7 +1,7 @@
 /**
- * The screen the app opens on (D-059). Figma 442:2 "Starting Screen" shows the Upload Doc section with an uploaded
- * document's retailer tables, so `/` opens the newest document that is waiting for review. The bare upload area —
- * not drawn in Figma — is shown when nothing waits, or when the person asked to upload (`/?upload=1`).
+ * The screen the app opens on (D-059, D-072). `/` opens the newest document that is waiting for review — in Records,
+ * where documents and their tables now live. The upload area is shown when nothing waits, or when the person asked to
+ * upload (`/?upload=1`, the sidebar's Upload Doc).
  */
 export interface ListedDocument {
   id: string;
@@ -18,3 +18,7 @@ export function openingDocument(documents: ListedDocument[]): string | null {
 
 /** The sidebar's Upload Doc item: always the upload area, even when a document is waiting. */
 export const UPLOAD_HREF = "/?upload=1";
+
+/** Records (D-072): the overview of this organisation's documents, and one document's workspace. */
+export const RECORDS_HREF = "/records";
+export const recordHref = (batchId: string) => `${RECORDS_HREF}/${encodeURIComponent(batchId)}`;

@@ -1,6 +1,7 @@
 import { assertBodySize, handle, readForm } from "@/server/http";
 import { authenticated, scoped } from "@/server/route";
 import { tooLargeMessage } from "@/domain/upload";
+import { validateReview } from "@/domain/validation";
 import { MAX_PDF_BYTES, ServiceError } from "@/server/service";
 
 /** List this organisation's uploaded documents (summaries). */
@@ -16,6 +17,8 @@ export async function GET(request: Request) {
         demo: b.extraction?.demo ?? false,
         retailerCount: b.review?.groups.length ?? 0,
         rowCount: b.review?.rows.length ?? 0,
+        // Review status for the Records overview (D-072): computed from the same validation as the review screen; not stored.
+        blockingCount: b.status === "in_review" && b.review ? validateReview(b.review).filter((i) => i.severity === "blocking").length : 0,
       })),
     };
   });
