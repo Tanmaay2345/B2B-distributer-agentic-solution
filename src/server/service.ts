@@ -1254,13 +1254,17 @@ export class BatchService {
       const rows = review.rows.filter((r) => r.groupId === g.id);
       if (query === "summary") return { retailer: g.name, lines: rows.map((r) => ({ product: shown(r.productName), quantity: shown(r.quantity), unit: shown(r.unit) })) };
       // Totals per unit; a line with an unclear quantity or unit is not added into a total.
-      const totals = new Map<string, number>();
+      const totals = new Map<string, { quantity: number; lines: number }>();
       let unclear = 0;
       for (const r of rows) {
         if (r.quantity.status !== "present" || typeof r.quantity.value !== "number" || r.unit.status !== "present" || !r.unit.value) unclear++;
-        else totals.set(r.unit.value, (totals.get(r.unit.value) ?? 0) + r.quantity.value);
+        else {
+          const t = totals.get(r.unit.value) ?? { quantity: 0, lines: 0 };
+          totals.set(r.unit.value, { quantity: t.quantity + r.quantity.value, lines: t.lines + 1 });
+        }
       }
-      const lines = [...totals].map(([unit, q]) => ({ product: `${rows.length} line${rows.length === 1 ? "" : "s"}`, quantity: String(q), unit }));
+      // Each total says how many lines it adds up (per unit), not the retailer's total line count.
+      const lines = [...totals].map(([unit, t]) => ({ product: `${t.lines} line${t.lines === 1 ? "" : "s"}`, quantity: String(t.quantity), unit }));
       if (unclear) lines.push({ product: `${unclear} line${unclear === 1 ? "" : "s"} with unclear quantity or unit`, quantity: "?", unit: "?" });
       return { retailer: g.name, lines };
     });

@@ -93,7 +93,8 @@ describe("service: answers are read-only tables", () => {
     const out = await s.interpretCommand(b.id, { text: "Kitna maal kis retailer ne order kiya hai?" });
     expect(out).toMatchObject({ status: "answer", query: "quantities_by_retailer" });
     const table = (out as { table: { retailer: string; lines: { product: string; quantity: string; unit: string }[] }[] }).table;
-    expect(table[0]).toEqual({ retailer: "Raju General Store", lines: [{ product: "3 lines", quantity: "24", unit: "piece" }, { product: "3 lines", quantity: "4", unit: "box" }] });
+    // Colgate (piece) is one line; Dettol + Hide & Seek (box) are two: each total counts its own lines.
+    expect(table[0]).toEqual({ retailer: "Raju General Store", lines: [{ product: "1 line", quantity: "24", unit: "piece" }, { product: "2 lines", quantity: "4", unit: "box" }] });
     expect(table[1].lines).toContainEqual({ product: "1 line with unclear quantity or unit", quantity: "?", unit: "?" });
     expect((await s.view(b.id)).batch.revision).toBe(b.revision);
   });
