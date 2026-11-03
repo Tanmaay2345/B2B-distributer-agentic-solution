@@ -17,7 +17,7 @@ import { DisabledSpeechToText, MockSpeechToText, RuleBasedInterpreter } from "./
 import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type SpeechToText } from "./voice/ports";
 import type { BatchRepository, Extractor } from "./ports";
 import { AgentService } from "./agent/orchestrator";
-import { BatchService, DEFAULT_DEMO_LIMITS } from "./service";
+import { BatchService, DEFAULT_DEMO_LIMITS, DEFAULT_ORG_LIMITS } from "./service";
 
 /** Private Storage bucket created by supabase/migrations (D-042). */
 export const DOCUMENTS_BUCKET = "documents";
@@ -162,6 +162,18 @@ export function demoLimits(env: NodeJS.ProcessEnv = process.env) {
   };
 }
 
+/** D-066: optional overrides of every organisation's daily paid-provider ceiling (whole numbers ≥ 0). */
+export function orgLimits(env: NodeJS.ProcessEnv = process.env) {
+  const n = (name: string, fallback: number) => {
+    const v = Number(env[name]);
+    return Number.isInteger(v) && v >= 0 ? v : fallback;
+  };
+  return {
+    readingsPerDay: n("ORG_READINGS_PER_DAY", DEFAULT_ORG_LIMITS.readingsPerDay),
+    voicePerDay: n("ORG_VOICE_PER_DAY", DEFAULT_ORG_LIMITS.voicePerDay),
+  };
+}
+
 /** One service per server process (survives dev hot reloads). */
 export function getService(): BatchService {
   if (!globalForService.batchService) {
@@ -181,6 +193,7 @@ export function getService(): BatchService {
       interpreter: createInterpreter(),
       defaultLanguage: speechLanguage(),
       demoLimits: demoLimits(),
+      orgLimits: orgLimits(),
     });
   }
   return globalForService.batchService;

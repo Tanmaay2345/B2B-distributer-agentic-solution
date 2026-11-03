@@ -271,6 +271,20 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     ) {
       return { kind: "task", task: "process_documents", day: "today" };
     }
+    // Conversational read-only questions in English, Hindi, Punjabi or mixed (D-067), romanised or in their own script:
+    // "Kitna maal kis retailer ne order kiya hai?" → quantities per retailer; "Is document ka saara data table mein
+    // dikha do" → every retailer's lines. Asked before the change rules; they never change data.
+    const HOW_MUCH = /\b(?:kitna|kitne|kitni|kinna|kinne|kinni|how much|how many)\b|कितना|कितने|कितनी|ਕਿੰਨਾ|ਕਿੰਨੇ|ਕਿੰਨੀ/i;
+    const WHO = /\b(?:retailers?|dukaan|dukan|dukaandar|dukandar|stores?|shops?|kis|kisne|kaun|who|each|har|kihne|kihde|kehde)\b|किस|कौन|रिटेलर|दुकान|ਕਿਸ|ਕਿਹੜੇ|ਕਿਹਨੇ|ਦੁਕਾਨ|ਰਿਟੇਲਰ/i;
+    const GOODS = /\b(?:maal|mal|orders?|ordered|quantity|quantities|items?|mangaya|mangwaya|liya|lita|stock)\b|माल|ऑर्डर|आर्डर|मंगाया|लिया|ਮਾਲ|ਆਰਡਰ|ਮੰਗਾਇਆ|ਲਿਆ/i;
+    if (HOW_MUCH.test(t) && WHO.test(t) && GOODS.test(t)) return { kind: "query", query: "quantities_by_retailer" };
+    const ALL = /\b(?:saara|sara|saare|saari|sare|sari|poora|pura|poori|puri|sab|sabhi|saba|all|whole|full|entire|complete|everything)\b|सारा|सारे|सारी|पूरा|पूरी|सब|ਸਾਰਾ|ਸਾਰੇ|ਸਾਰੀ|ਪੂਰਾ|ਸਭ/i;
+    const DATA = /\b(?:data|details?|table|items?|maal|mal|orders?|entries|lines|products?|document)\b|डेटा|डाटा|टेबल|माल|सामान|ਡਾਟਾ|ਡੇਟਾ|ਟੇਬਲ|ਮਾਲ|ਸਮਾਨ/i;
+    const SHOW = /\b(?:dikha|dikhao|dikhado|dikhaiye|dikhaye|dikhaa|batao|bata|bataiye|show|display|list|give|vekhao|vikhao|dikhayo|dass|dasso|daso)\b|दिखा|दिखाओ|दिखाइए|बताओ|बता|ਦਿਖਾ|ਵਿਖਾ|ਦੱਸ/i;
+    const ASKS_ISSUES = /\b(?:review|missing|problems?|issues?|wrong|unclear)\b/i.test(t);
+    if ((!ASKS_ISSUES && ALL.test(t) && DATA.test(t) && SHOW.test(t)) || /^(?:summary|summari[sz]e|overview)\b/i.test(t) || /^what(?:'s| is) (?:in|on) (?:this|the) (?:document|slip)$/i.test(t)) {
+      return { kind: "query", query: "summary" };
+    }
     // Undo / approve / read-only questions (no data is changed by these).
     if (/^(?:undo|revert|reverse)\b/i.test(t)) return { kind: "undo" };
     if (/^(?:approve|finali[sz]e|confirm)\b/i.test(t)) return { kind: "approve" };

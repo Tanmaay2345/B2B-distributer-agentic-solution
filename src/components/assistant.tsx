@@ -314,6 +314,28 @@ export function CommandAssistant({
               {outcome.items.map((item, i) => <li key={i}>{item.message}</li>)}
             </ul>
           )}
+          {/* "Show all the data" / "who ordered how much" (D-067): read-only, one table per retailer. */}
+          {outcome.table?.map((t, i) => (
+            <table key={i} className="grid answer-table" aria-label={t.retailer}>
+              <caption>{t.retailer}</caption>
+              <thead>
+                <tr>
+                  <th>{outcome.query === "summary" ? "Product" : "Lines"}</th>
+                  <th className="num">{outcome.query === "summary" ? "Quantity" : "Total"}</th>
+                  <th>Unit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {t.lines.map((l, j) => (
+                  <tr key={j}>
+                    <td>{l.product}</td>
+                    <td className="num">{l.quantity}</td>
+                    <td>{l.unit}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ))}
         </div>
       )}
       {outcome?.status === "navigate" && (

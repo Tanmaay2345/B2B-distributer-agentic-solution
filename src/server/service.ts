@@ -102,6 +102,8 @@ function fingerprint(value: unknown): string {
 /** Sliding one-minute window per key. In-process only (fine for one server; use a shared store when scaling). */
 /** D-065 defaults: at most this many paid Gemini readings / Gnani transcriptions per demo organisation per 24 h. */
 export const DEFAULT_DEMO_LIMITS = { readingsPerDay: 20, voicePerDay: 60, readingsPerMinute: 2 };
+/** D-066 defaults for every signed-in organisation: a ceiling against runaway cost, well above a pilot's daily use. */
+export const DEFAULT_ORG_LIMITS = { readingsPerDay: 200, voicePerDay: 500 };
 
 class RateLimiter {
   private hits = new Map<string, number[]>();
@@ -172,6 +174,8 @@ export type ActionOutcome =
       query: CommandQuery;
       message: string;
       items: { message: string; severity: Issue["severity"]; rowId?: string; groupId?: string; field?: string }[];
+      /** For "summary" / "quantities_by_retailer": one entry per retailer table, exactly as stored (D-067). */
+      table?: AnswerTable;
       transcript: string | null;
     }
   /**
@@ -211,6 +215,9 @@ export type WorkspaceOutcome =
   | { status: "needs_document"; message: string; transcript: string }
   /** A plain answer about the current document's state; nothing to do. */
   | { status: "info"; message: string; transcript: string };
+
+/** A read-only table answer: each retailer with its lines, or its totals per unit (D-067). */
+export type AnswerTable = { retailer: string; lines: { product: string; quantity: string; unit: string }[] }[];
 
 /** A document in review on the Order list: its retailers have no draft order until it is approved. */
 export interface AwaitingReview {
@@ -254,6 +261,8 @@ export interface ServiceDeps {
    * counted from stored records (so it holds across server instances), plus a per-minute burst limit.
    */
   demoLimits?: { readingsPerDay: number; voicePerDay: number; readingsPerMinute: number };
+  /** Cost ceiling for every signed-in organisation (D-066): paid readings / transcriptions per rolling 24 h. */
+  orgLimits?: { readingsPerDay: number; voicePerDay: number };
   now?: () => Date;
   newId?: () => string;
 }
@@ -292,6 +301,7 @@ export class BatchService {
   private limiter: RateLimiter;
   private demoLimits: { readingsPerDay: number; voicePerDay: number; readingsPerMinute: number };
   private demoReadingLimiter: RateLimiter;
+  private orgLimits: { readingsPerDay: number; voicePerDay: number };
   private inflightTranscriptions = new Map<string, Promise<Transcription>>();
   private lastPurge = 0;
 
@@ -301,6 +311,7 @@ export class BatchService {
     this.limiter = new RateLimiter(deps.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE, this.now);
     this.demoLimits = deps.demoLimits ?? DEFAULT_DEMO_LIMITS;
     this.demoReadingLimiter = new RateLimiter(this.demoLimits.readingsPerMinute, this.now);
+    this.orgLimits = deps.orgLimits ?? DEFAULT_ORG_LIMITS;
   }
 
   /** A view of the service bound to one actor (used by routes and tests). */
@@ -1215,6 +1226,7 @@ export class BatchService {
 
   /** Read-only answers built from the same validation the review screen shows. */
   private answer(review: NonNullable<Batch["review"]>, query: CommandQuery): Omit<Extract<ActionOutcome, { status: "answer" }>, "transcript"> {
+    if (query === "summary" || query === "quantities_by_retailer") return this.tableAnswer(review, query);
     const issues = validateReview(review);
     const missing = (i: Issue) => i.code.endsWith("_MISSING") || i.code === "UNASSIGNED_ROWS";
     const picked = query === "missing_info" ? issues.filter(missing) : issues.filter((i) => i.rowId || i.code === "UNASSIGNED_ROWS");
@@ -1229,6 +1241,38 @@ export class BatchService {
           ? "No product lines need review."
           : `${n} item${n === 1 ? " needs" : "s need"} review.`;
     return { status: "answer", query, message, items };
+  }
+
+  /**
+   * "Show all the data" / "who ordered how much" (D-067): read-only, straight from the stored review. A missing
+   * or unclear value is shown as such ("?"), never filled in; lines without a retailer are listed separately.
+   */
+  private tableAnswer(review: NonNullable<Batch["review"]>, query: "summary" | "quantities_by_retailer"): Omit<Extract<ActionOutcome, { status: "answer" }>, "transcript"> {
+    const shown = (f: { status: string; value: unknown }) => (f.status === "present" && f.value !== null && f.value !== undefined ? String(f.value) : "?");
+    const groups = [...review.groups.map((g) => ({ id: g.id as string | null, name: shown(g.retailerName) })), ...(review.rows.some((r) => r.groupId === null) ? [{ id: null, name: "No retailer (needs review)" }] : [])];
+    const table: AnswerTable = groups.map((g) => {
+      const rows = review.rows.filter((r) => r.groupId === g.id);
+      if (query === "summary") return { retailer: g.name, lines: rows.map((r) => ({ product: shown(r.productName), quantity: shown(r.quantity), unit: shown(r.unit) })) };
+      // Totals per unit; a line with an unclear quantity or unit is not added into a total.
+      const totals = new Map<string, number>();
+      let unclear = 0;
+      for (const r of rows) {
+        if (r.quantity.status !== "present" || typeof r.quantity.value !== "number" || r.unit.status !== "present" || !r.unit.value) unclear++;
+        else totals.set(r.unit.value, (totals.get(r.unit.value) ?? 0) + r.quantity.value);
+      }
+      const lines = [...totals].map(([unit, q]) => ({ product: `${rows.length} line${rows.length === 1 ? "" : "s"}`, quantity: String(q), unit }));
+      if (unclear) lines.push({ product: `${unclear} line${unclear === 1 ? "" : "s"} with unclear quantity or unit`, quantity: "?", unit: "?" });
+      return { retailer: g.name, lines };
+    });
+    const r = review.groups.length;
+    const n = review.rows.length;
+    const message =
+      n === 0
+        ? "This document has no product lines yet."
+        : query === "summary"
+          ? `${r} retailer${r === 1 ? "" : "s"}, ${n} product line${n === 1 ? "" : "s"}:`
+          : "Quantity ordered by each retailer:";
+    return { status: "answer", query, message, items: [], table };
   }
 
   /**
@@ -1317,7 +1361,7 @@ export class BatchService {
    * daily cap holds across server instances; the per-minute burst limit is per instance. Free providers are not limited.
    */
   private async checkDemoBudget(actor: Actor, what: "reading" | "voice"): Promise<void> {
-    if (!actor.demoWorkspace) return;
+    if (!actor.demoWorkspace) return this.checkOrgBudget(actor, what);
     const paid = what === "reading" ? this.extractionInfo().external : (this.deps.speech?.provider ?? "disabled") === "gnani";
     if (!paid) return;
     if (what === "reading" && !this.demoReadingLimiter.take(`demo-read:${actor.orgId}`)) {
@@ -1330,6 +1374,20 @@ export class BatchService {
     }
     if (what === "voice" && used.transcriptions >= this.demoLimits.voicePerDay) {
       throw new ServiceError("RATE_LIMITED", `The demo workspace has used its ${this.demoLimits.voicePerDay} voice commands for today. Type the instruction instead, try again tomorrow, or sign in.`);
+    }
+  }
+
+  /** D-066: every organisation has a daily ceiling on paid provider use, counted like the demo budget. */
+  private async checkOrgBudget(actor: Actor, what: "reading" | "voice"): Promise<void> {
+    const paid = what === "reading" ? this.extractionInfo().external : (this.deps.speech?.provider ?? "disabled") === "gnani";
+    if (!paid) return;
+    const since = new Date(this.now().getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const used = await this.deps.repo.countPaidUsageSince(actor.orgId, since);
+    if (what === "reading" && used.readings >= this.orgLimits.readingsPerDay) {
+      throw new ServiceError("RATE_LIMITED", `Your organisation has reached its limit of ${this.orgLimits.readingsPerDay} automatic readings in 24 hours. Enter the order manually or ask your administrator to raise the limit.`);
+    }
+    if (what === "voice" && used.transcriptions >= this.orgLimits.voicePerDay) {
+      throw new ServiceError("RATE_LIMITED", `Your organisation has reached its limit of ${this.orgLimits.voicePerDay} voice commands in 24 hours. Type the instruction instead or ask your administrator to raise the limit.`);
     }
   }
 

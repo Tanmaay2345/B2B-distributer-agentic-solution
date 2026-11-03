@@ -75,3 +75,20 @@ describe("demo workspace: manual entry instead of paid reading", () => {
     expect((await demo.view(b.id)).batch.status).toBe("in_review");
   });
 });
+
+describe("organisation ceiling (D-066)", () => {
+  it("a signed-in organisation is stopped at its own daily ceiling, before Gemini is called", async () => {
+    const limited = new BatchService({
+      storage: new LocalDocumentStorage(path.join(dir, "docs2")),
+      repo: new JsonFileRepository(path.join(dir, "db2.json")),
+      extractor: { provider: "gemini", model: "gemini-test", demo: false, extract } as unknown as Extractor,
+      orgLimits: { readingsPerDay: 1, voicePerDay: 0 },
+    });
+    const real = limited.forActor(REAL);
+    const a = await real.upload({ bytes: PNG, originalName: "a.png" });
+    await (await real.startReading(a.id, { allowPaid: true })).finish();
+    const b = await real.upload({ bytes: new Uint8Array([...PNG, 5]), originalName: "b.png" });
+    expect(await code(real.startReading(b.id, { allowPaid: true }))).toBe("RATE_LIMITED");
+    expect(extract).toHaveBeenCalledTimes(1);
+  });
+});

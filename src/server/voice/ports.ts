@@ -115,7 +115,11 @@ export interface InterpretContext {
 export const FOCUSED_LINE = { id: "__focused_line__" } as const;
 
 /** Read-only questions the assistant can answer from the review issues. */
-export type CommandQuery = "needs_review" | "missing_info";
+/**
+ * Read-only questions. "summary": every retailer's lines as a table ("Is document ka saara data table mein dikha do");
+ * "quantities_by_retailer": how much each retailer ordered ("Kitna maal kis retailer ne order kiya hai?") (D-067).
+ */
+export type CommandQuery = "needs_review" | "missing_info" | "summary" | "quantities_by_retailer";
 
 /**
  * What a command means. Only `action` can lead to a change, and only as a proposal;
