@@ -98,7 +98,7 @@ describe("assistant commands (typed, offline interpreter)", () => {
     await type(user, "change the Maggi quantity for Sharma General Store to 12");
 
     const card = await screen.findByRole("region", { name: "Proposed change" });
-    expect(card.textContent).toContain("You asked: “change the Maggi quantity for Sharma General Store to 12”");
+    expect(card.textContent).toContain("Typed: “change the Maggi quantity for Sharma General Store to 12”");
     expect(card.textContent).toMatch(/10.*12/s);
     expect(card.textContent).toContain("Nothing has changed yet");
     expect(onPendingChange).toHaveBeenLastCalledWith(true);
@@ -241,7 +241,7 @@ describe("restored proposals after a reload (OPEN-Q45)", () => {
     const { decided, user } = renderWaiting(await svc.openProposals(batchId));
     const card = screen.getByRole("region", { name: /^Waiting change:/ });
     expect(card.textContent).toContain('Change the quantity of "Maggi 70g" for Sharma General Store from "10" to "12"?');
-    expect(card.textContent).toContain("You asked:");
+    expect(card.textContent).toContain("Typed:");
     expect(await maggiQty()).toBe(10);
     await user.click(screen.getByRole("button", { name: "Apply change" }));
     await vi.waitFor(() => expect(decided).toEqual(["applied"]));
