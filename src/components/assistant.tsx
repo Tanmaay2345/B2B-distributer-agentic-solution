@@ -17,8 +17,22 @@ const show = (v: FieldSnapshot | string | null): string => {
   return v.status.replace("_", " ");
 };
 
+/**
+ * Shown where data would be when nobody is signed in (D-063): the screen opens without a redirect, the data stays
+ * behind sign-in. The link returns to this page afterwards.
+ */
+export function SignInPrompt({ what = "your documents" }: { what?: string }) {
+  const here = typeof window === "undefined" ? "/" : window.location.pathname + window.location.search;
+  return (
+    <div className="banner info sign-in-prompt" role="status">
+      Sign in to see {what}. <a className="btn primary" href={`/login?next=${encodeURIComponent(here)}`}>Sign in</a>
+    </div>
+  );
+}
+
 /** An error message from the server plus what the employee can do about it. */
 export function ErrorNote({ error }: { error: { message: string; code?: string } }) {
+  if (error.code === "UNAUTHENTICATED") return <SignInPrompt />;
   const hint = recoveryHint(error.code);
   return (
     <div className="banner error" role="alert">

@@ -1,11 +1,10 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { fallbackSessionEmail } from "./server/synthetic-session";
 
 /**
  * Supabase session upkeep for page requests (AUTH_MODE=supabase only; otherwise a no-op).
- * Refreshes the session cookie when the access token is about to expire and sends
- * signed-out visitors to /login. API routes are deliberately NOT matched: they verify the
+ * Refreshes the session cookie when the access token is about to expire. Signed-out visitors are not
+ * redirected (D-063): pages open and offer sign-in inline. API routes are deliberately NOT matched: they verify the
  * session themselves (src/server/auth.ts), and uploads must reach the route's own size check (4 MB, D-057).
  */
 export async function proxy(request: NextRequest) {
@@ -27,16 +26,9 @@ export async function proxy(request: NextRequest) {
     },
   });
   // Verifies the token (and refreshes it through setAll when needed).
-  const { data } = await supabase.auth.getClaims();
-  const signedIn = Boolean(data?.claims?.sub);
-  const path = request.nextUrl.pathname;
-  // Local test session (D-053) or Preview demo session (D-058): pages open; the API resolves the synthetic user.
-  if (!signedIn && path !== "/login" && !fallbackSessionEmail(request.url)) {
-    const login = request.nextUrl.clone();
-    login.pathname = "/login";
-    login.search = `?next=${encodeURIComponent(path + request.nextUrl.search)}`;
-    return NextResponse.redirect(login);
-  }
+  await supabase.auth.getClaims();
+  // D-063: signed-out visitors are no longer sent to /login. Pages open (data areas show a sign-in panel);
+  // every API route still verifies the session itself, so no data is readable or changeable without signing in.
   return response;
 }
 

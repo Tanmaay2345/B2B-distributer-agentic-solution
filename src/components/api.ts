@@ -25,7 +25,7 @@ export async function api<T>(path: string, init?: RequestInit, timeoutMs = REQUE
   // Every endpoint answers { ok: true, data } or { ok: false, error: { code, message, details?, fieldErrors? } }.
   if (!res.ok || !body?.ok) {
     const { code = "INTERNAL", message = "Something went wrong.", details = {}, fieldErrors } = body?.error ?? {};
-    if (code === "UNAUTHENTICATED") goToSignIn();
+    // UNAUTHENTICATED is not redirected (D-063): the screen stays and ErrorNote offers sign-in inline.
     throw new ApiError(code, message, { ...details, ...(fieldErrors ? { fieldErrors } : {}) });
   }
   return body.data as T;
@@ -33,15 +33,6 @@ export async function api<T>(path: string, init?: RequestInit, timeoutMs = REQUE
 
 export const postJson = <T,>(path: string, data: unknown) =>
   api<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
-
-/**
- * The session expired or is missing (AUTH_MODE=supabase): continue on the sign-in page and
- * come back here afterwards. Only when sign-in is configured; otherwise the error is shown.
- */
-function goToSignIn() {
-  if (typeof window === "undefined" || !process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL.includes("PASTE_") || window.location.pathname === "/login") return;
-  window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
-}
 
 /** Reads the { ok, data } / { ok: false, error } envelope of a finished request. */
 function unwrap<T>(status: number, text: string): T {
@@ -55,7 +46,7 @@ function unwrap<T>(status: number, text: string): T {
   if (status === 413 && !body?.error) throw new ApiError("FILE_TOO_LARGE", tooLargeMessage(null, null));
   if (status < 200 || status >= 300 || !body?.ok) {
     const { code = "INTERNAL", message = "Something went wrong.", details = {}, fieldErrors } = body?.error ?? {};
-    if (code === "UNAUTHENTICATED") goToSignIn();
+    // UNAUTHENTICATED is not redirected (D-063): the screen stays and ErrorNote offers sign-in inline.
     throw new ApiError(code, message, { ...details, ...(fieldErrors ? { fieldErrors } : {}) });
   }
   return body.data as T;

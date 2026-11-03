@@ -3,6 +3,7 @@
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { ApiError, api, postForm, postJson } from "@/components/api";
+import { SignInPrompt } from "@/components/assistant";
 import { UPLOAD_HREF, openingDocument, type ListedDocument } from "@/components/opening";
 import { UploadPanel, type DocumentStatus, type UploadDeps } from "@/components/upload";
 import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
@@ -55,7 +56,7 @@ function OpeningScreen() {
   const router = useRouter();
   const params = useSearchParams();
   const direct = params.has("upload") || params.has("doc");
-  const [state, setState] = useState<"checking" | "upload" | { error: string }>(direct ? "upload" : "checking");
+  const [state, setState] = useState<"checking" | "upload" | { error: string; code?: string }>(direct ? "upload" : "checking");
   useEffect(() => {
     if (direct) return setState("upload");
     let cancelled = false;
@@ -66,7 +67,7 @@ function OpeningScreen() {
         if (target) router.replace(`/batches/${encodeURIComponent(target)}`);
         else setState("upload");
       })
-      .catch((e: ApiError) => !cancelled && setState({ error: e.message }));
+      .catch((e: ApiError) => !cancelled && setState({ error: e.message, code: e.code }));
     return () => {
       cancelled = true;
     };
@@ -74,7 +75,9 @@ function OpeningScreen() {
   if (state === "checking") return <p className="muted">Loading…</p>;
   return (
     <>
-      {typeof state === "object" && (
+      {/* Signed out (D-063): the Home screen still opens; its data waits for sign-in. */}
+      {typeof state === "object" && state.code === "UNAUTHENTICATED" && <SignInPrompt />}
+      {typeof state === "object" && state.code !== "UNAUTHENTICATED" && (
         <div className="banner error" role="alert">
           Your documents could not be loaded: {state.error}
         </div>
