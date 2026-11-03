@@ -74,7 +74,7 @@ describe("workspace assistant box", () => {
     render(<WorkspaceCommand onNavigate={vi.fn()} />);
     const user = await ask("send the invoice");
     expect((await screen.findByText(/Invoices, payments/)).textContent).toContain("Nothing was changed.");
-    expect(screen.getByText(/Heard: “send the invoice”/)).toBeTruthy();
+    expect(screen.getByText(/Typed: “send the invoice”/)).toBeTruthy(); // typed, so not presented as heard speech (D-071)
     await user.click(screen.getByRole("button", { name: "Ask" }));
     expect((await screen.findByRole("alert")).textContent).toContain("Only the person who recorded");
   });

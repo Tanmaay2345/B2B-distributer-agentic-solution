@@ -5,7 +5,7 @@ import type { Transcription } from "@/domain/actions";
 import type { WorkspaceOutcome } from "@/server/service";
 import type { NavigationTarget } from "@/server/voice/ports";
 import { ApiError, api, newRequestId, postJson } from "./api";
-import { ErrorNote } from "./assistant";
+import { ErrorNote, transcriptLabel } from "./assistant";
 import { UPLOAD_HREF } from "./opening";
 import { MAX_RECORDING_MS, micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { nothingChanged } from "./workflow";
@@ -81,6 +81,8 @@ export function WorkspaceCommand({
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState<"idle" | "listening" | "transcribing" | "understanding">("idle");
   const [outcome, setOutcome] = useState<WorkspaceOutcome | null>(null);
+  /** Whether the answer came from a recording or the text box (D-071). */
+  const [spoken, setSpoken] = useState(false);
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
   const [micOk, setMicOk] = useState(true);
   const recorder = useRef<Recorder | null>(null);
@@ -91,6 +93,7 @@ export function WorkspaceCommand({
   }, []);
 
   async function ask(body: { text?: string; transcriptionId?: string }) {
+    setSpoken(Boolean(body.transcriptionId));
     setPhase("understanding");
     setBusy(true);
     setError(null);
@@ -199,7 +202,7 @@ export function WorkspaceCommand({
       {error && <ErrorNote error={error} />}
       {outcome && (
         <div className={`banner ${outcome.status === "unsupported" ? "warning" : "info"}`} role="status">
-          {"transcript" in outcome && outcome.transcript && <div className="small">Heard: “{outcome.transcript}”</div>}
+          {"transcript" in outcome && outcome.transcript && <div className="small">{transcriptLabel(spoken)} “{outcome.transcript}”</div>}
           {workspaceMessage(outcome)}
           {outcome.status === "read_offered" && onRead && (
             <div className="actions">

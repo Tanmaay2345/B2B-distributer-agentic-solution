@@ -44,6 +44,12 @@ export function ErrorNote({ error }: { error: { message: string; code?: string }
 }
 
 /**
+ * How the command text is introduced (D-071): a spoken command shows what speech recognition heard, a typed one what
+ * was typed, so a typed command is never mistaken for a voice test (Production test, 2026-11-03).
+ */
+export const transcriptLabel = (spoken: boolean) => (spoken ? "Spoken — heard as:" : "Typed:");
+
+/**
  * A proposed change waiting for the employee's decision. Nothing has been changed:
  * only "confirm" applies it, through the backend's revision and status checks.
  */
@@ -55,7 +61,7 @@ export function ProposalCard({ proposal, busy, onDecide, label = "Proposed chang
     <div className="proposal" role="region" aria-label={label}>
       {proposal.transcript && (
         <p className="small muted">
-          You asked: “{proposal.transcript}”
+          {transcriptLabel(proposal.via === "voice")} “{proposal.transcript}”
         </p>
       )}
       <p><strong>{proposal.preview.question}</strong></p>
@@ -153,6 +159,8 @@ export function CommandAssistant({
   const unanswered = useRef<{ text: string; requestId: string } | null>(null);
   const recorder = useRef<Recorder | null>(null);
   const [listening, setListening] = useState(false);
+  /** Whether the answer on screen came from a recording (spoken) or the text box (typed), D-071. */
+  const [spoken, setSpoken] = useState(false);
   useEffect(() => () => recorder.current?.cancel(), []);
 
   const setOutcome = (o: ActionOutcome | null) => {
@@ -172,6 +180,7 @@ export function CommandAssistant({
     setError(null);
     setNotice(null);
     const command = text.trim();
+    setSpoken(false);
     const requestId = unanswered.current?.text === command ? unanswered.current.requestId : newRequestId();
     try {
       unanswered.current = null;
@@ -210,6 +219,7 @@ export function CommandAssistant({
     if (!rec || !sendVoice) return;
     recorder.current = null;
     setListening(false);
+    setSpoken(true);
     setBusy(true);
     try {
       const audio = await rec.stop();
@@ -341,7 +351,7 @@ export function CommandAssistant({
       )}
       {outcome?.status === "navigate" && (
         <div className="banner info" role="status">
-          {outcome.transcript && <div className="small">Heard: “{outcome.transcript}”</div>}
+          {outcome.transcript && <div className="small">{transcriptLabel(spoken)} “{outcome.transcript}”</div>}
           {outcome.to === "needs_review" ? "Showing the documents that need review." : outcome.to === "documents" ? "Showing all documents." : "Opening the upload screen."}
         </div>
       )}
@@ -384,7 +394,7 @@ export function CommandAssistant({
       )}
       {outcome?.status === "unsupported" && (
         <div className="banner warning" role="status">
-          {outcome.transcript && <div className="small">Heard: “{outcome.transcript}”</div>}
+          {outcome.transcript && <div className="small">{transcriptLabel(spoken)} “{outcome.transcript}”</div>}
           {outcome.reason}
           <span className="hint">{/Nothing was changed/.test(outcome.reason) ? "" : "Nothing was changed. "}You can also edit the value directly in the review table.</span>
         </div>
