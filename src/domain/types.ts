@@ -140,6 +140,8 @@ export interface Population {
 export interface Actor {
   userId: string;
   orgId: string;
+  /** The public Production demo workspace (D-064): synthetic organisation only, paid reading and voice refused. */
+  demoWorkspace?: true;
 }
 
 /** How a change was made. */

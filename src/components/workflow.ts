@@ -72,7 +72,7 @@ const RECOVERY: Record<string, string> = {
   FEATURE_DISABLED: "This feature is turned off on this installation. Use the review table instead.",
   NOT_FOUND: "It may have been removed, or belongs to another organisation.",
   FORBIDDEN: "Nothing was changed. Ask the person who proposed it, or propose the change yourself.",
-  UNAUTHENTICATED: "Sign-in is required. No sign-in provider is configured on this server yet.",
+  UNAUTHENTICATED: "Sign in to continue: use the Sign in button on this page.",
   INTERNAL: "Nothing was confirmed. Reload the page to see the saved state, then try again.",
 };
 

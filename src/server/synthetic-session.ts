@@ -20,6 +20,15 @@
  * and the address is a synthetic test address whose membership is in a SYNTHETIC TEST organisation. Never in Production (VERCEL_ENV=production), never locally, never with the
  * local switch. Vercel Deployment Protection is what keeps strangers out of the Preview; this only removes the
  * sign-in screen for people who can already open it, and only ever for synthetic data.
+ *
+ * PRODUCTION DEMO WORKSPACE (D-064) — a public demo on Production, with its own switch:
+ *
+ *   PRODUCTION_DEMO_SESSION=kirana-synthetic-a@example.com   (Vercel → Environment Variables → Production only)
+ *
+ * Active only when VERCEL_ENV=production, AUTH_MODE=supabase, and the address is a synthetic test address whose
+ * membership is in a SYNTHETIC TEST organisation. Unlike the Preview, nothing keeps strangers out, so this actor is
+ * marked `demoWorkspace`: the server refuses paid reading (Gemini) and paid voice (Gnani) for it. A real signed-in
+ * session always wins, and real organisations are never reachable through it.
  */
 export const SYNTHETIC_ORG_PREFIX = "SYNTHETIC TEST";
 const SYNTHETIC_EMAIL = /^kirana-synthetic-[a-z0-9-]{1,32}@example\.com$/;
@@ -54,15 +63,29 @@ export function previewDemoEmail(env: Env = process.env): string | null {
   return SYNTHETIC_EMAIL.test(value) ? value : null;
 }
 
+/** The synthetic user's address when the Production demo workspace is switched on and allowed here; otherwise null. */
+export function productionDemoEmail(env: Env = process.env): string | null {
+  const value = env.PRODUCTION_DEMO_SESSION?.trim();
+  if (!value) return null;
+  if (env.VERCEL_ENV !== "production") return null;
+  if (env.AUTH_MODE !== "supabase") return null;
+  return SYNTHETIC_EMAIL.test(value) ? value : null;
+}
+
+export type FallbackKind = "local" | "preview" | "production-demo";
+
 /**
- * The synthetic account a request without a sign-in session may act as: the local test session (localhost only)
- * or the Preview demo session (a Vercel Preview only). Null everywhere else, including Production. The request's
- * host is not used for the Preview: behind Vercel it is not reliably the public address, and VERCEL_ENV already is.
+ * The synthetic account a request without a sign-in session may act as: the local test session (localhost only),
+ * the Preview demo session (a Vercel Preview only) or the Production demo workspace (Production only, no paid
+ * calls). Null everywhere else. The request's host is not used on Vercel: behind it the host is not reliably the
+ * public address, and VERCEL_ENV (set by the platform) already is.
  */
-export function fallbackSessionEmail(url: string, env: Env = process.env): { email: string; kind: "local" | "preview" } | null {
+export function fallbackSessionEmail(url: string, env: Env = process.env): { email: string; kind: FallbackKind } | null {
   const local = syntheticSessionEmail(env);
   if (local && isLocalRequest(url)) return { email: local, kind: "local" };
   const preview = previewDemoEmail(env);
   if (preview) return { email: preview, kind: "preview" };
+  const production = productionDemoEmail(env);
+  if (production) return { email: production, kind: "production-demo" };
   return null;
 }

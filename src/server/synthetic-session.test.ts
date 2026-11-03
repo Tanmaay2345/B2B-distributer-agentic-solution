@@ -129,3 +129,53 @@ describe("getActor on a Vercel Preview with the demo session", () => {
     expect(await code(getActor(req("https://b2-b-distributer-agentic-solution.vercel.app/api/batches"), ctx(null)))).toBe("UNAUTHENTICATED");
   });
 });
+
+describe("Production demo workspace (D-064): Production only, synthetic accounts only, no paid calls", () => {
+  const prod = { NODE_ENV: "production", VERCEL: "1", VERCEL_ENV: "production", AUTH_MODE: "supabase", PRODUCTION_DEMO_SESSION: "kirana-synthetic-a@example.com" };
+  const url = "https://b2-b-distributer-agentic-solution.vercel.app/api/batches";
+
+  it("allowed only on Production, only for a synthetic address", () => {
+    expect(fallbackSessionEmail(url, prod)).toEqual({ email: "kirana-synthetic-a@example.com", kind: "production-demo" });
+    expect(fallbackSessionEmail(url, { ...prod, VERCEL_ENV: "preview" })).toBeNull();
+    expect(fallbackSessionEmail(url, { ...prod, VERCEL_ENV: undefined, VERCEL: undefined })).toBeNull();
+    expect(fallbackSessionEmail(url, { ...prod, AUTH_MODE: "dev" })).toBeNull();
+    expect(fallbackSessionEmail(url, { ...prod, PRODUCTION_DEMO_SESSION: "owner@realdistributor.in" })).toBeNull();
+    expect(fallbackSessionEmail(url, { ...prod, PRODUCTION_DEMO_SESSION: "" })).toBeNull();
+  });
+
+  it("the Preview switch never opens Production, and the Production switch never opens a Preview", () => {
+    expect(fallbackSessionEmail(url, { ...prod, PRODUCTION_DEMO_SESSION: undefined, PREVIEW_DEMO_SESSION: EMAIL })).toBeNull();
+    expect(fallbackSessionEmail(url, { ...prod, VERCEL_ENV: "preview", PREVIEW_DEMO_SESSION: undefined })).toBeNull();
+  });
+});
+
+describe("getActor with the Production demo workspace", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const on = () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("VERCEL_ENV", "production");
+    vi.stubEnv("AUTH_MODE", "supabase");
+    vi.stubEnv("PREVIEW_DEMO_SESSION", "");
+    vi.stubEnv("PRODUCTION_DEMO_SESSION", "kirana-synthetic-a@example.com");
+  };
+  const synthetic = { userId: "synthetic-a", orgId: "synthetic-org-a" };
+  const ctx = (sessionUser: string | null, member: typeof synthetic | null = synthetic): (() => AuthContext) => () => ({
+    identity: { verifiedUserId: async () => sessionUser },
+    memberships: { orgForUser: async () => "real-org", syntheticMember: async (email) => (email === "kirana-synthetic-a@example.com" ? member : null) },
+  });
+  const req = () => new Request("https://b2-b-distributer-agentic-solution.vercel.app/api/batches");
+  const code = (p: Promise<unknown>) => p.then(() => "OK", (e: { code?: string }) => e.code);
+
+  it("signed out → the demo organisation, marked so paid calls are refused; a real session wins; never a real org", async () => {
+    on();
+    expect(await getActor(req(), ctx(null))).toEqual({ ...synthetic, demoWorkspace: true });
+    expect(await getActor(req(), ctx("real-user"))).toEqual({ userId: "real-user", orgId: "real-org" });
+    expect(await code(getActor(req(), ctx(null, null)))).toBe("FORBIDDEN");
+  });
+
+  it("without the switch Production still requires sign-in", async () => {
+    on();
+    vi.stubEnv("PRODUCTION_DEMO_SESSION", "");
+    expect(await code(getActor(req(), ctx(null)))).toBe("UNAUTHENTICATED");
+  });
+});

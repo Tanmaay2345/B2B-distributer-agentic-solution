@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { BatchStatus } from "@/domain/types";
 import { ACCEPT, checkFile, formatSize } from "@/domain/upload";
 import type { ApiError } from "./api";
+import { SignInPrompt } from "./assistant";
 import { ConfirmDialog } from "./confirm-dialog";
 import { StatusStepper } from "./status";
 import { recoveryHint } from "./workflow";
@@ -228,7 +229,8 @@ export function UploadPanel({
           {state.step === "upload_failed" && (
             <div role="alert">
               <strong>Upload failed.</strong> {state.error.message}
-              {recoveryHint(state.error.code) && <span className="hint">{recoveryHint(state.error.code)}</span>}
+              {/* Signed out (D-063/D-064): offer sign-in right here instead of a dead end. */}
+              {state.error.code === "UNAUTHENTICATED" ? <SignInPrompt what="and upload documents" /> : recoveryHint(state.error.code) && <span className="hint">{recoveryHint(state.error.code)}</span>}
               {state.error.batchId && (
                 <span className="hint">
                   <Link href={`/batches/${state.error.batchId}`}>Open the existing upload</Link>

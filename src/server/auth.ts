@@ -44,12 +44,15 @@ export async function getActor(request: Request, supabase?: () => AuthContext): 
     const { identity, memberships } = supabase();
     const userId = await identity.verifiedUserId(request);
     if (!userId) {
-      // Local test session (D-053) or Vercel Preview demo session (D-058): explicitly switched on, synthetic organisation only.
+      // Local test session (D-053), Vercel Preview demo session (D-058) or Production demo workspace (D-064):
+      // explicitly switched on, synthetic organisation only.
       const fallback = fallbackSessionEmail(request.url);
       if (fallback && memberships.syntheticMember) {
         const actor = await memberships.syntheticMember(fallback.email);
-        if (!actor) throw new ServiceError("FORBIDDEN", `The ${fallback.kind === "preview" ? "Preview demo" : "local test"} session needs ${fallback.email} to be a member of a SYNTHETIC TEST organisation (npm run supabase:synthetic-accounts).`);
-        return actor;
+        const label = { local: "local test session", preview: "Preview demo session", "production-demo": "Production demo workspace" }[fallback.kind];
+        if (!actor) throw new ServiceError("FORBIDDEN", `The ${label} needs ${fallback.email} to be a member of a SYNTHETIC TEST organisation (npm run supabase:synthetic-accounts).`);
+        // Public on Production: no paid calls for this visitor (the service enforces it).
+        return fallback.kind === "production-demo" ? { ...actor, demoWorkspace: true } : actor;
       }
       throw new ServiceError("UNAUTHENTICATED", "Sign in to continue.");
     }

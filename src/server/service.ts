@@ -293,10 +293,23 @@ export class BatchService {
 
   /** A view of the service bound to one actor (used by routes and tests). */
   forActor(actor: Actor) {
+    // The public Production demo workspace (D-064) never starts a paid external call.
+    const refusePaidForDemo = (what: "reading" | "voice") => {
+      if (!actor.demoWorkspace) return;
+      if (what === "reading" && !this.extractionInfo().external) return;
+      if (what === "voice" && (this.deps.speech?.provider ?? "disabled") !== "gnani") return;
+      throw new ServiceError(
+        "FEATURE_DISABLED",
+        what === "reading"
+          ? "Reading with a paid service is turned off in the demo workspace. Enter the order manually, or sign in to read documents automatically."
+          : "Voice input is turned off in the demo workspace. Type the instruction instead, or sign in to use voice.",
+      );
+    };
     return {
       upload: (input: { bytes: Uint8Array; originalName: string }) => this.upload(actor, input),
       runExtraction: async (batchId: string) => {
         await this.requireBatch(actor, batchId);
+        refusePaidForDemo("reading");
         return this.runExtraction(batchId);
       },
       /**
@@ -307,6 +320,7 @@ export class BatchService {
        */
       startReading: async (batchId: string, opts: { allowPaid?: boolean } = {}) => {
         await this.requireBatch(actor, batchId);
+        refusePaidForDemo("reading");
         const info = this.extractionInfo();
         if (info.external && opts.allowPaid !== true) {
           throw new ServiceError("PAID_CONFIRMATION_REQUIRED", `Reading this document sends it to a paid external service (${info.provider}). Confirm before it is read.`, { provider: info.provider });
@@ -323,7 +337,7 @@ export class BatchService {
       view: (batchId: string) => this.view(actor, batchId),
       /** Which extractor is configured, and whether using it means an external, paid request. */
       extractionInfo: () => this.extractionInfo(),
-      voiceInfo: () => this.voiceInfo(),
+      voiceInfo: () => (actor.demoWorkspace && this.voiceInfo().provider === "gnani" ? { provider: "disabled", enabled: false, offlineTest: false } : this.voiceInfo()),
       list: () => this.list(actor),
       document: (batchId: string) => this.document(actor, batchId),
       extraction: (batchId: string) => this.extraction(actor, batchId),
@@ -340,7 +354,10 @@ export class BatchService {
       cancelClarification: (batchId: string, clarificationId: string) => this.cancelClarification(actor, batchId, clarificationId),
       openProposals: (batchId: string) => this.openProposals(actor, batchId),
       proposeRevert: (batchId: string, eventId: string) => this.previewAction(actor, batchId, { action: "revert_change", audit_event_id: eventId }, "manual", {}),
-      transcribe: (input: TranscribeInput) => this.transcribe(actor, input),
+      transcribe: async (input: TranscribeInput) => {
+        refusePaidForDemo("voice");
+        return this.transcribe(actor, input);
+      },
       interpretCommand: (batchId: string, input: CommandInput) => this.interpretCommand(actor, batchId, input),
       interpretWorkspaceCommand: (input: WorkspaceCommandInput) => this.interpretWorkspaceCommand(actor, input),
     };
