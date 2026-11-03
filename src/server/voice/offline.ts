@@ -339,7 +339,7 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     }
     // Code-mixed Hindi/Punjabi/English (D-050): only after the English rules found nothing.
     if (!codeMixed) {
-      const mixed = fromCodeMixed(t);
+      const mixed = fromCodeMixed(t, (spoken) => looksLikeRetailer(spoken, context));
       if (mixed && "reason" in mixed) return { kind: "unsupported", reason: mixed.reason };
       if (mixed?.action) return this.ok(mixed.action, [mixed.understood, ...mixed.notes]);
       if (mixed?.english) {

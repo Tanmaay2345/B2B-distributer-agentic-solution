@@ -386,7 +386,7 @@ export function CommandAssistant({
         <div className="banner warning" role="status">
           {outcome.transcript && <div className="small">Heard: “{outcome.transcript}”</div>}
           {outcome.reason}
-          <span className="hint">Nothing was changed. You can also edit the value directly in the review table.</span>
+          <span className="hint">{/Nothing was changed/.test(outcome.reason) ? "" : "Nothing was changed. "}You can also edit the value directly in the review table.</span>
         </div>
       )}
     </div>

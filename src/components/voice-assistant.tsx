@@ -7,6 +7,7 @@ import type { ActionOutcome, BatchView } from "@/server/service";
 import { ApiError, api, postJson } from "./api";
 import { ConfirmDialog } from "./confirm-dialog";
 import { valueCheckLabel } from "./value-check";
+import { nothingChanged } from "./workflow";
 
 /**
  * Minimal voice/typed command control for the review screen (D-028). It only talks to
@@ -439,7 +440,7 @@ export function VoiceAssistant({
       const err = e as ApiError;
       if (err.code === "VALIDATION_FAILED") {
         // An impossible number (0, negative, too large…): stay in the dialog, nothing changed.
-        setDialogError(`${err.message} Nothing was changed.`);
+        setDialogError(nothingChanged(err.message));
         setPhase("confirmation");
       } else {
         setProposal(null);

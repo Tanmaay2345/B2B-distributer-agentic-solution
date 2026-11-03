@@ -8,6 +8,7 @@ import { ApiError, api, newRequestId, postJson } from "./api";
 import { ErrorNote } from "./assistant";
 import { UPLOAD_HREF } from "./opening";
 import { MAX_RECORDING_MS, micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
+import { nothingChanged } from "./workflow";
 
 /** Where each navigation intent goes (D-046). */
 export function navigationHref(to: NavigationTarget, retailer?: string): string {
@@ -42,7 +43,7 @@ export function workspaceMessage(o: WorkspaceOutcome): string {
     case "info":
       return o.message;
     case "unsupported":
-      return `${o.reason} Nothing was changed.`;
+      return nothingChanged(o.reason);
     case "agent_task":
       return "That is the task for today's documents. Start it from the assistant on the Documents page.";
     case "read_offered":
@@ -150,7 +151,7 @@ export function WorkspaceCommand({
     } catch (e) {
       const err = e as ApiError;
       micLog(err.code === "NETWORK" ? "upload failed: not delivered" : "upload delivered, server answered with an error", { code: err.code ?? err.name });
-      setError({ message: err.code === "NETWORK" ? `The recording could not be sent: ${err.message} Nothing was changed.` : `${err.message} Nothing was changed.`, code: err.code });
+      setError({ message: nothingChanged(err.code === "NETWORK" ? `The recording could not be sent: ${err.message}` : err.message), code: err.code });
       setBusy(false);
       setPhase("idle");
     }

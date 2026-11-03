@@ -4,6 +4,11 @@
 
 import type { AuditEvent, BatchStatus } from "@/domain/types";
 
+/** Ends a message with "Nothing was changed." exactly once, whether or not the server's text already says it (D-069). */
+export function nothingChanged(message: string): string {
+  return /Nothing was changed/.test(message) ? message : `${message} Nothing was changed.`;
+}
+
 /** What the employee should do next for a document in each state. */
 export const NEXT_STEP: Record<BatchStatus, string> = {
   uploaded: "Not read yet", // an upload does not start reading

@@ -84,11 +84,22 @@ function splitDeliveryClause(t: string): { main: string; clause: string | null }
 
 const clean = (s: string) => s.trim().replace(/^(?:the|a|an)\s+/i, "").trim();
 
+/** "jitne bhi", "saari", "sab", "all", "every" … before quantity/maal/items: a request to change many lines ("quantity bahut saare" is not). */
+const BULK = /\b(?:jitn[ae]|jitne|jitani|jitane|jinne|sab|sabhi|saar[aei]|sar[aei]|poor[aei]|all|every|each|har)\b.*\b(?:quantit(?:y|ies)|qty|maal|mal|items?|products?|lines?)\b/;
+
+/** Checked only after the supported shapes found no clear number, so a product such as "All Out" still works. */
+const bulkReason = (t: string) =>
+  `Changing many lines at once is not supported ("${t}"). Change one line at a time: "<retailer> ke liye <product> quantity <number> kar do". Nothing was changed.`;
+
 const SUPPORTED = `Supported mixed-language commands: "<retailer> ke liye <product> quantity <number> kar do", "<retailer> lai <product> de <number> <unit> add kar do", "<retailer> ke liye <delivery instruction>".`;
 /** Hindi/Punjabi words that mark a sentence as code-mixed (English words such as "me" or "add" are not markers). */
 const MIXED_MARKERS = new RegExp(String.raw`(?:^|\s)(?:ke\s+liye|ke\s+lie|keliye|lai|layi|lee|kar\s+do|kardo|karo|kar\s+dena|mein|vich|nu|rakhna|bhejna)(?:\s|$)`);
 
-export function fromCodeMixed(text: string): CodeMixed | null {
+/**
+ * `isRetailer` says whether a spoken name resembles a retailer on the open document. It is only used to word a
+ * refusal: a word such as "file" or "document" before "mein" is not presented as a retailer (D-069).
+ */
+export function fromCodeMixed(text: string, isRetailer: (spoken: string) => boolean = () => false): CodeMixed | null {
   const t = text.toLowerCase().replace(/[.?!।]+$/u, "").replace(/\s+/g, " ").trim();
   const understood = (english: string) => `Understood from mixed Hindi/Punjabi/English as: "${english}".`;
   let m: RegExpMatchArray | null;
@@ -111,7 +122,7 @@ export function fromCodeMixed(text: string): CodeMixed | null {
   // Change the quantity: "<retailer> ke liye <product> quantity <n> kar do"
   if ((m = main.match(new RegExp(String.raw`^(.+?)\s+${FOR}\s+(.+?)\s+${QTY}\s+(.+?)\s+${VERB}$`)))) {
     const n = slotNumber(m[3].split(" "));
-    if (!n) return { reason: `No clear quantity was heard ("${m[3]}"). Nothing was changed; say the number again.` };
+    if (!n) return { reason: BULK.test(t) ? bulkReason(t) : `No clear quantity was heard ("${m[3]}"). Nothing was changed; say the number again.` };
     const english = `change ${clean(m[2])} quantity to ${n.value} for ${clean(m[1])}`;
     return { english, understood: understood(english), notes: [...n.notes, ...notSaved(clean(m[1]))], alternatives: n.alternatives };
   }
@@ -122,7 +133,7 @@ export function fromCodeMixed(text: string): CodeMixed | null {
   // No retailer named: "<product> quantity <n> kar do" (the server resolves the product, or asks which line)
   if ((m = main.match(new RegExp(String.raw`^(.+?)\s+${QTY}\s+(.+?)\s+${VERB}$`))) && !MIXED_MARKERS.test(` ${m[1]} `)) {
     const n = slotNumber(m[2].split(" "));
-    if (!n) return { reason: `No clear quantity was heard ("${m[2]}"). Nothing was changed; say the number again.` };
+    if (!n) return { reason: BULK.test(t) ? bulkReason(t) : `No clear quantity was heard ("${m[2]}"). Nothing was changed; say the number again.` };
     const english = `change ${clean(m[1])} quantity to ${n.value}`;
     return { english, understood: understood(english), notes: [...n.notes, ...notSaved(null)], alternatives: n.alternatives };
   }
@@ -138,11 +149,15 @@ export function fromCodeMixed(text: string): CodeMixed | null {
   }
   // Looks code-mixed but matches no supported shape: say which part was understood.
   if (MIXED_MARKERS.test(` ${t} `)) {
+    // "file mein jitane bhee quantity hai usko update kar do": many lines at once is not one change.
+    if (BULK.test(t)) return { reason: bulkReason(t) };
     const parts = t.match(new RegExp(String.raw`^(.+?)\s+(?:${FOR}|${IN})\s+(.+)$`));
+    // Only a name that resembles a retailer on this document is called a retailer; "file", "document" … are not.
     return {
-      reason: parts
-        ? `I understood the retailer as "${clean(parts[1])}" but could not understand "${parts[2]}". ${SUPPORTED} Nothing was changed.`
-        : `I could not understand "${t}" as a supported command. ${SUPPORTED} Nothing was changed.`,
+      reason:
+        parts && isRetailer(clean(parts[1]))
+          ? `I understood the retailer as "${clean(parts[1])}" but could not understand "${parts[2]}". ${SUPPORTED} Nothing was changed.`
+          : `I could not understand "${t}" as a supported command. ${SUPPORTED} Nothing was changed.`,
     };
   }
   return null;

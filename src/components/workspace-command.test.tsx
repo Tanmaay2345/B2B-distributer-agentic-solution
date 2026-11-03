@@ -2,7 +2,7 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WorkspaceCommand, navigationHref } from "./workspace-command";
+import { WorkspaceCommand, navigationHref, workspaceMessage } from "./workspace-command";
 
 /** The assistant box on Upload and unread documents (D-046): asks the server, never changes data itself. */
 
@@ -100,5 +100,23 @@ describe("workspace assistant box", () => {
     const form = calls[0].body as FormData;
     expect(form.get("batchId")).toBe("b1");
     expect(calls[1].body).toMatchObject({ transcriptionId: "t1", context: { batchId: "b1" } });
+  });
+});
+
+describe("refusal wording", () => {
+  it('says "Nothing was changed." once, whether or not the reason already does', () => {
+    const said = (reason: string) => workspaceMessage({ status: "unsupported", reason, transcript: null } as never);
+    const heard = 'No clear quantity was heard ("ko update"). Nothing was changed; say the number again.';
+    expect(said(heard)).toBe(heard); // as shown on Preview 2026-11-03, it was followed by a second "Nothing was changed."
+    expect(said("I could not understand that.")).toBe("I could not understand that. Nothing was changed.");
+  });
+});
+
+describe("nothingChanged", () => {
+  it("adds the sentence only when the message does not already say it", async () => {
+    const { nothingChanged } = await import("./workflow");
+    expect(nothingChanged("The recording could not be sent.")).toBe("The recording could not be sent. Nothing was changed.");
+    expect(nothingChanged("Confirm the new quantity (34) before applying. Nothing was changed.")).toBe("Confirm the new quantity (34) before applying. Nothing was changed.");
+    expect(nothingChanged("No clear quantity was heard. Nothing was changed; say the number again.")).toBe("No clear quantity was heard. Nothing was changed; say the number again.");
   });
 });
