@@ -1,15 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { RETAILERS_HREF, UPLOAD_HREF } from "./opening";
+import { DOCUMENTS_HREF, RETAILERS_HREF, UPLOAD_HREF } from "./opening";
 import { usePathname } from "next/navigation";
 
 /** Sidebar navigation [Figma 442:4]. Icons are the design's own assets, exported to /public/figma. */
 const ITEMS: { label: string; icon: string; href?: string; match?: (path: string) => boolean; unavailable?: string }[] = [
-  // D-073: Upload Doc only uploads; Retailers holds the extracted retailer-wise tables (and the store directory);
+  // D-074: Retailers shows the extracted retailer-wise tables; Upload Doc only uploads; Documents lists every upload;
   // Order keeps the draft orders (D-062).
+  { label: "Retailers", icon: "/figma/shop.png", href: RETAILERS_HREF, match: (p) => p.startsWith(RETAILERS_HREF) || p.startsWith("/records/") || p.startsWith("/batches/") },
   { label: "Upload Doc", icon: "/figma/document.png", href: UPLOAD_HREF, match: (p) => p === "/" },
-  { label: "Retailers", icon: "/figma/shop.png", href: RETAILERS_HREF, match: (p) => p.startsWith(RETAILERS_HREF) || p.startsWith("/records") || p.startsWith("/batches/") || p.startsWith("/documents") },
+  { label: "Documents", icon: "/figma/folder.png", href: DOCUMENTS_HREF, match: (p) => p.startsWith(DOCUMENTS_HREF) || p === "/records" },
   { label: "Order", icon: "/figma/purchase-order.png", href: "/orders", match: (p) => p.startsWith("/orders") },
   { label: "Voice Assistant", icon: "/figma/micro.png", href: "/assistant", match: (p) => p.startsWith("/assistant") },
 ];

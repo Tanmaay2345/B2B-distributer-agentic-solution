@@ -331,11 +331,7 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .via-tag.text_command { background: var(--manual-bg); border-color: #b9a6f2; color: #4b3a8c; }
 .via-tag.manual { background: var(--warning-bg); border-color: #e0b000; color: var(--warning); }
 /* Retailers directory (D-073): one card per store. */
-.retailer-cards { list-style: none; margin: 16px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
-.retailer-card { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 16px; background: var(--surface); display: flex; flex-direction: column; gap: 12px; }
-.retailer-card h2 { margin: 0; font-size: 18px; font-weight: 500; display: flex; align-items: center; gap: 8px; }
-.retailer-card dl, .retailer-details { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 14px; }
-.retailer-card dl > div, .retailer-details > div { display: contents; }
-.retailer-card dt, .retailer-details dt { color: var(--text-head); }
-.retailer-card dd, .retailer-details dd { margin: 0; color: var(--text); }
-.retailer-card .btn { align-self: flex-start; }
+.retailer-details { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 14px; }
+.retailer-details > div { display: contents; }
+.retailer-details dt { color: var(--text-head); }
+.retailer-details dd { margin: 0; color: var(--text); }

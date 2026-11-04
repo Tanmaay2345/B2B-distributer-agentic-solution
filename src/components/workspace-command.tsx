@@ -6,7 +6,7 @@ import type { WorkspaceOutcome } from "@/server/service";
 import type { NavigationTarget } from "@/server/voice/ports";
 import { ApiError, api, newRequestId, postJson } from "./api";
 import { ErrorNote, transcriptLabel } from "./assistant";
-import { RETAILERS_OVERVIEW_HREF, UPLOAD_HREF } from "./opening";
+import { DOCUMENTS_HREF, RETAILERS_HREF, UPLOAD_HREF } from "./opening";
 import { MAX_RECORDING_MS, micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { nothingChanged } from "./workflow";
 
@@ -14,13 +14,13 @@ import { nothingChanged } from "./workflow";
 export function navigationHref(to: NavigationTarget, retailer?: string): string {
   switch (to) {
     case "needs_review":
-      return `${RETAILERS_OVERVIEW_HREF}&filter=attention`;
+      return `${DOCUMENTS_HREF}?filter=attention`;
     case "documents":
-      return RETAILERS_OVERVIEW_HREF;
+      return DOCUMENTS_HREF;
     case "orders":
       return retailer ? `/orders?retailer=${encodeURIComponent(retailer)}` : "/orders";
     case "retailers":
-      return RETAILERS_OVERVIEW_HREF; // the store directory and documents, not one document's tables
+      return RETAILERS_HREF; // the latest document's retailer-wise tables
     case "upload":
       return UPLOAD_HREF;
   }

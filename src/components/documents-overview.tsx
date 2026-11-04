@@ -34,7 +34,7 @@ export function DocumentsSummary({ batches }: { batches: BatchSummary[] }) {
 export const DOCUMENT_FILTERS = new Set(["attention", "all", "uploaded", "extracting", "extraction_failed", "in_review", "populated", "cancelled"]);
 
 /**
- * The Orders overview's document section (D-073; formerly Records, D-072): every uploaded document with its totals,
+ * The Documents page (D-074; formerly Records, D-072): every uploaded document with its totals,
  * status and review status; each opens its retailer-wise tables. The process-documents assistant stays here.
  */
 export function DocumentsSection({ batches, initialFilter, onChanged }: { batches: BatchSummary[]; initialFilter?: Filter; onChanged: () => void }) {

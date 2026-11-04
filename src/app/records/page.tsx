@@ -1,8 +1,8 @@
 import { redirect } from "next/navigation";
-import { RETAILERS_OVERVIEW_HREF } from "@/components/opening";
+import { DOCUMENTS_HREF } from "@/components/opening";
 
-/** Records (D-072) moved into Retailers (D-073); /records?filter=… keeps working. */
+/** Records (D-072) is the Documents page now (D-074); /records?filter=… keeps working. */
 export default async function OldRecordsAddress({ searchParams }: { searchParams: Promise<{ filter?: string }> }) {
   const { filter } = await searchParams;
-  redirect(filter ? `${RETAILERS_OVERVIEW_HREF}&filter=${encodeURIComponent(filter)}` : RETAILERS_OVERVIEW_HREF);
+  redirect(filter ? `${DOCUMENTS_HREF}?filter=${encodeURIComponent(filter)}` : DOCUMENTS_HREF);
 }
