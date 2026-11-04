@@ -22,7 +22,7 @@ import type { ProposedAction } from "@/domain/orders";
 import { summariseRetailers, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
 import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
-import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft } from "@/domain/types";
+import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft, ProductRow } from "@/domain/types";
 import { MAX_IMAGE_BYTES, MAX_PDF_BYTES, tooLargeMessage } from "@/domain/upload";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { ExtractionError, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor } from "./ports";
@@ -241,7 +241,7 @@ export interface CommandInput {
 }
 
 /** Corrections a user can undo by voice, by the audit action that recorded them. */
-const UNDOABLE = new Set(["set_row_field", "set_group_field", "restore_field", "move_row", "add_row", "delete_row", "add_group", "delete_group"]);
+const UNDOABLE = new Set(["set_row_field", "set_group_field", "restore_field", "move_row", "add_row", "delete_row", "restore_row", "add_group", "delete_group"]);
 
 export interface ProposalDecision {
   status: "applied" | "rejected";
@@ -936,6 +936,7 @@ export class BatchService {
     const event = (await this.deps.repo.listAuditEvents({ batchId: batch.id })).find((e) => e.id === eventId);
     if (!event) throw new ServiceError("NOT_FOUND", "Audit event not found.");
     const target = event.target;
+    if (event.action === "delete_row") return this.planRestoreRow(batch, event);
     const before = event.before as FieldSnapshot | null;
     const after = event.after as FieldSnapshot | null;
     if (!target?.field || !before || !after || typeof before !== "object" || !("status" in before)) {
@@ -961,6 +962,30 @@ export class BatchService {
         summary: `Revert: ${event.summary}`,
         ...describeConfirmation(review, op),
         changes: [{ target, label: `${target.field} (revert)`, before: after, after: before }],
+      },
+      requiresConfirmation: true,
+      reasons: [] as string[],
+    };
+  }
+
+  /** Undo of a deleted line (D-077): put the exact line back where it was, after confirmation. */
+  private planRestoreRow(batch: Batch, event: AuditEvent) {
+    const saved = event.before as { row?: ProductRow; index?: number } | null;
+    if (!saved?.row) throw new ServiceError("REVERT_NOT_POSSIBLE", "This line was deleted before deletions could be undone; add it again instead.");
+    const review = batch.review!;
+    if (review.rows.some((r) => r.id === saved.row!.id)) throw new ServiceError("REVERT_NOT_POSSIBLE", "This line is already back on the document.");
+    if (saved.row.groupId !== null && !review.groups.some((g) => g.id === saved.row!.groupId)) {
+      throw new ServiceError("REVERT_NOT_POSSIBLE", "The retailer of this line is no longer on the document; add the line again instead.");
+    }
+    const op: AnyOp = { op: "restore_row", row: saved.row, index: saved.index ?? review.rows.length };
+    const name = saved.row.productName.value ?? "unnamed product";
+    return {
+      kind: "plan" as const,
+      ops: [op],
+      preview: {
+        summary: `Revert: ${event.summary}`,
+        ...describeConfirmation(review, op),
+        changes: [{ target: { kind: "row" as const, id: saved.row.id }, label: `${name} — line`, before: "removed", after: "restored" }],
       },
       requiresConfirmation: true,
       reasons: [] as string[],
@@ -1336,7 +1361,12 @@ export class BatchService {
       case "restore_field":
         return { action: { action: "revert_change", audit_event_id: last.id } };
       case "add_row":
+      case "restore_row":
         return { action: { action: "remove_order_line", product: { id: last.target!.id } } };
+      case "delete_row":
+        // Lines deleted since D-077 keep their full contents, so the deletion can be reverted exactly.
+        if ((last.before as { row?: unknown } | null)?.row) return { action: { action: "revert_change", audit_event_id: last.id } };
+        return { reason: `Your last change ("${last.summary}") removed data and cannot be undone automatically. Add the line or retailer again instead.` };
       case "move_row": {
         const from = (last.before as { groupId?: string | null } | null)?.groupId ?? null;
         if (!from) return { reason: `Your last change ("${last.summary}") moved a line out of the unassigned list; assign it manually instead.` };

@@ -42,7 +42,11 @@ const QTY = String.raw`(?:quantity|qty|matra|maatra)`;
  */
 const MIXED_NUMBERS: Record<string, number> = {
   ek: 1, ikk: 1, ik: 1, do: 2, teen: 3, tinn: 3, tin: 3, char: 4, chaar: 4, paanch: 5, panch: 5, panj: 5, chhe: 6, che: 6, chhey: 6,
-  saat: 7, satt: 7, aath: 8, atth: 8, nau: 9, das: 10, dus: 10,
+  // "at" / "aat" / "ath": how Gnani wrote Punjabi/Hindi "atth"/"aath" (8) in the 2026-11-04 live test. Read only as the
+  // whole number slot ("quantity at kar do"), and a spoken number is always re-typed before it is saved (D-052).
+  // Gnani spellings from the edge-case round (2026-11-04): "punch" (panj 5), "bara" (baarah 12), "panran" (pandran 15),
+  // "satar" (sattar 70). Number slot only; a spoken number is always re-typed (D-052).
+  saat: 7, satt: 7, aath: 8, atth: 8, at: 8, aat: 8, ath: 8, nau: 9, das: 10, dus: 10, punch: 5, bara: 12, panran: 15, satar: 70,
   gyarah: 11, gyaarah: 11, gyaran: 11, barah: 12, baarah: 12, baran: 12, baaran: 12, terah: 13, tera: 13, chaudah: 14, chauda: 14, choda: 14,
   pandrah: 15, pandra: 15, pandran: 15, solah: 16, sola: 16, satrah: 17, satra: 17, atharah: 18, athara: 18, unnis: 19, unnees: 19,
   bees: 20, bis: 20, vih: 20, ikkees: 21, ikkis: 21, bais: 22, baees: 22, teis: 23, teyis: 23, chaubees: 24, chaubis: 24, chauvi: 24,

@@ -7,7 +7,7 @@ import { isRevertible, viaLabel } from "./workflow";
 /** How a change arrived, shown as a tag (D-072): spoken and typed commands are never shown alike (D-071). */
 const VIA_TAG: Record<string, string> = { voice: "Spoken", text_command: "Typed", manual: "In app", system: "Automatic" };
 /** Undo of an earlier change (a field restored to its previous value). */
-const isUndo = (e: AuditEvent) => e.action === "restore_field" || e.action === "revert";
+const isUndo = (e: AuditEvent) => e.action === "restore_field" || e.action === "restore_row" || e.action === "revert";
 /** The words of a command, kept on its proposal event. */
 const commandText = (e: AuditEvent) => {
   const after = e.after as { transcript?: unknown; via?: unknown } | null;

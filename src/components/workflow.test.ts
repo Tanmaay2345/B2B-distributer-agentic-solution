@@ -70,3 +70,12 @@ describe("revertible audit events", () => {
     expect(isRevertible(event({ action: "draft_order_created", entity: { type: "order", id: "o1" }, target: null }))).toBe(false);
   });
 });
+
+describe("isRevertible: deleted lines (D-077)", () => {
+  const ev = (before: unknown, action = "delete_row") => ({ action, entity: { type: "batch" }, target: { kind: "row", id: "r1" }, before }) as never;
+  it("a deletion that kept the whole line can be undone; an older one cannot", async () => {
+    const { isRevertible } = await import("./workflow");
+    expect(isRevertible(ev({ product: "Dettol", row: { id: "r1" }, index: 1 }))).toBe(true);
+    expect(isRevertible(ev({ product: "Dettol", quantity: 1, unit: "box", groupId: "g" }))).toBe(false);
+  });
+});

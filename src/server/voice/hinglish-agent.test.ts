@@ -248,3 +248,71 @@ describe("Gnani Timbre text-to-speech (documented REST contract)", () => {
     expect(() => createSpeechOutput("other")).toThrow(/Unknown TTS_PROVIDER/);
   });
 });
+
+describe("regressions from the live tests (2026-11-04)", () => {
+  it.each([
+    // Gnani's readings of Punjabi/Hindi "atth" (8): the slot is the number, and voice numbers are re-typed (D-052).
+    ["New Bharat Kirana vich Aashirvaad atta di quantity at cardo.", "8"],
+    ["New Bharat Kirana vich Aashirvaad Atta di quantity aat kar do", "8"],
+    ["New Bharat Kirana vich Aashirvaad Atta di quantity ath kar do", "8"],
+    ["New Bharat Kirana vich Aashirvaad Atta di quantity atth kar do", "8"],
+  ])("%s → quantity %s, never applied unseen", async (text, value) => {
+    expect(await read(text)).toMatchObject({ kind: "action", action: { action: "update_order_line", new_value: value } });
+  });
+
+  it.each([
+    ["New Bharat kirana mein aashirvaad atta ki quantity bara kar do.", "12"],
+    ["New Bharat Kirana vich Aashirvaad Atta di quantity panran kar do.", "15"],
+    ["New Bharat Kirana mein Aashirvaad atta ki quantity satar kar do.", "70"],
+  ])("Gnani spelling %s → %s (re-typed before saving)", async (text, value) => {
+    expect(await read(text)).toMatchObject({ kind: "action", action: { new_value: value } });
+  });
+
+  it('"punch case" in the number slot of an add is 5 cases', async () => {
+    expect(await read("Annapurna Stores layi good day da punch case add kar do.")).toMatchObject({ kind: "action", action: { action: "add_order_line", quantity: "5", unit: "case" } });
+  });
+
+  it('"satar" offers 7 as well, so the right one must be typed', async () => {
+    expect(await read("New Bharat Kirana mein Aashirvaad atta ki quantity satar kar do")).toMatchObject({ alternatives: ["7"] });
+  });
+
+  it('"at" is not read as a number outside the number slot', async () => {
+    expect(await read("Annapurna Stores mein Good Day at kar do")).toMatchObject({ kind: "unsupported" });
+  });
+
+  it("voice undo after a removal puts the exact line back (same id, fields and place), after confirmation", async () => {
+    const s = core.forActor(A);
+    const b = await s.runExtraction((await s.upload({ bytes: PNG, originalName: "slip.png" })).id);
+    const dettol = b.review!.rows.find((r) => r.productName.value === "Dettol Soap 75g")!;
+    const index = b.review!.rows.indexOf(dettol);
+    const remove = await s.interpretCommand(b.id, { text: "Raju General Store se Dettol remove kar do" });
+    await s.confirmProposal(b.id, (remove as { proposal: { id: string } }).proposal.id);
+    expect((await s.view(b.id)).batch.review!.rows.some((r) => r.id === dettol.id)).toBe(false);
+    const undo = await s.interpretCommand(b.id, { text: "pichla change undo kar do" });
+    expect(undo).toMatchObject({ status: "proposal_created", proposal: { ops: [{ op: "restore_row" }], preview: { confirmLabel: "Restore line" } } });
+    const rev = (await s.view(b.id)).batch.revision;
+    expect((await s.view(b.id)).batch.review!.rows.some((r) => r.id === dettol.id)).toBe(false); // still removed until confirmed
+    await s.confirmProposal(b.id, (undo as { proposal: { id: string } }).proposal.id);
+    const after = (await s.view(b.id)).batch;
+    expect(after.revision).toBe(rev + 1);
+    expect(after.review!.rows[index]).toEqual(dettol);
+    const last = (await s.audit(b.id)).at(-1)!;
+    expect(last).toMatchObject({ action: "restore_row", target: { kind: "row", id: dettol.id }, before: null });
+    // Undoing the undo removes it again (as a confirmed proposal), never silently.
+    const again = await s.interpretCommand(b.id, { text: "undo karo" });
+    expect(again).toMatchObject({ status: "proposal_created", proposal: { action: { action: "remove_order_line" } } });
+  });
+
+  it("a deleted line whose retailer was removed since is not put back blindly", async () => {
+    const s = core.forActor(A);
+    const b = await s.runExtraction((await s.upload({ bytes: PNG, originalName: "slip.png" })).id);
+    const remove = await s.interpretCommand(b.id, { text: "Raju General Store se Dettol remove kar do" });
+    await s.confirmProposal(b.id, (remove as { proposal: { id: string } }).proposal.id);
+    const deletion = (await s.audit(b.id)).filter((e) => e.action === "delete_row").at(-1)!;
+    const v = await s.view(b.id);
+    const raju = v.batch.review!.groups.find((g) => g.retailerName.value === "Raju General Store")!;
+    const drop = await s.submitEdit(b.id, { op: "delete_group", groupId: raju.id }, v.batch.revision);
+    await s.confirmProposal(b.id, (drop as { proposal: { id: string } }).proposal.id);
+    await expect(s.proposeRevert(b.id, deletion.id)).rejects.toMatchObject({ code: "REVERT_NOT_POSSIBLE" });
+  });
+});

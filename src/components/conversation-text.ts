@@ -86,6 +86,14 @@ export function greeting(review: ReviewState, issues: Issue[], lang: Lang = "hin
 
 /** The retailer, line and field the first change of a proposal touches. */
 export function proposalFocus(proposal: Proposal, review: ReviewState | null): FocusTarget {
+  const a = proposal.action;
+  const back = restoredRow(proposal);
+  if (back) return { groupId: back.groupId };
+  // A new line does not exist yet: point at the retailer it is added to.
+  if (a.action === "add_order_line") {
+    const name = storedRetailer(review, a.retailer);
+    return { groupId: review?.groups.find((g) => g.retailerName.value === name)?.id ?? null };
+  }
   const c = proposal.preview.changes[0];
   if (!c) return { groupId: null };
   if (c.target.kind === "group") return { groupId: c.target.id, field: c.target.field };
@@ -103,6 +111,12 @@ function names(change: PreviewChange | undefined, review: ReviewState | null) {
 
 const possessive = (s: string) => (s.endsWith("s") ? `${s}'` : `${s}'s`);
 
+/** The line an undo of a deletion puts back (D-077), read from the proposal's own operation. */
+function restoredRow(proposal: Proposal): { name: string; groupId: string | null } | null {
+  const op = proposal.ops?.[0] as { op?: string; row?: { productName: { value: string | null }; groupId: string | null } } | undefined;
+  return op?.op === "restore_row" && op.row ? { name: op.row.productName.value ?? "product", groupId: op.row.groupId } : null;
+}
+
 /** What one proposal does, in words — shared by the "working on" line and the confirmation question. */
 function describe(proposal: Proposal, review: ReviewState | null) {
   const a = proposal.action;
@@ -117,6 +131,13 @@ function describe(proposal: Proposal, review: ReviewState | null) {
 /** "Main Raju General Store mein Colgate 100g ki quantity 24 se 30 karne ke liye taiyaar hoon." — while the card is shown. */
 export function workingOn(proposal: Proposal, review: ReviewState | null, lang: Lang = "hinglish"): string {
   const { a, change, product, retailer, f, before, after } = describe(proposal, review);
+  const back = restoredRow(proposal);
+  if (back) {
+    const where = retailerName(review, back.groupId);
+    return lang === "english"
+      ? `I'm putting back the deleted line ${back.name}${where ? ` for ${where}` : ""}.`
+      : `Main ${where ? `${where} mein ` : ""}${back.name} ki hataayi gayi line wapas laane ke liye taiyaar hoon.`;
+  }
   if (lang === "english") {
     const forRetailer = retailer ? ` for ${retailer}` : "";
     switch (a.action) {
@@ -172,6 +193,13 @@ export const CONFIRM_FIRST: Record<Lang, string> = {
  */
 export function doneText(proposal: Proposal, review: ReviewState | null = null, lang: Lang = "hinglish"): string {
   const { a, product, retailer, f, before, after } = describe(proposal, review);
+  const back = restoredRow(proposal);
+  if (back) {
+    const where = retailerName(review, back.groupId);
+    return lang === "english"
+      ? `I've put back ${back.name}${where ? ` for ${where}` : ""}. It's saved.`
+      : `Maine ${back.name} ki line ${where ? `${where} mein ` : ""}wapas laa di hai. Change save ho gaya hai.`;
+  }
   if (lang === "english") {
     switch (a.action) {
       case "update_order_line":
@@ -228,6 +256,11 @@ export function itemText(item: { message: string; rowId?: string; groupId?: stri
 /** The question on the confirmation card, in the conversation's language (the card's table keeps the exact values). */
 export function confirmQuestion(proposal: Proposal, review: ReviewState | null, lang: Lang = "hinglish"): string {
   if (lang === "english") return proposal.preview.question;
+  const back = restoredRow(proposal);
+  if (back) {
+    const where = retailerName(review, back.groupId);
+    return `${where ? `${where} mein ` : ""}${back.name} ki hataayi gayi line wapas laa dein (undo)?`;
+  }
   const { a, product, retailer, f, before, after } = describe(proposal, review);
   const at = retailer ? `${retailer} mein ` : "";
   switch (a.action) {
@@ -285,6 +318,8 @@ export const SAY = {
     notFound: (query: string, what: string) => `"${query}" naam ka koi ${what} is document mein nahi mila. Kuch bhi change nahi hua — sahi naam ke saath dobara boliye.`,
     bulk: 'Ek saath saari lines badalna supported nahi hai, isliye kuch bhi change nahi hua. Ek-ek line ke liye boliye, jaise "Raju General Store mein Colgate ki quantity 30 kar do".',
     noNumber: "Quantity saaf sunai nahi di, isliye kuch bhi change nahi hua. Number dobara boliye.",
+    cannotUndo: 'Pichla change apne aap undo nahi ho sakta, kyunki usmein ek line hata di gayi thi. Kuch bhi change nahi hua. Line wapas chahiye to boliye, jaise "Raju General Store mein Dettol Soap 75g ke 1 box add kar do".',
+    nothingToUndo: "Undo karne ke liye koi change nahi hai. Kuch bhi change nahi hua.",
     notUnderstood: 'Maaf kijiye, yeh command samajh mein nahi aayi, isliye kuch bhi change nahi hua. Aise boliye: "Raju General Store mein Colgate ki quantity 30 kar do".',
     approval: 'Orders mujhse approve nahi hote. Tables check karke neeche "Approve & populate" button khud dabaiye.',
     navigate: "Chaliye, woh page kholte hain.",
@@ -353,6 +388,9 @@ export function refusal(reason: string, lang: Lang): { text: string; detail: str
   if (lang === "english") return { text: /Nothing was changed/.test(reason) ? reason : `${reason} Nothing was changed.`, detail: null };
   if (/many lines at once/i.test(reason)) return { text: SAY.hinglish.bulk, detail: null };
   if (/No clear quantity|No quantity was heard/i.test(reason)) return { text: SAY.hinglish.noNumber, detail: null };
+  // Understood, but the last change deleted data, which is never restored automatically (it is re-added on purpose).
+  if (/cannot be undone automatically/i.test(reason)) return { text: SAY.hinglish.cannotUndo, detail: reason };
+  if (/nothing to undo/i.test(reason)) return { text: SAY.hinglish.nothingToUndo, detail: null };
   return { text: SAY.hinglish.notUnderstood, detail: reason };
 }
 

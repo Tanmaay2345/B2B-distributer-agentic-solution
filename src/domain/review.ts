@@ -49,7 +49,9 @@ export const DESTRUCTIVE_OPS = new Set<ReviewOp["op"]>(["delete_row", "move_row"
  */
 export type RestoreOp =
   | { op: "restore_field"; target: "row"; id: string; field: RowFieldKey; snapshot: FieldSnapshot }
-  | { op: "restore_field"; target: "group"; id: string; field: GroupFieldKey; snapshot: FieldSnapshot };
+  | { op: "restore_field"; target: "group"; id: string; field: GroupFieldKey; snapshot: FieldSnapshot }
+  /** Undo of a deleted line (D-077): puts the exact line back (same id, fields and provenance) at its place. */
+  | { op: "restore_row"; row: ProductRow; index: number };
 
 export type AnyOp = ReviewOp | RestoreOp;
 
@@ -127,6 +129,17 @@ export function applyReviewOp(
         state: next,
         summary: `Restored ${FIELD_LABELS[op.field]} to ${describeValue(snap.status, snap.value)}${snap.status === "unclear" && snap.raw ? ` (read as "${snap.raw}")` : ""}`,
         change: { targetId: op.id, field: op.field, before: snapshot(previous), after: snapshot(restored) },
+      };
+    }
+    case "restore_row": {
+      if (state.rows.some((r) => r.id === op.row.id)) throw new ReviewOpError("This line is already on the document.");
+      if (op.row.groupId !== null && !state.groups.some((g) => g.id === op.row.groupId)) throw new ReviewOpError("The retailer of this line is no longer on the document.");
+      const rows = [...state.rows];
+      rows.splice(Math.max(0, Math.min(op.index, rows.length)), 0, op.row);
+      return {
+        state: { ...state, rows },
+        summary: `Restored the deleted line ${op.row.productName.value ? `"${op.row.productName.value}"` : "(unnamed)"}`,
+        structural: { kind: "row", id: op.row.id, before: null, after: rowSummary(op.row) },
       };
     }
     case "set_group_field": {
@@ -218,7 +231,8 @@ export function applyReviewOp(
       return {
         state: { ...state, rows: state.rows.filter((r) => r.id !== row.id) },
         summary: `Deleted ${row.productName.value ? `"${row.productName.value}"` : "a row"}`,
-        structural: { kind: "row", id: row.id, before: rowSummary(row), after: null },
+        // The whole line is kept so an undo can put it back exactly (D-077).
+        structural: { kind: "row", id: row.id, before: { ...rowSummary(row), row, index: state.rows.indexOf(row) }, after: null },
       };
     }
     case "add_group": {
@@ -267,6 +281,8 @@ export function describeConfirmation(state: ReviewState, op: AnyOp): { question:
   const current = (f: Field<string | number> | undefined) => (f ? show(f.status, f.value === null ? (f.raw ? `${f.raw}` : null) : String(f.value)) : "empty");
 
   switch (op.op) {
+    case "restore_row":
+      return { question: `Put back the deleted line "${op.row.productName.value ?? "unnamed product"}" for ${groupName(op.row.groupId)}?`, confirmLabel: "Restore line" };
     case "delete_row":
       return { question: `Delete the line ${rowName(op.rowId)} for ${groupName(rowGroup(op.rowId))}? It will be removed from this order.`, confirmLabel: "Delete line" };
     case "move_row":

@@ -315,3 +315,75 @@ describe("Hinglish (D-076)", () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe("undo refusals in Hinglish (live test 2026-11-04)", () => {
+  it("an undo of a removal says why, not that the command was not understood", async () => {
+    const { refusal } = await import("./conversation-text");
+    const r = refusal('Your last change ("Deleted "Dettol Soap 75g"") removed data and cannot be undone automatically. Add the line or retailer again instead.', "hinglish");
+    expect(r.text).toMatch(/^Pichla change apne aap undo nahi ho sakta/);
+    expect(r.text).not.toMatch(/samajh mein nahi aayi/);
+    expect(refusal("You have not made any change on this document yet, so there is nothing to undo.", "hinglish").text).toBe("Undo karne ke liye koi change nahi hai. Kuch bhi change nahi hua.");
+  });
+
+  it("an add marks the retailer it is added to", async () => {
+    const add = { action: { action: "add_order_line", retailer: "annapurna stores", product_name: "Good Day", quantity: "2", unit: "case" }, preview: { changes: [{ target: { kind: "row", id: "new" } }] } } as unknown as Proposal;
+    expect(proposalFocus(add, review)).toEqual({ groupId: "g1" });
+  });
+});
+
+describe("interruptions and failures (edge-case round, 2026-11-04)", () => {
+  it("discarding a recording sends nothing to the speech service", async () => {
+    const cancel = vi.fn();
+    const p = setup({ initialLang: undefined, startRecording: async () => ({ stop: async () => new Uint8Array([1]), cancel }) });
+    fireEvent.click(screen.getByRole("button", { name: "Speak a command" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Hataiye" }));
+    await screen.findByText("Recording hata di. Kuch bhi bheja nahi gaya.");
+    expect(cancel).toHaveBeenCalled();
+    expect(p.transcribe).not.toHaveBeenCalled();
+    expect(p.interpret).not.toHaveBeenCalled();
+  });
+
+  it("a blocked microphone is explained; nothing is sent", async () => {
+    const p = setup({ initialLang: undefined, startRecording: async () => Promise.reject(Object.assign(new Error("denied"), { name: "NotAllowedError" })) });
+    fireEvent.click(screen.getByRole("button", { name: "Speak a command" }));
+    await screen.findByText(/^Microphone shuru nahi ho paaya:/);
+    expect(p.transcribe).not.toHaveBeenCalled();
+  });
+
+  it("a network failure while confirming keeps the change waiting, so it can be retried; nothing is claimed as saved", async () => {
+    let fail = true;
+    const decide = vi.fn(async () => {
+      if (fail) throw Object.assign(new Error("offline"), { code: "NETWORK", message: "Could not reach the server." });
+    });
+    setup({ decide });
+    fireEvent.click(screen.getByRole("button", { name: "Undo the last change" }));
+    fireEvent.change(await screen.findByLabelText(/quantity/i, { selector: "input#value-p1" }), { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply change" }));
+    await screen.findByText(/^Something went wrong: Could not reach the server\./);
+    expect(screen.queryByText(/It's saved/)).toBeNull();
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Apply change" }));
+    await screen.findByText("I've updated the quantity from 24 to 30. It's saved.");
+    expect(decide).toHaveBeenCalledTimes(2);
+  });
+
+  it("a speech-service failure is said and the conversation goes on", async () => {
+    setup({ startRecording: async () => ({ stop: async () => new Uint8Array([1]), cancel: () => {} }), transcribe: vi.fn(async () => Promise.reject(Object.assign(new Error("x"), { code: "SPEECH_FAILED", message: "The speech service is temporarily unavailable (503). Try again." }))) });
+    fireEvent.click(screen.getByRole("button", { name: "Speak a command" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop and send" }));
+    await screen.findByText(/^Something went wrong: The speech service is temporarily unavailable/);
+    expect((screen.getByLabelText("Message to the assistant") as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it("an undo of a removal is said as putting the line back, in Hinglish", () => {
+    const restore = colgate30({
+      action: { action: "revert_change", audit_event_id: "e1" },
+      ops: [{ op: "restore_row", index: 1, row: { ...review.rows[2] } }],
+      preview: { summary: "", question: "", confirmLabel: "Restore line", changes: [{ target: { kind: "row", id: "r3" }, label: "Dettol Soap 75g — line", before: "removed", after: "restored" }] },
+    } as unknown as Partial<Proposal>);
+    expect(workingOn(restore, review)).toBe("Main Raju General Store mein Dettol Soap 75g ki hataayi gayi line wapas laane ke liye taiyaar hoon.");
+    expect(confirmQuestion(restore, review)).toBe("Raju General Store mein Dettol Soap 75g ki hataayi gayi line wapas laa dein (undo)?");
+    expect(doneText(restore, review)).toBe("Maine Dettol Soap 75g ki line Raju General Store mein wapas laa di hai. Change save ho gaya hai.");
+    expect(proposalFocus(restore, review)).toEqual({ groupId: "g2" });
+  });
+});

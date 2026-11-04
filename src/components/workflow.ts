@@ -93,8 +93,11 @@ export const RELOAD_CODES: ReadonlySet<string> = new Set(["STALE_REVISION", "CON
  * recorded before/after snapshots (the server re-checks and may still refuse).
  */
 export function isRevertible(e: AuditEvent): boolean {
-  const before = e.before as { status?: unknown } | null;
-  return Boolean(e.target?.field) && typeof before === "object" && before !== null && "status" in before && e.entity.type === "batch";
+  const before = e.before as { status?: unknown; row?: unknown } | null;
+  if (e.entity.type !== "batch" || typeof before !== "object" || before === null) return false;
+  // A deleted line that kept its contents (D-077) can be put back.
+  if (e.action === "delete_row") return Boolean(before.row);
+  return Boolean(e.target?.field) && "status" in before;
 }
 
 const VIA_LABEL: Record<string, string> = { manual: "app", voice: "voice command", text_command: "typed command", system: "system" };
