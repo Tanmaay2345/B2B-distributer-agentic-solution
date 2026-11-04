@@ -15,8 +15,20 @@ import { SpeechError, type SpeechInput, type SpeechResult, type SpeechToText } f
  */
 
 export const GNANI_STT_URL = "https://api.vachana.ai/stt/v3";
-/** Documented values (docs.gnani.ai, read 2026-10-24): `format` and the word-boosting strength. */
-export type GnaniFormat = "transcribe" | "verbatim";
+/**
+ * Documented values (docs.gnani.ai, read 2026-10-24; Prisma v3.0 re-read 2026-11-04): `format` and the word-boosting
+ * strength. "codemix" (English words stay in Latin script) and "transliterate" (everything in Latin letters, numbers as
+ * words) exist only on prisma-v3.0.
+ */
+export type GnaniFormat = "transcribe" | "verbatim" | "codemix" | "transliterate";
+/**
+ * Prisma v2.5 (the default when `model` is not sent) takes ONE language. Prisma v3.0 takes `indic-auto` or a
+ * comma-separated list of 1–4 language hints (e.g. "hi-IN,en-IN") and follows the language actually spoken — Gnani's
+ * documented support for code-switched speech (D-076). Opt-in only: GNANI_STT_MODEL=prisma-v3.0.
+ */
+export type GnaniModel = "prisma-v2.5" | "prisma-v3.0";
+const V3_ONLY_FORMATS = new Set<GnaniFormat>(["codemix", "transliterate"]);
+const LANGUAGE_HINTS = /^(?:indic-auto|(?:bn|en|gu|hi|kn|ml|mr|pa|ta|te)-IN(?:,(?:bn|en|gu|hi|kn|ml|mr|pa|ta|te)-IN){0,3})$/;
 export const GNANI_BIAS_SCORES = [0.5, 1.0, 1.5, 2.0] as const;
 export type GnaniBiasScore = (typeof GNANI_BIAS_SCORES)[number];
 const TIMEOUT_MS = 30_000;
@@ -46,6 +58,10 @@ export interface GnaniOptions {
   format?: GnaniFormat;
   /** Word-boosting strength when a vocabulary is sent (default 1.0). */
   biasScore?: GnaniBiasScore;
+  /** "prisma-v2.5" (default; no `model` field is sent) or "prisma-v3.0" (code-switched speech). */
+  model?: GnaniModel;
+  /** prisma-v3.0 only: `language_code` hints instead of the installation's one language, e.g. "hi-IN,en-IN". */
+  languageHints?: string;
 }
 
 export class GnaniSpeechToText implements SpeechToText {
@@ -55,6 +71,8 @@ export class GnaniSpeechToText implements SpeechToText {
   private timeoutMs: number;
   private format: GnaniFormat;
   private biasScore: GnaniBiasScore;
+  private model: GnaniModel;
+  private languageHints: string | null;
 
   constructor(options: GnaniOptions = {}) {
     this.apiKey = options.apiKey?.trim() ?? "";
@@ -62,7 +80,14 @@ export class GnaniSpeechToText implements SpeechToText {
     this.timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
     this.format = options.format ?? "transcribe";
     this.biasScore = options.biasScore ?? 1.0;
-    if (this.format !== "transcribe" && this.format !== "verbatim") throw new Error(`Unsupported Gnani format "${String(this.format)}".`);
+    this.model = options.model ?? "prisma-v2.5";
+    this.languageHints = options.languageHints?.trim() || null;
+    if (this.model !== "prisma-v2.5" && this.model !== "prisma-v3.0") throw new Error(`Unsupported Gnani model "${String(this.model)}" (documented: prisma-v2.5, prisma-v3.0).`);
+    if (!["transcribe", "verbatim", "codemix", "transliterate"].includes(this.format)) throw new Error(`Unsupported Gnani format "${String(this.format)}".`);
+    if (V3_ONLY_FORMATS.has(this.format) && this.model !== "prisma-v3.0") throw new Error(`Gnani format "${this.format}" needs model prisma-v3.0.`);
+    if (this.languageHints && (this.model !== "prisma-v3.0" || !LANGUAGE_HINTS.test(this.languageHints))) {
+      throw new Error(`Gnani language hints "${this.languageHints}" need model prisma-v3.0 and 1–4 documented codes (e.g. "hi-IN,en-IN") or "indic-auto".`);
+    }
     if (!GNANI_BIAS_SCORES.includes(this.biasScore)) throw new Error(`Unsupported Gnani bias score ${String(this.biasScore)} (documented: ${GNANI_BIAS_SCORES.join(", ")}).`);
   }
 
@@ -70,8 +95,9 @@ export class GnaniSpeechToText implements SpeechToText {
     if (!this.apiKey) throw new SpeechError("NOT_CONFIGURED", "Voice input is not configured: GNANI_API_KEY is not set on the server.");
     const form = new FormData();
     form.append("audio_file", new Blob([Buffer.from(audio)], { type: mimeType }), `command.${EXTENSION[mimeType]}`);
-    form.append("language_code", language);
+    form.append("language_code", this.languageHints ?? language);
     form.append("format", this.format);
+    if (this.model === "prisma-v3.0") form.append("model", "prisma-v3.0");
     if (vocabulary && vocabulary.length > 0) {
       // Documented word boosting: JSON array of single letter-only words + a positive bias_score.
       form.append("bias_list", JSON.stringify(vocabulary.slice(0, 100)));

@@ -9,7 +9,7 @@ import { SignInPrompt } from "./assistant";
 import { ConfirmDialog } from "./confirm-dialog";
 import { StatusStepper } from "./status";
 import { recoveryHint } from "./workflow";
-import { documentHref } from "./opening";
+import { conversationHref, documentHref } from "./opening";
 
 /** What the upload screen needs from the backend (the page passes the real API calls). */
 export interface UploadDeps {
@@ -64,8 +64,11 @@ export function UploadPanel({
   onUploaded,
   pollMs = 1500,
   readRequest = 0,
+  onReadDone,
 }: {
   deps: UploadDeps;
+  /** Reading finished while this card watched it (→ in review): the page moves on to the conversation (D-075). */
+  onReadDone?: (batchId: string) => void;
   /** Continue tracking a document after a reload (the page keeps its id in the URL). */
   initialBatchId?: string | null;
   onUploaded?: (batchId: string | null) => void;
@@ -143,6 +146,14 @@ export function UploadPanel({
     if (!trackingId) return;
     refresh();
   }, [trackingId, refresh]);
+
+  const lastStatus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const before = lastStatus.current;
+    lastStatus.current = docStatus;
+    // Seen here going from not-read or being-read to in review (a fast reader can skip "extracting" between polls).
+    if (trackingId && (before === "uploaded" || before === "extracting") && docStatus === "in_review") onReadDone?.(trackingId);
+  }, [trackingId, docStatus, onReadDone]);
 
   // Poll only while the backend reports the document as still being read.
   useEffect(() => {
@@ -405,8 +416,13 @@ function Tracking({
             Enter manually instead
           </button>
         )}
+        {status === "in_review" && (
+          <Link className="btn primary" href={conversationHref(batchId)}>
+            Talk to the assistant
+          </Link>
+        )}
         {(status === "uploaded" || status === "in_review" || status === "populated") && (
-          <Link className={`btn${status === "uploaded" ? "" : " primary"}`} href={documentHref(batchId)}>
+          <Link className={`btn${status === "populated" ? " primary" : ""}`} href={documentHref(batchId)}>
             Open in Retailers
           </Link>
         )}

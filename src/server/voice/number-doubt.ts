@@ -18,6 +18,7 @@ export function soundAlikeNumbers(value: string): string[] {
 
 /** Romanised Hindi/Punjabi number words that are one sound away from another number word. */
 export const MIXED_SOUND_ALIKES: Record<string, string[]> = {
+  tease: ["13"], // heard for "tees" (30); "terah" (13) is the near sound
   saat: ["60"],
   saath: ["7"],
   sath: ["7"],

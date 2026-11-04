@@ -9,14 +9,17 @@ import { CommandAssistant, ErrorNote, WaitingProposals } from "@/components/assi
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { AgentPanel, IssuesPanel, OrderForms, ReviewEditor } from "@/components/review";
 import { StatusStepper } from "@/components/status";
-import { feedbackCells, type FeedbackCells } from "@/components/row-feedback";
+import { feedbackCells, type FeedbackCell, type FeedbackCells } from "@/components/row-feedback";
 import { RELOAD_CODES } from "@/components/workflow";
 import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
 import type { AuditEvent } from "@/domain/types";
 import type { ActionOutcome, BatchView, ProposalDecision } from "@/server/service";
-import { DOCUMENTS_HREF } from "@/components/opening";
+import { DOCUMENTS_HREF, conversationHref, documentHref } from "@/components/opening";
+import { ConversationPanel } from "@/components/conversation";
+import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversation-text";
+import { fieldAnchor } from "@/components/review";
 
 /** Refresh while the document is being read. An "uploaded" document is not being read (uploads do not start reading). */
 const POLL_STATUSES = new Set(["extracting"]);
@@ -24,8 +27,10 @@ const POLL_STATUSES = new Set(["extracting"]);
 /**
  * One document's retailer-wise tables with editing, typed and spoken commands, confirmation, undo and activity (D-074).
  * Shown by Retailers for the latest document, and at /retailers/documents/:id for any document opened from Documents.
+ * `mode="conversation"` (D-075, /assistant/documents/:id) puts the conversational assistant beside the same tables;
+ * every other part — proposals, confirmation, approval, undo, activity — is the same code.
  */
-export function DocumentWorkspace({ id }: { id: string }) {
+export function DocumentWorkspace({ id, mode = "review" }: { id: string; mode?: "review" | "conversation" }) {
   const router = useRouter();
   const base = `/api/batches/${id}`;
   const [view, setView] = useState<BatchView | null>(null);
@@ -59,6 +64,33 @@ export function DocumentWorkspace({ id }: { id: string }) {
       setApplied({ cells: feedbackCells([decision.proposal], decision.view?.batch.review ?? view?.batch.review ?? null), revision: decision.proposal.appliedRevision, proposalId: decision.proposal.id });
     }
   };
+  /** Conversation mode (D-075): the retailer/line the assistant is working on, and cells it points out. */
+  const [focus, setFocus] = useState<FocusTarget | null>(null);
+  /** Which voice reads the assistant's replies (D-076): a speech service ("gnani", "mock") or the browser's own. */
+  const [speechOutput, setSpeechOutput] = useState<string>("browser");
+  const [convoLang, setConvoLang] = useState<Lang>("hinglish");
+  useEffect(() => {
+    if (mode !== "conversation") return;
+    api<{ speechOutput?: string }>("/api/voice/transcriptions").then((v) => setSpeechOutput(v.speechOutput ?? "browser"), () => setSpeechOutput("browser"));
+  }, [mode]);
+  /** Reply text → audio from the server's speech service; null (browser voice) when it is off or fails. */
+  const speakReply = async (text: string): Promise<Blob | null> => {
+    const r = await fetch("/api/voice/speech", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+    return r.ok ? r.blob() : null;
+  };
+  const [attention, setAttention] = useState<FocusTarget[]>([]);
+  useEffect(() => {
+    if (!focus) return;
+    const anchor = focus.rowId ? fieldAnchor(focus.rowId, focus.field === "deliveryOrInstructions" ? undefined : focus.field) : focus.groupId ? fieldAnchor(focus.groupId, focus.field) : null;
+    const el = (anchor ? document.getElementById(anchor) : null) ?? (focus.groupId ? document.getElementById(fieldAnchor(focus.groupId)) : null);
+    el?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [focus]);
+  // The "working on" marker stays while the sweep plays on the saved change, then clears.
+  useEffect(() => {
+    if (!applied) return;
+    const t = setTimeout(() => setFocus(null), 6000);
+    return () => clearTimeout(t);
+  }, [applied]);
   /** Line the employee last clicked or focused; commands can call it "this product". */
   const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -217,14 +249,24 @@ export function DocumentWorkspace({ id }: { id: string }) {
   };
 
   /** Recorded command: transcribed on the server (refused when speech is off), then interpreted like typed text. */
-  const sendVoice = async (audio: Uint8Array) => {
+  const transcribe = async (audio: Uint8Array) => {
     const form = new FormData();
     form.append("audio", new Blob([audio as BlobPart], { type: "audio/wav" }), "command.wav");
     form.append("requestId", newRequestId());
     form.append("batchId", id);
-    const { transcription } = await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form });
-    return postJson<ActionOutcome>(`${base}/commands`, { transcriptionId: transcription.id, requestId: newRequestId(), context: commandContext() });
+    return (await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form })).transcription;
   };
+  const interpret = (transcriptionId: string) => postJson<ActionOutcome>(`${base}/commands`, { transcriptionId, requestId: newRequestId(), context: commandContext() });
+  const sendVoice = async (audio: Uint8Array) => interpret((await transcribe(audio)).id);
+  const resolveClarification = async (clarificationId: string, candidateId: string) => {
+    try {
+      return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId });
+    } catch (e) {
+      if (RELOAD_CODES.has((e as ApiError).code)) await load();
+      throw e;
+    }
+  };
+  const cancelClarification = (clarificationId: string) => postJson(`${base}/clarifications/${clarificationId}/cancel`, {});
 
   /** Applies (confirm) or discards (cancel) the pending proposal on the server. */
   const decide = (confirmChange: boolean) => {
@@ -380,7 +422,91 @@ export function DocumentWorkspace({ id }: { id: string }) {
       )}
       {!reviewing && demoNotice}
 
-      {reviewing && batch.review && proposed ? (
+      {reviewing && batch.review && proposed && mode === "conversation" ? (
+        <>
+          <div className="convo-top">
+            <p className="small">
+              <Link href={DOCUMENTS_HREF}>← All documents</Link> · <Link href={documentHref(id)}>Open in Retailers</Link>
+            </p>
+            <h1 className="page-title" style={{ margin: 0 }}>
+              {batch.document.originalName} <span className={`badge ${batch.status}`}>{STATUS_LABEL[batch.status]}</span>
+              {batch.extraction?.demo && <span className="badge demo">DEMO DATA</span>}
+            </h1>
+          </div>
+          <div className="convo-layout">
+            <section className="convo-tables" aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
+              <h2 id="review-h" tabIndex={-1} className="section-title">Retailer tables</h2>
+              <ReviewEditor
+                review={batch.review}
+                issues={issues}
+                disabled={busy}
+                run={runOp}
+                feedback={{ ...feedback, attention: attentionCells(attention, batch.review) }}
+                activeGroupId={focus?.groupId ?? null}
+                attentionGroupIds={new Set(attention.filter((a) => !a.rowId && a.field === "retailerName" && a.groupId).map((a) => a.groupId!))}
+                workingText={WORKING_ON[convoLang]}
+              />
+              <p className="small muted">
+                Click a value to correct it yourself. <span className="tag manual">EDITED</span> = changed by you,{" "}
+                <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
+              </p>
+              {demoNotice}
+            </section>
+            <aside className="convo-side">
+              <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} />
+              <ConversationPanel
+                review={batch.review}
+                issues={issues}
+                disabled={busy}
+                send={(text, requestId) => postJson<ActionOutcome>(`${base}/commands`, { text, requestId, context: commandContext() })}
+                transcribe={transcribe}
+                interpret={interpret}
+                decide={decideCommand}
+                resolveClarification={resolveClarification}
+                cancelClarification={cancelClarification}
+                onFocus={setFocus}
+                onAttention={setAttention}
+                onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
+                onPendingChange={setCommandPending}
+                onProposalChange={(p) => {
+                  setAssistantProposal(p);
+                  loadProposals();
+                }}
+                closedProposalIds={closedProposals.map((p) => p.id)}
+                speak={speechOutput === "browser" ? undefined : speakReply}
+                onLangChange={setConvoLang}
+              />
+            </aside>
+          </div>
+          {/* Approval stays a separate, explicit button; the assistant never approves (D-075). */}
+          <AgentPanel
+            proposed={proposed}
+            busy={busy}
+            blockedReason={undecided ? "Decide on the proposed changes first." : undefined}
+            correcting={correcting}
+            onApprove={() => act(() => postJson<BatchView>(`${base}/confirm`, { revision: proposed.revision }))}
+            onRequestCorrection={() => {
+              setCorrecting(true);
+              document.getElementById("issues-h")?.scrollIntoView({ behavior: "smooth" });
+            }}
+            onCancel={() => {
+              trigger.current = document.activeElement as HTMLElement | null;
+              setAskCancelUpload(true);
+            }}
+          />
+          <IssuesPanel issues={issues} />
+          {batch.review.documentNotes.length > 0 && (
+            <div className="banner info">
+              <strong>Notes from the document:</strong>
+              <ul className="small">{batch.review.documentNotes.map((n, i) => <li key={i}>{n}</li>)}</ul>
+            </div>
+          )}
+          <details className="panel">
+            <summary>Salesperson document</summary>
+            {docViewer}
+          </details>
+        </>
+      ) : reviewing && batch.review && proposed ? (
         <>
           {/* [Figma 442:2] The review screen starts with the retailer title and its item table (D-041). */}
           <section aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
@@ -411,21 +537,17 @@ export function DocumentWorkspace({ id }: { id: string }) {
           <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} />
           <section className="panel" aria-labelledby="command-h">
             <h2 id="command-h">Ask the assistant to change something</h2>
+            <p className="small">
+              <Link href={conversationHref(id)}>Talk it through with the assistant →</Link> (the same tables, with the conversation beside them)
+            </p>
             <CommandAssistant
               disabled={busy}
               send={(text, requestId) => postJson<ActionOutcome>(`${base}/commands`, { text, requestId, context: commandContext() })}
               sendVoice={sendVoice}
               onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
               decide={decideCommand}
-              resolveClarification={async (clarificationId, candidateId) => {
-                try {
-                  return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId });
-                } catch (e) {
-                  if (RELOAD_CODES.has((e as ApiError).code)) await load();
-                  throw e;
-                }
-              }}
-              cancelClarification={(clarificationId) => postJson(`${base}/clarifications/${clarificationId}/cancel`, {})}
+              resolveClarification={resolveClarification}
+              cancelClarification={cancelClarification}
               closedProposalIds={closedProposals.map((p) => p.id)}
               onPendingChange={setCommandPending}
               onProposalChange={(p) => {
@@ -540,3 +662,16 @@ export function DocumentWorkspace({ id }: { id: string }) {
   );
 }
 
+/** Table cells the assistant points out (D-075): a line's field, or a retailer's delivery details on its first line. */
+function attentionCells(targets: FocusTarget[], review: NonNullable<BatchView["batch"]["review"]>): FeedbackCells {
+  const cells: FeedbackCells = new Map();
+  const mark = (rowId: string, cell: FeedbackCell) => cells.set(rowId, new Set([...(cells.get(rowId) ?? []), cell]));
+  for (const t of targets) {
+    if (t.rowId) mark(t.rowId, (t.field as FeedbackCell | undefined) ?? "productName");
+    else if (t.groupId && t.field === "deliveryOrInstructions") {
+      const first = review.rows.find((r) => r.groupId === t.groupId);
+      if (first) mark(first.id, "delivery");
+    }
+  }
+  return cells;
+}

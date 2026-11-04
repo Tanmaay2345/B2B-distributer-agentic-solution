@@ -30,6 +30,8 @@ import {
   FOCUSED_LINE,
   InterpreterError,
   MAX_AUDIO_BYTES,
+  MAX_SPEECH_TEXT,
+  type TextToSpeech,
   MAX_AUDIO_SECONDS,
   SPEECH_LANGUAGES,
   SpeechError,
@@ -253,6 +255,8 @@ export interface ServiceDeps {
   repo: BatchRepository;
   extractor: Extractor;
   speech?: SpeechToText;
+  /** Spoken replies (D-076); absent = the browser's own voice reads them. */
+  speechOutput?: TextToSpeech;
   interpreter?: CommandInterpreter;
   defaultLanguage?: SpeechLanguage;
   /** Per-user requests per minute for transcription and interpretation. */
@@ -352,6 +356,7 @@ export class BatchService {
       /** Which extractor is configured, and whether using it means an external, paid request. */
       extractionInfo: () => this.extractionInfo(),
       voiceInfo: () => this.voiceInfo(),
+      speak: (text: string) => this.speak(actor, text),
       list: () => this.list(actor),
       document: (batchId: string) => this.document(actor, batchId),
       extraction: (batchId: string) => this.extraction(actor, batchId),
@@ -1240,6 +1245,7 @@ export class BatchService {
   /** Read-only answers built from the same validation the review screen shows. */
   private answer(review: NonNullable<Batch["review"]>, query: CommandQuery): Omit<Extract<ActionOutcome, { status: "answer" }>, "transcript"> {
     if (query === "summary" || query === "quantities_by_retailer") return this.tableAnswer(review, query);
+    if (query === "populate") return this.placementAnswer(review);
     const issues = validateReview(review);
     const missing = (i: Issue) => i.code.endsWith("_MISSING") || i.code === "UNASSIGNED_ROWS";
     const picked = query === "missing_info" ? issues.filter(missing) : issues.filter((i) => i.rowId || i.code === "UNASSIGNED_ROWS");
@@ -1290,6 +1296,30 @@ export class BatchService {
           ? `${r} retailer${r === 1 ? "" : "s"}, ${n} product line${n === 1 ? "" : "s"}:`
           : "Quantity ordered by each retailer:";
     return { status: "answer", query, message, items: [], table };
+  }
+
+  /**
+   * "Put every product in its retailer's table" (D-076). Reading already placed each line under the retailer the
+   * document names, so nothing is added, moved or merged: the answer shows each retailer's own table and lists the
+   * lines the document did not tie to a retailer, which the employee assigns one at a time (never guessed).
+   */
+  private placementAnswer(review: NonNullable<Batch["review"]>): Omit<Extract<ActionOutcome, { status: "answer" }>, "transcript"> {
+    const { table } = this.tableAnswer(review, "summary");
+    const placed = review.rows.filter((r) => r.groupId !== null).length;
+    const loose = review.rows.filter((r) => r.groupId === null);
+    const r = review.groups.length;
+    const message =
+      review.rows.length === 0
+        ? "This document has no product lines yet."
+        : `${placed} product line${placed === 1 ? " is" : "s are"} already in ${r} separate retailer table${r === 1 ? "" : "s"}; nothing was added or merged.` +
+          (loose.length ? ` ${loose.length} line${loose.length === 1 ? " is" : "s are"} not tied to a retailer.` : "");
+    const items = loose.map((row) => ({
+      message: `${row.productName.status === "present" ? row.productName.value : "A product"} is not linked to a retailer.`,
+      severity: "blocking" as const,
+      rowId: row.id,
+      field: "productName" as const,
+    }));
+    return { status: "answer", query: "populate", message, items, table };
   }
 
   /**
@@ -1409,9 +1439,29 @@ export class BatchService {
   }
 
   /** Whether spoken commands can be transcribed here, and by what (no key or other detail is returned). */
-  voiceInfo(): { provider: string; enabled: boolean; offlineTest: boolean } {
+  voiceInfo(): { provider: string; enabled: boolean; offlineTest: boolean; speechOutput: string } {
     const provider = this.deps.speech?.provider ?? "disabled";
-    return { provider, enabled: provider !== "disabled", offlineTest: provider === "mock" };
+    return { provider, enabled: provider !== "disabled", offlineTest: provider === "mock", speechOutput: this.deps.speechOutput?.provider ?? "browser" };
+  }
+
+  /**
+   * Reads one of the assistant's replies aloud with the configured speech service (D-076). Only short reply text is
+   * accepted; nothing is stored. Rate-limited per user like voice input. FEATURE_DISABLED → the page uses the browser.
+   */
+  private async speak(actor: Actor, text: string): Promise<{ audio: Uint8Array; mimeType: string }> {
+    const tts = this.deps.speechOutput;
+    if (!tts) throw new ServiceError("FEATURE_DISABLED", "Spoken replies use the browser's voice on this installation.");
+    const clean = text.replace(/\s+/g, " ").trim();
+    if (!clean) throw new ServiceError("VALIDATION_FAILED", "Nothing to read aloud.");
+    if (clean.length > MAX_SPEECH_TEXT) throw new ServiceError("VALIDATION_FAILED", `Replies read aloud are limited to ${MAX_SPEECH_TEXT} characters.`);
+    if (!this.limiter.take(`tts:${actor.orgId}:${actor.userId}`)) throw new ServiceError("RATE_LIMITED", "Too many spoken replies. Wait a minute and try again.");
+    try {
+      return await tts.synthesize({ text: clean });
+    } catch (error) {
+      if (error instanceof SpeechError) throw new ServiceError("SPEECH_FAILED", error.message, { reason: error.code });
+      console.error("speech output error", error instanceof Error ? error.message : "unknown");
+      throw new ServiceError("SPEECH_FAILED", "The reply could not be read aloud.", { reason: "FAILED" });
+    }
   }
 
   extractionInfo(): { provider: string; enabled: boolean; external: boolean } {

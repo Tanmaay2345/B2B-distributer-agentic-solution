@@ -93,6 +93,17 @@ export interface SpeechToText {
   transcribe(input: SpeechInput): Promise<SpeechResult>;
 }
 
+/**
+ * Spoken replies (D-076): turns the assistant's own reply text into audio. Only text the app wrote is sent (never
+ * document images or recordings). "disabled" means the browser's built-in voice is used instead.
+ */
+export interface TextToSpeech {
+  readonly provider: string;
+  synthesize(input: { text: string }): Promise<{ audio: Uint8Array; mimeType: "audio/mpeg" | "audio/wav" }>;
+}
+/** Longest reply sent for speech; the assistant's replies are a sentence or two. */
+export const MAX_SPEECH_TEXT = 400;
+
 export type SpeechErrorCode = "NOT_CONFIGURED" | "AUTH" | "RATE_LIMITED" | "INVALID_AUDIO" | "UNAVAILABLE" | "TIMEOUT" | "EMPTY_TRANSCRIPT" | "FAILED";
 
 /** Expected speech failures; `message` is safe to show to the employee. */
@@ -119,7 +130,8 @@ export const FOCUSED_LINE = { id: "__focused_line__" } as const;
  * Read-only questions. "summary": every retailer's lines as a table ("Is document ka saara data table mein dikha do");
  * "quantities_by_retailer": how much each retailer ordered ("Kitna maal kis retailer ne order kiya hai?") (D-067).
  */
-export type CommandQuery = "needs_review" | "missing_info" | "summary" | "quantities_by_retailer";
+/** "populate": "put every product in its retailer's table" — answered with the tables as they are (D-076). */
+export type CommandQuery = "needs_review" | "missing_info" | "summary" | "quantities_by_retailer" | "populate";
 
 /**
  * What a command means. Only `action` can lead to a change, and only as a proposal;

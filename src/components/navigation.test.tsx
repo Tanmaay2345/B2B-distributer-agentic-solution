@@ -3,7 +3,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent } from "@/domain/types";
 import { ActivityPanel } from "./activity";
-import { DOCUMENTS_HREF, RETAILERS_HREF, UPLOAD_HREF, documentHref, latestRetailerDocument } from "./opening";
+import { DOCUMENTS_HREF, RETAILERS_HREF, UPLOAD_HREF, conversationHref, documentHref, latestRetailerDocument } from "./opening";
 import { DocumentList, reviewStatus } from "./status";
 
 /**
@@ -28,6 +28,7 @@ describe("sidebar", () => {
     ["/orders", "Order"],
     ["/orders/o1", "Order"],
     ["/assistant", "Voice Assistant"],
+    ["/assistant/documents/b1", "Voice Assistant"],
   ])("%s highlights %s, and only it", async (path, active) => {
     pathname = path;
     const { Sidebar } = await import("./sidebar");
@@ -58,6 +59,7 @@ describe("addresses", () => {
     expect(documentHref("a3f1613f-90ef")).toBe("/retailers/documents/a3f1613f-90ef");
     expect(documentHref("a/b")).toBe("/retailers/documents/a%2Fb");
     expect(DOCUMENTS_HREF).toBe("/documents");
+    expect(conversationHref("a3f1613f")).toBe("/assistant/documents/a3f1613f");
   });
 
   it("Retailers shows the newest document in review, else the newest approved one, else nothing", () => {

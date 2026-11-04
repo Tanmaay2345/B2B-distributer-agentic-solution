@@ -4,7 +4,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { ApiError, api, postForm, postJson } from "@/components/api";
 import { SignInPrompt } from "@/components/assistant";
-import { UPLOAD_HREF, openingDocument, documentHref, type ListedDocument } from "@/components/opening";
+import { UPLOAD_HREF, conversationHref, openingDocument, documentHref, type ListedDocument } from "@/components/opening";
 import { UploadPanel, type DocumentStatus, type UploadDeps } from "@/components/upload";
 import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
 
@@ -35,6 +35,7 @@ function UploadPage() {
         initialBatchId={doc}
         readRequest={readRequest}
         onUploaded={(id) => router.replace(id ? `/?doc=${encodeURIComponent(id)}` : UPLOAD_HREF, { scroll: false })}
+        onReadDone={(id) => router.push(conversationHref(id))}
       />
       {/* The assistant (typed or spoken, D-046). "Read this document" refers to the document shown above. */}
       <WorkspaceCommand

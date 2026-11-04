@@ -1,7 +1,7 @@
 import { ActionSchema } from "@/domain/actions";
 import { normaliseUnit } from "@/domain/fields";
-import { describeWav, wavData } from "@/lib/wav";
-import { FOCUSED_LINE, SpeechError, type CommandInterpreter, type InterpretContext, type Interpretation, type SpeechInput, type SpeechResult, type SpeechToText } from "./ports";
+import { WAV_SAMPLE_RATE, describeWav, wavData, wavFromPcm16 } from "@/lib/wav";
+import { FOCUSED_LINE, SpeechError, type CommandInterpreter, type InterpretContext, type Interpretation, type SpeechInput, type SpeechResult, type SpeechToText, type TextToSpeech } from "./ports";
 import { fromCodeMixed } from "./codemix";
 
 /**
@@ -22,6 +22,14 @@ export class DisabledSpeechToText implements SpeechToText {
  * `script` maps a key (the audio bytes' UTF-8 text when the "audio" is a text
  * stand-in, otherwise "*") to a transcript or an error.
  */
+/** Offline stand-in for spoken replies (D-076): a short silent WAV, so the reply-audio path runs without a service. */
+export class MockTextToSpeech implements TextToSpeech {
+  readonly provider = "mock";
+  async synthesize() {
+    return { audio: wavFromPcm16(new Uint8Array(WAV_SAMPLE_RATE / 5 * 2)), mimeType: "audio/wav" as const };
+  }
+}
+
 export class MockSpeechToText implements SpeechToText {
   readonly provider = "mock";
   calls = 0;
@@ -299,6 +307,12 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     const DATA = /\b(?:data|details?|table|items?|maal|mal|orders?|entries|lines|products?|document)\b|डेटा|डाटा|टेबल|माल|सामान|ਡਾਟਾ|ਡੇਟਾ|ਟੇਬਲ|ਮਾਲ|ਸਮਾਨ/i;
     const SHOW = /\b(?:dikha|dikhao|dikhado|dikhaiye|dikhaye|dikhaa|batao|bata|bataiye|show|display|list|give|vekhao|vikhao|dikhayo|dass|dasso|daso)\b|दिखा|दिखाओ|दिखाइए|बताओ|बता|ਦਿਖਾ|ਵਿਖਾ|ਦੱਸ/i;
     const ASKS_ISSUES = /\b(?:review|missing|problems?|issues?|wrong|unclear)\b/i.test(t);
+    // "Is document ke saare products unke retailer tables mein add kar do" (D-076): extraction already put every line in
+    // its own retailer's table, so this is answered by showing them — nothing is added, moved or merged.
+    const PUT = /\b(?:add|daal|dal|daalo|populate|bhar|bharo|rakh|rakho|put|fill|place)\b|डाल|भर|ਪਾ/i;
+    if (ALL.test(t) && /\b(?:products?|items?|maal|mal|saman|samaan|lines?)\b|सामान|माल|ਸਮਾਨ|ਮਾਲ/i.test(t) && /\b(?:retailers?|tables?|dukaan|dukan|stores?)\b|टेबल|रिटेलर|ਟੇਬਲ/i.test(t) && PUT.test(t)) {
+      return { kind: "query", query: "populate" };
+    }
     if ((!ASKS_ISSUES && ALL.test(t) && DATA.test(t) && SHOW.test(t)) || /^(?:summary|summari[sz]e|overview)\b/i.test(t) || /^what(?:'s| is) (?:in|on) (?:this|the) (?:document|slip)$/i.test(t)) {
       return { kind: "query", query: "summary" };
     }
@@ -306,6 +320,10 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     if (/^(?:undo|revert|reverse)\b/i.test(t)) return { kind: "undo" };
     if (/^(?:approve|finali[sz]e|confirm)\b/i.test(t)) return { kind: "approve" };
     if (/\bmissing\b/i.test(t) && /^(?:tell|show|list|what|which|is|are|any)\b/i.test(t)) return { kind: "query", query: "missing_info" };
+    // Hinglish / Punjabi: "kya missing hai", "kaunsi details missing hain", "missing kya hai dikhao" (D-076)
+    if (/\b(?:missing|kami|chhoota|chhuta)\b/i.test(t) && /\b(?:kya|kaun|kaunsa|kaunsi|kaunse|ki|kehda|kehdi|kithe|kahan|batao|bataiye|dikhao|dikhaiye|dasso|hai|hain|ne)\b/i.test(t) && !/\b(?:kar\s+do|karo|set|change|quantity)\b/i.test(t)) {
+      return { kind: "query", query: "missing_info" };
+    }
     if (/\b(?:needs?|needing|requires?)\s+(?:a\s+)?review\b|\b(?:problems|issues|to check)\b/i.test(t) && /^(?:tell|show|list|what|which|are|any)\b/i.test(t)) {
       return { kind: "query", query: "needs_review" };
     }

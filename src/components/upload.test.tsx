@@ -257,6 +257,20 @@ describe("upload screen", () => {
     expect(deps.status).toHaveBeenCalledWith("b1");
   });
 
+  it("moves on to the conversation when reading finishes while watched — not when an already-read document is reopened (D-075)", async () => {
+    const onReadDone = vi.fn();
+    setup(fakeDeps([doc("extracting"), doc("in_review")]), { initialBatchId: "b1", onReadDone });
+    await screen.findByText(/Ready for review/);
+    await waitFor(() => expect(onReadDone).toHaveBeenCalledWith("b1"));
+    expect(onReadDone).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("link", { name: "Talk to the assistant" }).getAttribute("href")).toBe("/assistant/documents/b1");
+    cleanup();
+    const again = vi.fn();
+    setup(fakeDeps([doc("in_review")]), { initialBatchId: "b1", onReadDone: again });
+    await screen.findByText(/Ready for review/);
+    expect(again).not.toHaveBeenCalled();
+  });
+
   it("never offers to open a cancelled document for review", async () => {
     setup(fakeDeps([doc("cancelled")]), { initialBatchId: "b1" });
     await screen.findByText(/This upload was cancelled/);

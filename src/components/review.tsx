@@ -157,6 +157,8 @@ export interface RowFeedback {
   applied: FeedbackCells;
   /** Changes with each applied proposal so the sweep replays on the same row. */
   appliedKey: number;
+  /** Cells the conversational assistant points out, e.g. missing information (D-075). */
+  attention?: FeedbackCells;
 }
 
 /** One retailer's lines as the Figma item table [442:29 header bar, 442:38 body]. */
@@ -183,7 +185,7 @@ function RowsTable({
 }) {
   // A waiting proposal is the current state of its cells: its outline replaces an earlier sweep there.
   const fbClass = (rowId: string, cell: FeedbackCell) =>
-    feedback?.pending.get(rowId)?.has(cell) ? "fb-pending" : feedback?.applied.get(rowId)?.has(cell) ? "fb-applied" : "";
+    feedback?.pending.get(rowId)?.has(cell) ? "fb-pending" : feedback?.applied.get(rowId)?.has(cell) ? "fb-applied" : feedback?.attention?.get(rowId)?.has(cell) ? "fb-attention" : "";
   if (rows.length === 0) {
     return (
       <>
@@ -278,12 +280,21 @@ export function ReviewEditor({
   disabled,
   run,
   feedback,
+  activeGroupId,
+  attentionGroupIds,
+  workingText = (retailer) => `The assistant is working on ${retailer}`,
 }: {
   review: ReviewState;
   issues: Issue[];
   disabled: boolean;
   run: RunOp;
   feedback?: RowFeedback;
+  /** The retailer the conversational assistant is working on (D-075): marked, with a status line. */
+  activeGroupId?: string | null;
+  /** Retailers whose name the assistant points out as missing (D-075). */
+  attentionGroupIds?: ReadonlySet<string>;
+  /** The "working on" line in the conversation's language (D-076); English when absent. */
+  workingText?: (retailer: string) => string;
 }) {
   const unassigned = review.rows.filter((r) => r.groupId === null);
   return (
@@ -316,7 +327,17 @@ export function ReviewEditor({
           />
         );
         return (
-          <section key={g.id} className="group" aria-label={`Retailer ${gi + 1}`} id={fieldAnchor(g.id)}>
+          <section
+            key={g.id}
+            className={["group", activeGroupId === g.id ? "working" : "", attentionGroupIds?.has(g.id) ? "attention" : ""].filter(Boolean).join(" ")}
+            aria-label={`Retailer ${gi + 1}`}
+            id={fieldAnchor(g.id)}
+          >
+            {activeGroupId === g.id && (
+              <p className="working-note" role="status">
+                <span className="convo-dot" aria-hidden="true" /> {workingText(g.retailerName.value ?? "this retailer")}
+              </p>
+            )}
             <div className="group-head">
               {/* [Figma 442:26] store icon + "Retailer / Kirana store name" title, here the retailer's (editable) name. */}
               <div className="page-title">

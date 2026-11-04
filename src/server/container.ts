@@ -12,9 +12,10 @@ import { FixtureExtractor } from "./extractors/fixture";
 import { GeminiExtractor } from "./extractors/gemini";
 import { SyntheticExtractor } from "./extractors/synthetic";
 import { GeminiCommandInterpreter, misconfiguredInterpreter } from "./voice/gemini-interpreter";
-import { GnaniSpeechToText } from "./voice/gnani";
-import { DisabledSpeechToText, MockSpeechToText, RuleBasedInterpreter } from "./voice/offline";
-import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type SpeechToText } from "./voice/ports";
+import { GnaniSpeechToText, type GnaniFormat, type GnaniModel } from "./voice/gnani";
+import { GnaniTextToSpeech, type GnaniTtsModel } from "./voice/gnani-tts";
+import { DisabledSpeechToText, MockSpeechToText, MockTextToSpeech, RuleBasedInterpreter } from "./voice/offline";
+import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type SpeechToText, type TextToSpeech } from "./voice/ports";
 import type { BatchRepository, Extractor } from "./ports";
 import { AgentService } from "./agent/orchestrator";
 import { BatchService, DEFAULT_DEMO_LIMITS, DEFAULT_ORG_LIMITS } from "./service";
@@ -47,8 +48,30 @@ export function createExtractor(provider = process.env.EXTRACTION_PROVIDER || "d
 export function createSpeech(provider = process.env.SPEECH_PROVIDER || "disabled"): SpeechToText {
   if (provider === "disabled") return new DisabledSpeechToText();
   if (provider === "mock") return new MockSpeechToText({}, { echo: true });
-  if (provider === "gnani") return new GnaniSpeechToText({ apiKey: process.env.GNANI_API_KEY });
+  if (provider === "gnani") {
+    // Opt-in code-switched recognition (D-076): GNANI_STT_MODEL=prisma-v3.0, GNANI_STT_LANGUAGES=hi-IN,en-IN,
+    // GNANI_STT_FORMAT=transliterate. Unset = Prisma v2.5 with SPEECH_LANGUAGE, as before.
+    return new GnaniSpeechToText({
+      apiKey: process.env.GNANI_API_KEY,
+      model: (process.env.GNANI_STT_MODEL || undefined) as GnaniModel | undefined,
+      languageHints: process.env.GNANI_STT_LANGUAGES || undefined,
+      format: (process.env.GNANI_STT_FORMAT || undefined) as GnaniFormat | undefined,
+    });
+  }
   throw new Error(`Unknown SPEECH_PROVIDER "${provider}" (expected "disabled", "mock" or "gnani")`);
+}
+
+/**
+ * Spoken replies (D-076). Default "disabled": the browser's own voice reads replies (no service, no cost).
+ * "gnani" sends the assistant's reply text to Gnani Timbre (paid, external; GNANI_TTS_VOICE / GNANI_TTS_MODEL optional).
+ */
+export function createSpeechOutput(provider = process.env.TTS_PROVIDER || "disabled"): TextToSpeech | undefined {
+  if (provider === "disabled") return undefined;
+  if (provider === "mock") return new MockTextToSpeech();
+  if (provider === "gnani") {
+    return new GnaniTextToSpeech({ apiKey: process.env.GNANI_API_KEY, voice: process.env.GNANI_TTS_VOICE, model: (process.env.GNANI_TTS_MODEL || undefined) as GnaniTtsModel | undefined });
+  }
+  throw new Error(`Unknown TTS_PROVIDER "${provider}" (expected "disabled", "mock" or "gnani")`);
 }
 
 /** Command interpreter. Default "rules" (offline, deterministic); Gemini requires explicit opt-in. */
@@ -194,6 +217,7 @@ export function getService(): BatchService {
       ...backend,
       extractor: createExtractor(),
       speech: createSpeech(),
+      speechOutput: createSpeechOutput(),
       interpreter: createInterpreter(),
       defaultLanguage: speechLanguage(),
       demoLimits: demoLimits(),

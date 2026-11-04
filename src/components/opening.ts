@@ -34,3 +34,5 @@ export function latestRetailerDocument(documents: ListedDocument[]): string | nu
   return newest("in_review") ?? newest("populated");
 }
 export const documentHref = (batchId: string) => `${RETAILERS_HREF}/documents/${encodeURIComponent(batchId)}`;
+/** The conversational workspace for one document (D-075): the assistant beside its retailer tables. */
+export const conversationHref = (batchId: string) => `/assistant/documents/${encodeURIComponent(batchId)}`;

@@ -125,6 +125,15 @@ export function recordingProblem(samples: Float32Array, sampleRate: number): str
 
 /** Records raw microphone samples with Web Audio (browsers' WebM is not accepted by Gnani). */
 export const startMicRecording: StartRecording = async (onAutoStop) => {
+  // Development only (removed from production builds): a test can set window.__testRecording to a WAV made with
+  // textAsWav, so the offline mock speech provider is driven through the real Speak button (D-075).
+  if (process.env.NODE_ENV !== "production") {
+    const recording = (globalThis as { __testRecording?: Uint8Array }).__testRecording;
+    if (recording) {
+      micLog("test recording used (development only)", { bytes: recording.length });
+      return { stop: async () => recording, cancel: () => {} };
+    }
+  }
   if (!navigator.mediaDevices?.getUserMedia) {
     micLog("cannot record: no getUserMedia", { secureContext: globalThis.isSecureContext });
     throw new Error("This browser cannot record audio. Type the command instead.");

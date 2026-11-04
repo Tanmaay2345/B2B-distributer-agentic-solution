@@ -53,22 +53,43 @@ export const transcriptLabel = (spoken: boolean) => (spoken ? "Spoken — heard 
  * A proposed change waiting for the employee's decision. Nothing has been changed:
  * only "confirm" applies it, through the backend's revision and status checks.
  */
-export function ProposalCard({ proposal, busy, onDecide, label = "Proposed change" }: { proposal: Proposal; busy: boolean; onDecide: (confirm: boolean, confirmedValue?: string) => void; label?: string }) {
+export function ProposalCard({
+  proposal,
+  busy,
+  onDecide,
+  label = "Proposed change",
+  showTranscript = true,
+  lang = "english",
+  question,
+  confirmText,
+}: {
+  proposal: Proposal;
+  busy: boolean;
+  onDecide: (confirm: boolean, confirmedValue?: string) => void;
+  label?: string;
+  /** Off in the conversation (D-075), whose transcript already shows what was said or typed. */
+  showTranscript?: boolean;
+  /** The conversation's language (D-076): its own question and button words; the table keeps the exact values. */
+  lang?: "english" | "hinglish";
+  question?: string;
+  confirmText?: string;
+}) {
+  const hi = lang === "hinglish";
   const check = proposal.valueCheck;
   // A possibly misheard number is not pre-filled: the employee types it (D-033).
   const [value, setValue] = useState(check && !check.mustRetype ? check.value : "");
   return (
     <div className="proposal" role="region" aria-label={label}>
-      {proposal.transcript && (
+      {showTranscript && proposal.transcript && (
         <p className="small muted">
           {transcriptLabel(proposal.via === "voice")} “{proposal.transcript}”
         </p>
       )}
-      <p><strong>{proposal.preview.question}</strong></p>
+      <p><strong>{question ?? proposal.preview.question}</strong></p>
       {proposal.preview.changes.length > 0 && (
         <table className="grid">
           <thead>
-            <tr><th>What</th><th>Now</th><th>After the change</th></tr>
+            {hi ? <tr><th>Kya</th><th>Abhi</th><th>Change ke baad</th></tr> : <tr><th>What</th><th>Now</th><th>After the change</th></tr>}
           </thead>
           <tbody>
             {proposal.preview.changes.map((c: PreviewChange, i: number) => (
@@ -89,16 +110,20 @@ export function ProposalCard({ proposal, busy, onDecide, label = "Proposed chang
       {check && (
         <p className="value-check">
           <label htmlFor={`value-${proposal.id}`}>
-            {valueCheckLabel(check)}
+            {valueCheckLabel(check, lang)}
           </label>{" "}
           <input id={`value-${proposal.id}`} inputMode="decimal" maxLength={20} value={value} disabled={busy} onChange={(e) => setValue(e.target.value)} />
-          <span className="small muted"> was {check.before ?? "not set or unreadable"}</span>
+          <span className="small muted">{hi ? ` pehle ${check.before ?? "khaali ya padha nahi gaya"}` : ` was ${check.before ?? "not set or unreadable"}`}</span>
         </p>
       )}
-      <p className="small muted">Nothing has changed yet. Expires {new Date(proposal.expiresAt).toLocaleTimeString("en-IN")} if not decided.</p>
+      <p className="small muted">
+        {hi
+          ? `Abhi kuch bhi change nahi hua. ${new Date(proposal.expiresAt).toLocaleTimeString("en-IN")} tak decide kijiye.`
+          : `Nothing has changed yet. Expires ${new Date(proposal.expiresAt).toLocaleTimeString("en-IN")} if not decided.`}
+      </p>
       <div className="actions">
-        <button className="btn primary" disabled={busy || (Boolean(check) && !value.trim())} onClick={() => onDecide(true, check ? value.trim() : undefined)}>{busy ? "Working…" : proposal.preview.confirmLabel}</button>
-        <button className="btn" disabled={busy} onClick={() => onDecide(false)}>Don&apos;t apply</button>
+        <button className="btn primary" disabled={busy || (Boolean(check) && !value.trim())} onClick={() => onDecide(true, check ? value.trim() : undefined)}>{busy ? (hi ? "Ho raha hai…" : "Working…") : (confirmText ?? proposal.preview.confirmLabel)}</button>
+        <button className="btn" disabled={busy} onClick={() => onDecide(false)}>{hi ? "Nahi, rehne dijiye" : "Don't apply"}</button>
       </div>
     </div>
   );
@@ -331,8 +356,8 @@ export function CommandAssistant({
               <caption>{t.retailer}</caption>
               <thead>
                 <tr>
-                  <th>{outcome.query === "summary" ? "Product" : "Lines"}</th>
-                  <th className="num">{outcome.query === "summary" ? "Quantity" : "Total"}</th>
+                  <th>{outcome.query === "quantities_by_retailer" ? "Lines" : "Product"}</th>
+                  <th className="num">{outcome.query === "quantities_by_retailer" ? "Total" : "Quantity"}</th>
                   <th>Unit</th>
                 </tr>
               </thead>
