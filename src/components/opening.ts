@@ -20,10 +20,17 @@ export function openingDocument(documents: ListedDocument[]): string | null {
 export const UPLOAD_HREF = "/?upload=1";
 
 /**
- * Retailers (D-073): the extracted information, retailer by retailer. `/retailers` opens the newest document in review
- * at its retailer-wise tables; `?all=1` is the overview (every document and the store directory); one document's
- * tables are at `/retailers/documents/:id`.
+ * Retailers (D-073, D-074): the extracted information, retailer by retailer. `/retailers` shows the latest document's
+ * retailer-wise tables in place (`latestRetailerDocument`); any one document's tables are at `/retailers/documents/:id`.
+ * Documents (`/documents`) lists every uploaded document.
  */
 export const RETAILERS_HREF = "/retailers";
-export const RETAILERS_OVERVIEW_HREF = "/retailers?all=1";
+export const DOCUMENTS_HREF = "/documents";
+
+/** The document Retailers shows: the newest in review, else the newest approved one; null when none has tables. */
+export function latestRetailerDocument(documents: ListedDocument[]): string | null {
+  const newest = (status: string) =>
+    documents.filter((d) => d.status === status).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0]?.id ?? null;
+  return newest("in_review") ?? newest("populated");
+}
 export const documentHref = (batchId: string) => `${RETAILERS_HREF}/documents/${encodeURIComponent(batchId)}`;
