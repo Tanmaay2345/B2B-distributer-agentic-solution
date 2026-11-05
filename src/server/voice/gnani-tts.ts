@@ -53,16 +53,20 @@ export class GnaniTextToSpeech implements TextToSpeech {
     if (this.model !== "timbre-v2.5" && this.model !== "timbre-v3.0") throw new Error(`Unsupported Gnani TTS model "${String(this.model)}" (documented: timbre-v2.5, timbre-v3.0).`);
   }
 
-  async synthesize({ text, language }: { text: string; language?: ReplyLanguage }) {
+  readonly gatesRequests = true;
+
+  async synthesize({ text, language, beforeRequest }: { text: string; language?: ReplyLanguage; beforeRequest?: () => Promise<void> }) {
     if (!this.apiKey) throw new SpeechError("NOT_CONFIGURED", "Spoken replies are not configured: GNANI_API_KEY is not set on the server.");
     // Hinglish (or no language given) keeps the configured voice; other languages use their documented voice.
     const wanted = language && language !== "hinglish" ? GNANI_REPLY_VOICE[language] : { language: this.language, voice: this.voice };
     try {
+      await beforeRequest?.();
       return { ...(await this.request(text, wanted)), spokenAs: wanted, fallback: false };
     } catch (error) {
       if (!(error instanceof SpeechError) || error.code !== "FAILED" || !language || language === "hinglish") throw error;
       // The language's own voice was refused: once more with Gnani's documented auto-detect and the default voice.
       const fallback = { language: "auto", voice: this.voice };
+      await beforeRequest?.(); // the second request needs its own permission
       return { ...(await this.request(text, fallback)), spokenAs: fallback, fallback: true };
     }
   }

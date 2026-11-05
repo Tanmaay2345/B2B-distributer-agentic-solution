@@ -1,6 +1,8 @@
 import type { Actor } from "@/domain/types";
 import { ServiceError } from "./service";
 import { fallbackSessionEmail } from "./synthetic-session";
+import { passIdOf } from "./demo-pass";
+import { networkKey } from "./network-key";
 
 /**
  * Who is calling (D-023, D-042). Decided on the server for every request:
@@ -52,7 +54,9 @@ export async function getActor(request: Request, supabase?: () => AuthContext): 
         const label = { local: "local test session", preview: "Preview demo session", "production-demo": "Production demo workspace" }[fallback.kind];
         if (!actor) throw new ServiceError("FORBIDDEN", `The ${label} needs ${fallback.email} to be a member of a SYNTHETIC TEST organisation (npm run supabase:synthetic-accounts).`);
         // Public on Production: no paid calls for this visitor (the service enforces it).
-        return fallback.kind === "production-demo" ? { ...actor, demoWorkspace: true } : actor;
+        if (fallback.kind !== "production-demo") return actor;
+        const pass = passIdOf(request, new Date());
+        return { ...actor, demoWorkspace: true, networkKey: networkKey(request), ...(pass ? { clientKey: `pass:${pass}` } : {}) };
       }
       throw new ServiceError("UNAUTHENTICATED", "Sign in to continue.");
     }

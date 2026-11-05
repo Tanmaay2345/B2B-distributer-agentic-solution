@@ -315,7 +315,7 @@ function Tracking({
           setPaidAsk(err.message); // nothing was read; ask first
           return;
         }
-        if (err.code === "FEATURE_DISABLED" || err.code === "UNAUTHENTICATED") {
+        if (err.code === "FEATURE_DISABLED" || err.code === "UNAUTHENTICATED" || err.code === "RATE_LIMITED" || err.code === "SERVICE_UNAVAILABLE" || err.code === "DOCUMENT_NOT_ACCEPTED") {
           setPaidAsk(null);
           setReadRefused({ code: err.code, message: err.message }); // nothing was read; say why and offer manual entry
           return;
@@ -407,7 +407,7 @@ function Tracking({
             {acting ? "Starting…" : "Read document"}
           </button>
         )}
-        {status === "uploaded" && readRefused?.code === "FEATURE_DISABLED" && (
+        {status === "uploaded" && readRefused && readRefused.code !== "UNAUTHENTICATED" && (
           <button type="button" className="btn primary" disabled={acting} onClick={() => act(() => deps.manual(batchId))}>
             Enter manually instead
           </button>

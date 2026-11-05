@@ -41,6 +41,9 @@ const STATUS: Record<ServiceErrorCode, number> = {
   PAID_CONFIRMATION_REQUIRED: 409,
   IDEMPOTENCY_KEY_REUSED: 409,
   RATE_LIMITED: 429,
+  SERVICE_UNAVAILABLE: 503,
+  DEMO_PASS_REQUIRED: 403,
+  DOCUMENT_NOT_ACCEPTED: 422,
   BAD_REQUEST: 400,
 };
 
@@ -85,10 +88,12 @@ export async function handle(fn: () => Promise<unknown>): Promise<NextResponse> 
 export function errorResponse(error: unknown): NextResponse {
   if (error instanceof ServiceError) {
     const { fieldErrors, ...details } = error.details ?? {};
-    return fail(error.code, error.message, STATUS[error.code], {
+    const response = fail(error.code, error.message, STATUS[error.code], {
       ...(Object.keys(details).length ? { details } : {}),
       ...(fieldErrors ? { fieldErrors } : {}),
     });
+    if (typeof details.retryAfterSeconds === "number") response.headers.set("Retry-After", String(details.retryAfterSeconds));
+    return response;
   }
   if (error instanceof ZodError) {
     const fieldErrors = Object.fromEntries(error.issues.map((i) => [i.path.map(String).join(".") || "body", i.message]));

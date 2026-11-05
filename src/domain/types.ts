@@ -185,6 +185,10 @@ export interface Actor {
   orgId: string;
   /** The public Production demo workspace (D-064): synthetic organisation only, paid reading and voice refused. */
   demoWorkspace?: true;
+  /** One demo visitor: from a signed pass the server issued (D-085). Absent = no valid pass. */
+  clientKey?: string;
+  /** The demo visitor's network: a keyed hash, derived on the server (D-084). */
+  networkKey?: string;
 }
 
 /** How a change was made. */

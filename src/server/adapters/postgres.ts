@@ -5,6 +5,12 @@ import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
 import type { AuditEvent, Batch, EditLogEntry, OrderDraft, OrderLine } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras } from "../ports";
+import { decideDemoPass, decideProviderCall, decideReservation, usageDays, type DemoPassDecision, type DemoPassRequest, type ProviderUsage, type ReadingAttempt, type ReservationDecision, type ReservationOutcome, type ReservationRequest, type UsageDay, type VoiceKind, type VoiceReservationRequest } from "@/domain/reading-quota";
+import type { ProviderCallRequest, ProviderTokens } from "../ports";
+
+/** Advisory lock id for reading reservations (any fixed number: only this code takes it). */
+const READING_QUOTA_LOCK = 8_400_001;
+const VOICE_QUOTA_LOCK = 8_400_002;
 
 /**
  * Supabase PostgreSQL persistence (D-042, schema: supabase/migrations). Same contract as
@@ -356,6 +362,146 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
     return { readings: Number(row.readings), transcriptions: Number(row.transcriptions) };
   }
 
+  private async readingAttempts(sql: postgres.Sql | postgres.TransactionSql, now: Date): Promise<ReadingAttempt[]> {
+    const since = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const rows = await (sql as postgres.Sql)`
+      select org_id, batch_id, client_key, network_key, status, reserved_at, lease_until from reading_reservations
+      where reserved_at >= ${since}::timestamptz and status <> 'released'`;
+    return rows.map((r) => ({
+      orgId: String(r.org_id),
+      batchId: String(r.batch_id),
+      clientKey: String(r.client_key),
+      networkKey: r.network_key === null ? null : String(r.network_key),
+      status: r.status as ReadingAttempt["status"],
+      reservedAt: new Date(r.reserved_at as string).toISOString(),
+      leaseUntil: new Date(r.lease_until as string).toISOString(),
+    }));
+  }
+
+  private async providerUsage(sql: postgres.Sql | postgres.TransactionSql, now: Date): Promise<ProviderUsage> {
+    const since = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const rows = await (sql as postgres.Sql)`select called_at, total_tokens from reading_provider_calls where called_at >= ${since}::timestamptz`;
+    return { calls: rows.map((r) => new Date(r.called_at as string).getTime()), tokens: rows.reduce((n, r) => n + Number(r.total_tokens ?? 0), 0) };
+  }
+
+  /** D-085: under the same lock as reservations, so the cap on real requests cannot be raced. */
+  async reserveProviderCall(call: ProviderCallRequest): Promise<ReservationDecision> {
+    return (await this.sql.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(${READING_QUOTA_LOCK}::bigint)`;
+      const decision = decideProviderCall(await this.providerUsage(tx, call.now), call.limits, call.now);
+      if (decision.ok) await tx`insert into reading_provider_calls (id, reservation_id, attempt, called_at) values (${call.id}::uuid, ${call.reservationId}::uuid, ${call.attempt}, ${call.now.toISOString()}::timestamptz)`;
+      return decision;
+    })) as ReservationDecision;
+  }
+
+  async recordProviderUsage(callId: string, usage: ProviderTokens): Promise<void> {
+    await this.sql`update reading_provider_calls set input_tokens = ${usage.inputTokens}, output_tokens = ${usage.outputTokens}, total_tokens = ${usage.totalTokens} where id = ${callId}::uuid`;
+  }
+
+  async recordReadingBlock(b: { day: string; scope: string; window: string; demo: boolean }): Promise<void> {
+    await this.sql`
+      insert into reading_blocks (day, scope, window_name, demo, blocked) values (${b.day}::date, ${b.scope}, ${b.window}, ${b.demo}, 1)
+      on conflict (day, scope, window_name, demo) do update set blocked = reading_blocks.blocked + 1`;
+  }
+
+  async issueDemoPass(request: DemoPassRequest): Promise<DemoPassDecision> {
+    const since = new Date(request.now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    return (await this.sql.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(${READING_QUOTA_LOCK}::bigint)`;
+      const rows = await tx`select network_key, issued_at, nonce from demo_passes where issued_at >= ${since}::timestamptz or nonce = ${request.nonce}`;
+      const decision = decideDemoPass(rows.map((r) => ({ networkKey: String(r.network_key), issuedAt: new Date(r.issued_at as string).toISOString(), nonce: String(r.nonce) })), request);
+      if (decision.ok) {
+        await tx`insert into demo_passes (id, nonce, network_key, issued_at, expires_at) values (${request.id}::uuid, ${request.nonce}, ${request.networkKey}, ${request.now.toISOString()}::timestamptz, ${request.expiresAt}::timestamptz)`;
+      }
+      return decision;
+    })) as DemoPassDecision;
+  }
+
+  async readingUsage(since: string): Promise<UsageDay[]> {
+    const day = (d: unknown) => new Date(d as string).toISOString().slice(0, 10);
+    const [attempts, calls, blocks, passes, voice, voiceCalls] = await Promise.all([
+      this.sql`select (reserved_at at time zone 'utc')::date as d, demo, status, count(*)::int as n from reading_reservations where reserved_at >= ${since}::timestamptz group by 1, 2, 3`,
+      this.sql`select (called_at at time zone 'utc')::date as d, count(*)::int as n, coalesce(sum(total_tokens), 0)::bigint as t from reading_provider_calls where called_at >= ${since}::timestamptz group by 1`,
+      this.sql`select day as d, scope, window_name, demo, blocked from reading_blocks where day >= ${since}::date`,
+      this.sql`select (issued_at at time zone 'utc')::date as d, count(*)::int as n from demo_passes where issued_at >= ${since}::timestamptz group by 1`,
+      this.sql`select (reserved_at at time zone 'utc')::date as d, kind, status, demo, count(*)::int as n from voice_reservations where reserved_at >= ${since}::timestamptz group by 1, 2, 3, 4`,
+      this.sql`select (called_at at time zone 'utc')::date as d, kind, count(*)::int as n from voice_provider_calls where called_at >= ${since}::timestamptz group by 1, 2`,
+    ]);
+    return usageDays({
+      attempts: attempts.map((r) => ({ day: day(r.d), demo: Boolean(r.demo), status: r.status as ReservationOutcome, count: Number(r.n) })),
+      calls: calls.map((r) => ({ day: day(r.d), count: Number(r.n), tokens: Number(r.t) })),
+      blocks: blocks.map((r) => ({ day: day(r.d), scope: String(r.scope), window: String(r.window_name), demo: Boolean(r.demo), count: Number(r.blocked) })),
+      passes: passes.map((r) => ({ day: day(r.d), count: Number(r.n) })),
+      voice: voice.map((r) => ({ day: day(r.d), kind: r.kind as VoiceKind, status: r.status as ReservationOutcome, demo: Boolean(r.demo), count: Number(r.n) })),
+      voiceCalls: voiceCalls.map((r) => ({ day: day(r.d), kind: r.kind as VoiceKind, count: Number(r.n) })),
+    });
+  }
+
+  /** D-086: what Gnani has been sent in the last day, for one kind of request. */
+  private async voiceUsage(tx: postgres.TransactionSql, kind: VoiceKind, now: Date): Promise<ProviderUsage> {
+    const since = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const rows = await tx`select called_at from voice_provider_calls where kind = ${kind} and called_at >= ${since}::timestamptz`;
+    return { calls: rows.map((r) => new Date(r.called_at as string).getTime()), tokens: 0 };
+  }
+
+  async reserveVoice(request: VoiceReservationRequest): Promise<ReservationDecision> {
+    const at = request.now.toISOString();
+    const since = new Date(request.now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    return (await this.sql.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(${VOICE_QUOTA_LOCK}::bigint)`;
+      await tx`update voice_reservations set status = 'expired', settled_at = ${at}::timestamptz where status = 'reserved' and lease_until <= ${at}::timestamptz`;
+      const rows = await tx`select org_id, dedupe_key, client_key, network_key, status, reserved_at, lease_until from voice_reservations where kind = ${request.kind} and reserved_at >= ${since}::timestamptz and status <> 'released'`;
+      const attempts: ReadingAttempt[] = rows.map((r) => ({ orgId: String(r.org_id), batchId: String(r.dedupe_key), clientKey: String(r.client_key), networkKey: r.network_key === null ? null : String(r.network_key), status: r.status as ReadingAttempt["status"], reservedAt: new Date(r.reserved_at as string).toISOString(), leaseUntil: new Date(r.lease_until as string).toISOString() }));
+      const decision = decideReservation(attempts, await this.voiceUsage(tx, request.kind, request.now), request);
+      if (decision.ok) {
+        const lease = new Date(request.now.getTime() + request.leaseMs).toISOString();
+        await tx`
+          insert into voice_reservations (id, org_id, user_id, client_key, network_key, demo, kind, dedupe_key, status, reserved_at, lease_until)
+          values (${request.id}::uuid, ${request.orgId}::uuid, ${request.userId}, ${request.clientKey}, ${request.networkKey}, ${request.demo}, ${request.kind}, ${request.batchId}, 'reserved', ${at}::timestamptz, ${lease}::timestamptz)`;
+      }
+      return decision;
+    })) as ReservationDecision;
+  }
+
+  async reserveVoiceCall(call: Omit<ProviderCallRequest, "attempt"> & { kind: VoiceKind }): Promise<ReservationDecision> {
+    return (await this.sql.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(${VOICE_QUOTA_LOCK}::bigint)`;
+      const decision = decideProviderCall(await this.voiceUsage(tx, call.kind, call.now), call.limits, call.now);
+      if (decision.ok) await tx`insert into voice_provider_calls (id, reservation_id, kind, called_at) values (${call.id}::uuid, ${call.reservationId}::uuid, ${call.kind}, ${call.now.toISOString()}::timestamptz)`;
+      return decision;
+    })) as ReservationDecision;
+  }
+
+  async settleVoice(id: string, outcome: ReservationOutcome, at: string): Promise<void> {
+    await this.sql`update voice_reservations set status = ${outcome}, settled_at = ${at}::timestamptz where id = ${id}::uuid and status in ('reserved', 'expired')`;
+  }
+
+  /** D-084. The transaction-scoped lock serialises every reservation on the database, across all server instances. */
+  async reserveReading(request: ReservationRequest): Promise<ReservationDecision> {
+    const at = request.now.toISOString();
+    return (await this.sql.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(${READING_QUOTA_LOCK}::bigint)`;
+      // A lease that ran out means the server died mid-read: the attempt stays counted, but no longer holds its document.
+      await tx`update reading_reservations set status = 'expired', settled_at = ${at}::timestamptz where status = 'reserved' and lease_until <= ${at}::timestamptz`;
+      const decision = decideReservation(await this.readingAttempts(tx, request.now), await this.providerUsage(tx, request.now), request);
+      if (decision.ok) {
+        const lease = new Date(request.now.getTime() + request.leaseMs).toISOString();
+        await tx`
+          insert into reading_reservations (id, org_id, batch_id, user_id, client_key, network_key, demo, status, reserved_at, lease_until)
+          values (${request.id}::uuid, ${request.orgId}::uuid, ${request.batchId}::uuid, ${request.userId}, ${request.clientKey}, ${request.networkKey}, ${request.demo}, 'reserved', ${at}::timestamptz, ${lease}::timestamptz)`;
+      }
+      return decision;
+    })) as ReservationDecision;
+  }
+
+  async readingCapacity(request: Omit<ReservationRequest, "batchId" | "id" | "userId">): Promise<ReservationDecision> {
+    return decideReservation(await this.readingAttempts(this.sql, request.now), await this.providerUsage(this.sql, request.now), { ...request, id: "", userId: "", batchId: null });
+  }
+
+  async settleReading(id: string, outcome: ReservationOutcome, at: string): Promise<void> {
+    await this.sql`update reading_reservations set status = ${outcome}, settled_at = ${at}::timestamptz where id = ${id}::uuid and status in ('reserved', 'expired')`;
+  }
+
   async listAuditEvents(filter: { batchId?: string; entityId?: string }): Promise<AuditEvent[]> {
     const rows = await this.sql`
       select * from audit_events
@@ -620,6 +766,10 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
       const c = await tx`delete from clarifications where created_at < ${before} returning id`;
       const p = await tx`delete from proposals where created_at < ${before} returning id`;
       const t = await tx`delete from transcriptions where created_at < ${before} returning id`;
+      // Older than any quota window (D-084): reservations take their provider calls with them; no visitor key outlives this.
+      await tx`delete from reading_reservations where reserved_at < ${before}`;
+      await tx`delete from voice_reservations where reserved_at < ${before}`;
+      await tx`delete from demo_passes where issued_at < ${before}`;
       return { proposals: p.length, transcriptions: t.length, clarifications: c.length };
     });
   }

@@ -34,6 +34,7 @@ export async function POST(request: Request) {
   return handle(async () => {
     const service = await authenticated(request); // before the body is read
     assertBodySize(request, MAX_PDF_BYTES, tooLargeMessage(null, null));
+    await service.checkUploadCapacity(); // the demo refuses what it could not read, before reading the body or storing anything (D-084)
     const form = await readForm(request);
     const file = form.get("file");
     if (!(file instanceof File)) throw new ServiceError("EMPTY_FILE", "Choose a file to upload.");
@@ -45,7 +46,7 @@ export async function POST(request: Request) {
       return { batchId: batch.id, status: started.batch.status };
     } catch (e) {
       if (!(e instanceof ServiceError)) console.error("reading not started", e instanceof Error ? e.message : "unknown");
-      const refused = e instanceof ServiceError ? { code: e.code, message: e.message } : { code: "READ_NOT_STARTED", message: "Reading could not be started." };
+      const refused = e instanceof ServiceError ? { code: e.code, message: e.message, ...(e.details?.retryAt ? { retryAt: e.details.retryAt } : {}) } : { code: "READ_NOT_STARTED", message: "Reading could not be started." };
       return { batchId: batch.id, status: batch.status, readRefused: refused };
     }
   });

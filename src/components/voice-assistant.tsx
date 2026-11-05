@@ -8,6 +8,7 @@ import { ApiError, api, postJson } from "./api";
 import { ConfirmDialog } from "./confirm-dialog";
 import { valueCheckLabel } from "./value-check";
 import { nothingChanged } from "./workflow";
+import { withDemoPass } from "./demo-pass";
 
 /**
  * Minimal voice/typed command control for the review screen (D-028). It only talks to
@@ -431,7 +432,7 @@ export function VoiceAssistant({
       let transcription: Transcription;
       micLog("upload started", { endpoint: "/api/voice/transcriptions", mimeType: "audio/wav", bytes: audio.length });
       try {
-        ({ transcription } = await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form }));
+        ({ transcription } = await withDemoPass(() => api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form })));
       } catch (e) {
         micLog((e as ApiError).code === "NETWORK" ? "upload failed: not delivered" : "upload delivered, server answered with an error", { code: (e as ApiError).code ?? (e as Error).name });
         return fail(e);

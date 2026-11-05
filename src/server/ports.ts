@@ -1,6 +1,7 @@
 import type { ExtractionOutput, ExtractionRecord } from "@/domain/extraction";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import type { AgentTask } from "@/domain/agent";
+import type { DemoPassDecision, DemoPassRequest, ProviderLimits, ReservationDecision, ReservationOutcome, ReservationRequest, UsageDay, VoiceKind, VoiceReservationRequest } from "@/domain/reading-quota";
 import type { AllowedMimeType, AuditEvent, Batch, OrderDraft } from "@/domain/types";
 
 /** Private document storage (D-012). Implementations must never expose files publicly. */
@@ -70,6 +71,29 @@ export interface BatchRepository {
    * exist: readings that completed or failed, readings in progress, and transcriptions. Read-only.
    */
   countPaidUsageSince(orgId: string, since: string): Promise<{ readings: number; transcriptions: number }>;
+  /**
+   * The only way to paid reading (D-084). In ONE atomic step, serialised across every server instance: counts the
+   * recent attempts, decides, and on ok stores the reservation. Two simultaneous calls can never both take the last slot.
+   */
+  reserveReading(request: ReservationRequest): Promise<ReservationDecision>;
+  /** The same decision without reserving anything (`batchId: null`), to refuse an upload before it is stored. */
+  readingCapacity(request: Omit<ReservationRequest, "batchId" | "id" | "userId">): Promise<ReservationDecision>;
+  /** The hard cap on real provider requests: atomically decides and records ONE request, before it is sent. */
+  reserveProviderCall(call: ProviderCallRequest): Promise<ReservationDecision>;
+  /** The tokens the provider reported for a request it answered. */
+  recordProviderUsage(callId: string, usage: ProviderTokens): Promise<void>;
+  /** Counts a refused request for the usage report. Counts only. */
+  recordReadingBlock(block: { day: string; scope: string; window: string; demo: boolean }): Promise<void>;
+  /** Atomically checks the pass limits and stores the pass. A challenge can only ever be spent once. */
+  issueDemoPass(request: DemoPassRequest): Promise<DemoPassDecision>;
+  /** Paid voice, D-086: the same atomic step as reading, under its own lock. */
+  reserveVoice(request: VoiceReservationRequest): Promise<ReservationDecision>;
+  reserveVoiceCall(call: Omit<ProviderCallRequest, "attempt"> & { kind: VoiceKind }): Promise<ReservationDecision>;
+  settleVoice(id: string, outcome: ReservationOutcome, at: string): Promise<void>;
+  /** Daily usage since a date, newest first: counts only. */
+  readingUsage(since: string): Promise<UsageDay[]>;
+  /** Records how an attempt ended. Settling twice changes nothing. */
+  settleReading(id: string, outcome: ReservationOutcome, at: string): Promise<void>;
   getTranscription(id: string): Promise<Transcription | null>;
   findTranscriptionByRequestId(orgId: string, requestId: string): Promise<Transcription | null>;
   saveTranscription(t: Transcription): Promise<void>;
@@ -91,9 +115,30 @@ export interface BatchRepository {
   saveAgentTask(task: AgentTask, expectedRevision: number, events?: AuditEvent[], now?: Date): Promise<{ ok: true } | { ok: false; reason: "revision" } | { ok: false; reason: "active"; activeTaskId: string }>;
 }
 
+export interface ProviderCallRequest {
+  id: string;
+  reservationId: string;
+  attempt: number;
+  now: Date;
+  limits: ProviderLimits;
+}
+
+export interface ProviderTokens {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+}
+
 export interface ExtractorInput {
   bytes: Uint8Array;
   mimeType: AllowedMimeType;
+  /**
+   * Must be awaited immediately before EVERY request to a paid provider, retries included (D-085). Throws
+   * ProviderCallRefused when the request may not be sent; the adapter then stops without sending it.
+   */
+  beforeRequest?: (attempt: number) => Promise<void>;
+  /** The provider's own token counts for the request just answered. */
+  onUsage?: (usage: ProviderTokens) => void | Promise<void>;
 }
 
 export interface Extractor {
@@ -101,7 +146,11 @@ export interface Extractor {
   readonly model: string | null;
   /** True for canned demo data; the UI must say so prominently. */
   readonly demo: boolean;
+  /** The adapter awaits `beforeRequest` itself before each request. Otherwise the service does, once, before calling it. */
+  readonly gatesRequests?: boolean;
   extract(input: ExtractorInput): Promise<ExtractionOutput>;
 }
 
 export class ExtractionError extends Error {}
+/** A request was refused before it was sent. Nothing reached the provider for this attempt. */
+export class ProviderCallRefused extends ExtractionError {}

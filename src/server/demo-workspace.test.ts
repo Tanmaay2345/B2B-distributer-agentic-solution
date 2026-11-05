@@ -6,13 +6,14 @@ import { JsonFileRepository, LocalDocumentStorage } from "./adapters/local";
 import type { Extractor } from "./ports";
 import { BatchService } from "./service";
 import type { SpeechToText } from "./voice/ports";
+import { textAsWav } from "@/lib/wav";
 
 /**
  * D-064: the public Production demo workspace never starts a paid call. The refusal is on the server, so no
  * client can get round it; a signed-in user of the same deployment is not affected.
  */
-const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7]);
-const DEMO = { userId: "synthetic-a", orgId: "org-demo", demoWorkspace: true as const };
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 100, 0, 0, 0, 100, 7]);
+const DEMO = { userId: "synthetic-a", orgId: "org-demo", demoWorkspace: true as const, clientKey: "pass:test", networkKey: "network:test" };
 const REAL = { userId: "anita", orgId: "org-real" };
 
 let dir: string;
@@ -45,7 +46,7 @@ describe("demo workspace visitors (D-065 budget)", () => {
   });
 
   it("voice beyond the budget is refused before Gnani is called", async () => {
-    expect(await code(core.forActor(DEMO).transcribe({ audio: new Uint8Array([1, 2, 3]) }))).toBe("RATE_LIMITED");
+    expect(await code(core.forActor(DEMO).transcribe({ audio: textAsWav("two words") }))).toBe("RATE_LIMITED");
     expect(transcribe).not.toHaveBeenCalled();
   });
 

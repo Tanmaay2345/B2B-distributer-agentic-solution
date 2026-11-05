@@ -1,7 +1,7 @@
 import "server-only";
 import { GoogleGenAI } from "@google/genai";
 import { ExtractionOutputSchema, type ExtractionOutput } from "@/domain/extraction";
-import { ExtractionError, type Extractor, type ExtractorInput } from "../ports";
+import { ExtractionError, ProviderCallRefused, type Extractor, type ExtractorInput } from "../ports";
 import { describeGeminiError, isHardQuota, type ProviderErrorDetails } from "./gemini-errors";
 import { geminiFetch, withRequestSignal } from "./gemini-fetch";
 import { EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_PROMPT } from "./prompt";
@@ -161,6 +161,7 @@ export class GeminiExtractor implements Extractor {
   readonly provider = "gemini";
   readonly model: string;
   readonly demo = false;
+  readonly gatesRequests = true;
   /** Usage of the most recent completed request (billed even if its output is later rejected). */
   lastUsage: GeminiUsage | null = null;
   /** Every request of the most recent extraction, with safe error details and waits. */
@@ -186,7 +187,7 @@ export class GeminiExtractor implements Extractor {
     this.baseUrl = options.baseUrl;
   }
 
-  async extract({ bytes, mimeType }: ExtractorInput): Promise<ExtractionOutput> {
+  async extract({ bytes, mimeType, beforeRequest, onUsage }: ExtractorInput): Promise<ExtractionOutput> {
     if (!this.apiKey && !this.client) {
       throw new ExtractionError("Gemini extraction is not configured: GEMINI_API_KEY is not set on the server.");
     }
@@ -202,7 +203,7 @@ export class GeminiExtractor implements Extractor {
     this.lastUsage = null;
     // geminiFetch keeps the cancel signal attached (the SDK's own Request clone can lose it; see gemini-fetch.ts).
     this.client ??= new GoogleGenAI({ apiKey: this.apiKey, httpOptions: { fetch: geminiFetch, ...(this.baseUrl ? { baseUrl: this.baseUrl } : {}) } }) as unknown as GeminiClient;
-    const interaction = await this.send({
+    const interaction = await this.send(beforeRequest, {
       model: this.model,
       system_instruction: EXTRACTION_SYSTEM_PROMPT,
       input: [{ type: "text", text: EXTRACTION_USER_PROMPT }, media],
@@ -212,6 +213,7 @@ export class GeminiExtractor implements Extractor {
     });
 
     const u = interaction.usage;
+    if (u) await onUsage?.({ inputTokens: u.total_input_tokens ?? null, outputTokens: u.total_output_tokens ?? null, totalTokens: u.total_tokens ?? null });
     this.lastUsage = u
       ? { inputTokens: u.total_input_tokens ?? null, outputTokens: u.total_output_tokens ?? null, thoughtTokens: u.total_thought_tokens ?? null, totalTokens: u.total_tokens ?? null }
       : null;
@@ -244,7 +246,7 @@ export class GeminiExtractor implements Extractor {
    * is reached the in-flight request is cancelled (AbortSignal, kept attached by geminiFetch) and the
    * document is marked failed, ready for a retry. A request Google already started may still be billed.
    */
-  private async send(params: Record<string, unknown>): Promise<InteractionResult> {
+  private async send(beforeRequest: ExtractorInput["beforeRequest"], params: Record<string, unknown>): Promise<InteractionResult> {
     const client = this.client!;
     const t0 = this.now();
     const at = () => (this.now() - t0) / 1000;
@@ -264,6 +266,16 @@ export class GeminiExtractor implements Extractor {
       for (let n = 1; ; n++) {
         const attempt: GeminiAttempt = { n, startedSeconds: at(), seconds: 0, outcome: "answered", error: null, waitSeconds: null, stopReason: null };
         this.lastAttempts.push(attempt);
+        // Every request needs its own permission (D-085): a refused retry ends with the error that caused it, unsent.
+        try {
+          await beforeRequest?.(n);
+        } catch (error) {
+          const previous = this.lastAttempts[n - 2]?.error;
+          attempt.outcome = "error";
+          attempt.stopReason = "request not permitted";
+          if (error instanceof ProviderCallRefused && previous) throw this.toExtractionError(previous);
+          throw error;
+        }
         const request = withRequestSignal(controller.signal, () => client.interactions.create(params, { retries: { strategy: "none" }, signal: controller.signal }));
         request.catch(() => undefined); // a late failure after the time limit must not become an unhandled rejection
         try {

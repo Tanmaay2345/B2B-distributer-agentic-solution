@@ -12,15 +12,17 @@ export class ClaudeExtractor implements Extractor {
   readonly provider = "anthropic";
   readonly model = MODEL;
   readonly demo = false;
+  readonly gatesRequests = true;
   private client: Anthropic | null = null;
 
-  async extract({ bytes, mimeType }: ExtractorInput): Promise<ExtractionOutput> {
+  async extract({ bytes, mimeType, beforeRequest }: ExtractorInput): Promise<ExtractionOutput> {
     const data = Buffer.from(bytes).toString("base64");
     const source: Anthropic.Beta.BetaContentBlockParam =
       mimeType === "application/pdf"
         ? { type: "document", source: { type: "base64", media_type: "application/pdf", data } }
         : { type: "image", source: { type: "base64", media_type: mimeType, data } };
 
+    await beforeRequest?.(1);
     let response;
     try {
       this.client ??= new Anthropic();

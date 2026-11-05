@@ -91,7 +91,9 @@ export class GnaniSpeechToText implements SpeechToText {
     if (!GNANI_BIAS_SCORES.includes(this.biasScore)) throw new Error(`Unsupported Gnani bias score ${String(this.biasScore)} (documented: ${GNANI_BIAS_SCORES.join(", ")}).`);
   }
 
-  async transcribe({ audio, mimeType, language, vocabulary }: SpeechInput): Promise<SpeechResult> {
+  readonly gatesRequests = true;
+
+  async transcribe({ audio, mimeType, language, vocabulary, beforeRequest }: SpeechInput): Promise<SpeechResult> {
     if (!this.apiKey) throw new SpeechError("NOT_CONFIGURED", "Voice input is not configured: GNANI_API_KEY is not set on the server.");
     const form = new FormData();
     form.append("audio_file", new Blob([Buffer.from(audio)], { type: mimeType }), `command.${EXTENSION[mimeType]}`);
@@ -106,6 +108,7 @@ export class GnaniSpeechToText implements SpeechToText {
 
     let response: Response;
     try {
+      await beforeRequest?.();
       response = await this.fetchFn(GNANI_STT_URL, {
         method: "POST",
         headers: { "X-API-Key-ID": this.apiKey },

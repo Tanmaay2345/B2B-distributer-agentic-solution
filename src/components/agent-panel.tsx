@@ -9,6 +9,7 @@ import type { NavigationTarget } from "@/server/voice/ports";
 import { workspaceMessage } from "./workspace-command";
 import { ApiError, api, postJson } from "./api";
 import { ConfirmDialog } from "./confirm-dialog";
+import { withDemoPass } from "./demo-pass";
 import { micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { documentHref } from "./opening";
 
@@ -178,7 +179,7 @@ export function AgentPanel({
       form.append("audio", new Blob([audio as BlobPart], { type: "audio/wav" }), "request.wav");
       form.append("requestId", newRequestId());
       micLog("upload started", { endpoint: "/api/voice/transcriptions", mimeType: "audio/wav", bytes: audio.length });
-      const { transcription } = await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form });
+      const { transcription } = await withDemoPass(() => api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form }));
       micLog("upload succeeded", { transcriptionId: transcription.id });
       setBusy(false);
       await start({ transcriptionId: transcription.id });

@@ -168,7 +168,7 @@ describe("getActor with the Production demo workspace", () => {
 
   it("signed out → the demo organisation, marked so paid calls are refused; a real session wins; never a real org", async () => {
     on();
-    expect(await getActor(req(), ctx(null))).toEqual({ ...synthetic, demoWorkspace: true });
+    expect(await getActor(req(), ctx(null))).toEqual({ ...synthetic, demoWorkspace: true, networkKey: "network:unknown" });
     expect(await getActor(req(), ctx("real-user"))).toEqual({ userId: "real-user", orgId: "real-org" });
     expect(await code(getActor(req(), ctx(null, null)))).toBe("FORBIDDEN");
   });

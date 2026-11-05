@@ -7,6 +7,7 @@ import { ApiError, STATUS_LABEL, api, newRequestId, postJson } from "@/component
 import { ActivityPanel } from "@/components/activity";
 import { ErrorNote, WaitingProposals } from "@/components/assistant";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { withDemoPass } from "@/components/demo-pass";
 import { AgentPanel, IssuesPanel, OrderForms, ReviewEditor } from "@/components/review";
 import { StatusStepper } from "@/components/status";
 import { feedbackCells, type FeedbackCell, type FeedbackCells } from "@/components/row-feedback";
@@ -184,7 +185,7 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
   const readDocument = (allowPaid = false) =>
     act(async () => {
       try {
-        await postJson(`${base}/extract`, allowPaid ? { allowPaid: true } : {});
+        await withDemoPass(() => postJson(`${base}/extract`, allowPaid ? { allowPaid: true } : {}));
         setPaidAsk(null);
       } catch (e) {
         if ((e as ApiError).code !== "PAID_CONFIRMATION_REQUIRED") throw e;
@@ -268,7 +269,7 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
     form.append("batchId", id);
     // The words of earlier parts of the same spoken command: the answer says whether all of it is complete (D-081).
     if (prefix) form.append("prefix", prefix);
-    const r = await api<{ transcription: Transcription; complete?: boolean; language?: HeardLanguage }>("/api/voice/transcriptions", { method: "POST", body: form });
+    const r = await withDemoPass(() => api<{ transcription: Transcription; complete?: boolean; language?: HeardLanguage }>("/api/voice/transcriptions", { method: "POST", body: form }));
     return { ...r.transcription, complete: r.complete ?? null, heardLanguage: r.language };
   };
   /** Voice-first (D-079): a clear change comes back already applied — the table and its sweep update like a confirmation. */

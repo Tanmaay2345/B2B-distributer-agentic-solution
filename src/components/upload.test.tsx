@@ -189,6 +189,28 @@ describe("upload screen", () => {
     expect(deps.read).not.toHaveBeenCalled(); // no click, and no second read
   });
 
+  it("at the reading limit it says so with when to retry, never a success, and leaves manual entry open", async () => {
+    const deps = fakeDeps();
+    deps.upload.mockRejectedValueOnce(new ApiError("RATE_LIMITED", "The demo reading limit has been reached, so this document was not read. Try again in about 3 hours.", { retryAt: "2026-11-05T13:00:00.000Z" }));
+    const { input, user, onUploaded } = setup(deps, { onReadingStarted: vi.fn() });
+    await user.upload(input, file("slip.jpg", "image/jpeg"));
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Try again in about 3 hours");
+    expect(alert.textContent).not.toMatch(/Upload successful|Done/);
+    expect(onUploaded).not.toHaveBeenCalled();
+
+    const retried = fakeDeps([doc("uploaded")]);
+    retried.upload.mockResolvedValueOnce({ batchId: "b2", status: "uploaded", readRefused: { code: "SERVICE_UNAVAILABLE", message: "Automatic reading is temporarily unavailable, so this document was not read." } });
+    cleanup();
+    const second = setup(retried);
+    await second.user.upload(second.input, file("slip.jpg", "image/jpeg"));
+    await second.user.click(screen.getByRole("button", { name: "Upload" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("temporarily unavailable");
+    expect(screen.getByRole("button", { name: "Enter manually instead" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Read document" })).toBeTruthy(); // try again, no typing
+  });
+
   it("when reading is refused the file stays stored and the reason is shown with manual entry", async () => {
     const deps = fakeDeps();
     deps.upload.mockResolvedValueOnce({ batchId: "b9", status: "uploaded", readRefused: { code: "FEATURE_DISABLED", message: "Automatic reading is not available here." } });

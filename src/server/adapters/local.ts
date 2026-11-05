@@ -5,6 +5,8 @@ import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
 import type { AuditEvent, Batch, OrderDraft } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras, DocumentStorage } from "../ports";
+import { decideDemoPass, decideProviderCall, decideReservation, usageDays, type DemoPassRequest, type ProviderUsage, type ReadingAttempt, type ReservationOutcome, type ReservationRequest, type VoiceKind, type VoiceReservationRequest } from "@/domain/reading-quota";
+import type { ProviderCallRequest, ProviderTokens } from "../ports";
 
 /**
  * Local development adapters (D-012). Single-process, no auth, no RLS:
@@ -38,6 +40,12 @@ export class LocalDocumentStorage implements DocumentStorage {
 }
 
 interface DbShape {
+  readingReservations?: (ReadingAttempt & { id: string; demo: boolean })[];
+  readingProviderCalls?: { id: string; calledAt: string; totalTokens: number | null }[];
+  readingBlocks?: { day: string; scope: string; window: string; demo: boolean; count: number }[];
+  demoPasses?: { networkKey: string; issuedAt: string; nonce: string }[];
+  voiceReservations?: (ReadingAttempt & { id: string; demo: boolean; kind: VoiceKind })[];
+  voiceProviderCalls?: { id: string; kind: VoiceKind; calledAt: string }[];
   batches: Record<string, Batch>;
   orders: Record<string, OrderDraft>;
   extractions: Record<string, ExtractionRecord>; // keyed by batchId (latest successful extraction)
@@ -54,6 +62,16 @@ const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditE
 /** Records created before v1.0 have no orgId; they belong to the local dev organisation. */
 export const LEGACY_ORG_ID = "dev-org";
 const orgOf = (b: { orgId?: string }) => b.orgId ?? LEGACY_ORG_ID;
+
+function localUsage(db: DbShape, now: Date): ProviderUsage {
+  const since = now.getTime() - 24 * 60 * 60 * 1000;
+  const recent = (db.readingProviderCalls ?? []).filter((c) => Date.parse(c.calledAt) >= since);
+  return { calls: recent.map((c) => Date.parse(c.calledAt)), tokens: recent.reduce((n, c) => n + (c.totalTokens ?? 0), 0) };
+}
+
+function localVoiceUsage(db: DbShape, kind: VoiceKind): ProviderUsage {
+  return { calls: (db.voiceProviderCalls ?? []).filter((c) => c.kind === kind).map((c) => Date.parse(c.calledAt)), tokens: 0 };
+}
 
 export class JsonFileRepository implements BatchRepository {
   private queue: Promise<unknown> = Promise.resolve();
@@ -149,6 +167,141 @@ export class JsonFileRepository implements BatchRepository {
     return this.exclusive(async () => (await this.read()).extractions[batchId] ?? null);
   }
 
+  /** D-084: the same rules as PostgreSQL; `exclusive` makes this one atomic step within the single local process. */
+  reserveReading(request: ReservationRequest) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const rows = (db.readingReservations ??= []);
+      const at = request.now.toISOString();
+      for (const r of rows) if (r.status === "reserved" && r.leaseUntil <= at) r.status = "expired";
+      const decision = decideReservation(rows, localUsage(db, request.now), request);
+      if (decision.ok) {
+        rows.push({ id: request.id, orgId: request.orgId, batchId: request.batchId, clientKey: request.clientKey, networkKey: request.networkKey, demo: request.demo, status: "reserved", reservedAt: at, leaseUntil: new Date(request.now.getTime() + request.leaseMs).toISOString() });
+      }
+      await this.write(db);
+      return decision;
+    });
+  }
+
+  readingCapacity(request: Omit<ReservationRequest, "batchId" | "id" | "userId">) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      return decideReservation(db.readingReservations ?? [], localUsage(db, request.now), { ...request, id: "", userId: "", batchId: null });
+    });
+  }
+
+  reserveProviderCall(call: ProviderCallRequest) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const decision = decideProviderCall(localUsage(db, call.now), call.limits, call.now);
+      if (decision.ok) {
+        (db.readingProviderCalls ??= []).push({ id: call.id, calledAt: call.now.toISOString(), totalTokens: null });
+        await this.write(db);
+      }
+      return decision;
+    });
+  }
+
+  recordProviderUsage(callId: string, usage: ProviderTokens) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const c = db.readingProviderCalls?.find((x) => x.id === callId);
+      if (c) {
+        c.totalTokens = usage.totalTokens;
+        await this.write(db);
+      }
+    });
+  }
+
+  recordReadingBlock(b: { day: string; scope: string; window: string; demo: boolean }) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const rows = (db.readingBlocks ??= []);
+      const row = rows.find((r) => r.day === b.day && r.scope === b.scope && r.window === b.window && r.demo === b.demo);
+      if (row) row.count += 1;
+      else rows.push({ ...b, count: 1 });
+      await this.write(db);
+    });
+  }
+
+  issueDemoPass(request: DemoPassRequest) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const rows = (db.demoPasses ??= []);
+      const decision = decideDemoPass(rows, request);
+      if (decision.ok) {
+        rows.push({ networkKey: request.networkKey, issuedAt: request.now.toISOString(), nonce: request.nonce });
+        await this.write(db);
+      }
+      return decision;
+    });
+  }
+
+  reserveVoice(request: VoiceReservationRequest) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const rows = (db.voiceReservations ??= []);
+      const at = request.now.toISOString();
+      for (const r of rows) if (r.status === "reserved" && r.leaseUntil <= at) r.status = "expired";
+      const decision = decideReservation(rows.filter((r) => r.kind === request.kind), localVoiceUsage(db, request.kind), request);
+      if (decision.ok) {
+        rows.push({ id: request.id, orgId: request.orgId, batchId: request.batchId, clientKey: request.clientKey, networkKey: request.networkKey, demo: request.demo, kind: request.kind, status: "reserved", reservedAt: at, leaseUntil: new Date(request.now.getTime() + request.leaseMs).toISOString() });
+      }
+      await this.write(db);
+      return decision;
+    });
+  }
+
+  reserveVoiceCall(call: Omit<ProviderCallRequest, "attempt"> & { kind: VoiceKind }) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const decision = decideProviderCall(localVoiceUsage(db, call.kind), call.limits, call.now);
+      if (decision.ok) {
+        (db.voiceProviderCalls ??= []).push({ id: call.id, kind: call.kind, calledAt: call.now.toISOString() });
+        await this.write(db);
+      }
+      return decision;
+    });
+  }
+
+  settleVoice(id: string, outcome: ReservationOutcome) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const r = db.voiceReservations?.find((x) => x.id === id);
+      if (r && (r.status === "reserved" || r.status === "expired")) {
+        r.status = outcome;
+        await this.write(db);
+      }
+    });
+  }
+
+  readingUsage(since: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const on = (iso: string) => iso.slice(0, 10);
+      const group = <T>(rows: T[], key: (r: T) => string) => [...Map.groupBy(rows, key).entries()];
+      return usageDays({
+        attempts: group((db.readingReservations ?? []).filter((r) => r.reservedAt >= since), (r) => `${on(r.reservedAt)}|${r.demo}|${r.status}`).map(([, rows]) => ({ day: on(rows[0].reservedAt), demo: rows[0].demo, status: rows[0].status, count: rows.length })),
+        calls: group((db.readingProviderCalls ?? []).filter((c) => c.calledAt >= since), (c) => on(c.calledAt)).map(([d, rows]) => ({ day: d, count: rows.length, tokens: rows.reduce((n, c) => n + (c.totalTokens ?? 0), 0) })),
+        blocks: (db.readingBlocks ?? []).filter((b) => b.day >= on(since)),
+        passes: group((db.demoPasses ?? []).filter((p) => p.issuedAt >= since), (p) => on(p.issuedAt)).map(([d, rows]) => ({ day: d, count: rows.length })),
+        voice: group((db.voiceReservations ?? []).filter((r) => r.reservedAt >= since), (r) => `${on(r.reservedAt)}|${r.kind}|${r.status}|${r.demo}`).map(([, rows]) => ({ day: on(rows[0].reservedAt), kind: rows[0].kind, status: rows[0].status, demo: rows[0].demo, count: rows.length })),
+        voiceCalls: group((db.voiceProviderCalls ?? []).filter((c) => c.calledAt >= since), (c) => `${on(c.calledAt)}|${c.kind}`).map(([, rows]) => ({ day: on(rows[0].calledAt), kind: rows[0].kind, count: rows.length })),
+      });
+    });
+  }
+
+  settleReading(id: string, outcome: ReservationOutcome) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const r = db.readingReservations?.find((x) => x.id === id);
+      if (r && (r.status === "reserved" || r.status === "expired")) {
+        r.status = outcome;
+        await this.write(db);
+      }
+    });
+  }
+
   countPaidUsageSince(orgId: string, since: string) {
     return this.exclusive(async () => {
       const db = await this.read();
@@ -230,6 +383,11 @@ export class JsonFileRepository implements BatchRepository {
       let proposals = 0;
       let transcriptions = 0;
       let clarifications = 0;
+      db.readingReservations = db.readingReservations?.filter((r) => r.reservedAt >= before);
+      db.readingProviderCalls = db.readingProviderCalls?.filter((c) => c.calledAt >= before);
+      db.demoPasses = db.demoPasses?.filter((p) => p.issuedAt >= before);
+      db.voiceReservations = db.voiceReservations?.filter((r) => r.reservedAt >= before);
+      db.voiceProviderCalls = db.voiceProviderCalls?.filter((c) => c.calledAt >= before);
       for (const [id, c] of Object.entries(db.clarifications)) {
         if (c.createdAt < before) {
           delete db.clarifications[id];

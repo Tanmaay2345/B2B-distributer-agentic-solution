@@ -18,7 +18,7 @@ import { DisabledSpeechToText, MockSpeechToText, MockTextToSpeech, RuleBasedInte
 import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type SpeechToText, type TextToSpeech } from "./voice/ports";
 import type { BatchRepository, Extractor } from "./ports";
 import { AgentService } from "./agent/orchestrator";
-import { BatchService, DEFAULT_DEMO_LIMITS, DEFAULT_ORG_LIMITS } from "./service";
+import { BatchService, DEFAULT_DEMO_LIMITS, DEFAULT_ORG_LIMITS, DEFAULT_READING_LIMITS, DEFAULT_VOICE_LIMITS, type ReadingLimitsConfig, type VoiceLimitsConfig } from "./service";
 import { previewDatabaseProblem } from "./supabase-project";
 
 /** Private Storage bucket created by supabase/migrations (D-042). */
@@ -176,6 +176,55 @@ function supabaseBackend(config: SupabaseConfig) {
   return { repo, storage };
 }
 
+/** D-084: optional overrides of the paid-reading limits (whole numbers ≥ 0). 0 turns that door off. Server-only. */
+export function readingLimits(env: NodeJS.ProcessEnv = process.env): ReadingLimitsConfig {
+  const n = (name: string, fallback: number) => {
+    const raw = env[name];
+    const v = raw === undefined || raw === "" ? NaN : Number(raw);
+    return Number.isInteger(v) && v >= 0 ? v : fallback;
+  };
+  const d = DEFAULT_READING_LIMITS;
+  return {
+    global: { perDay: n("READING_GLOBAL_PER_DAY", d.global.perDay), perMinute: n("READING_GLOBAL_PER_MINUTE", d.global.perMinute), concurrent: n("READING_GLOBAL_CONCURRENT", d.global.concurrent) },
+    demo: { ...d.demo, concurrent: n("DEMO_READINGS_CONCURRENT", d.demo.concurrent) },
+    provider: { perDay: n("READING_PROVIDER_CALLS_PER_DAY", d.provider.perDay), perMinute: n("READING_PROVIDER_CALLS_PER_MINUTE", d.provider.perMinute), tokensPerDay: n("READING_PROVIDER_TOKENS_PER_DAY", d.provider.tokensPerDay) },
+    demoVisitor: { perDay: n("DEMO_VISITOR_READINGS_PER_DAY", d.demoVisitor.perDay), perMinute: n("DEMO_VISITOR_READINGS_PER_MINUTE", d.demoVisitor.perMinute) },
+    demoNetwork: { perDay: n("DEMO_NETWORK_READINGS_PER_DAY", d.demoNetwork.perDay), perMinute: n("DEMO_NETWORK_READINGS_PER_MINUTE", d.demoNetwork.perMinute) },
+    demoPass: { perDay: n("DEMO_PASSES_PER_DAY", d.demoPass.perDay), perNetworkPerDay: n("DEMO_PASSES_PER_NETWORK_PER_DAY", d.demoPass.perNetworkPerDay), difficulty: Math.min(24, n("DEMO_PASS_DIFFICULTY", d.demoPass.difficulty)) },
+    documents: {
+      signedIn: { maxPdfBytes: n("READING_MAX_PDF_BYTES", d.documents.signedIn.maxPdfBytes), maxPdfPages: n("READING_MAX_PDF_PAGES", d.documents.signedIn.maxPdfPages), maxPdfContentBytes: n("READING_MAX_PDF_CONTENT_BYTES", d.documents.signedIn.maxPdfContentBytes), maxImagePixels: n("READING_MAX_IMAGE_PIXELS", d.documents.signedIn.maxImagePixels) },
+      demo: { maxPdfBytes: n("DEMO_MAX_PDF_BYTES", d.documents.demo.maxPdfBytes), maxPdfPages: n("DEMO_MAX_PDF_PAGES", d.documents.demo.maxPdfPages), maxPdfContentBytes: n("DEMO_MAX_PDF_CONTENT_BYTES", d.documents.demo.maxPdfContentBytes), maxImagePixels: n("DEMO_MAX_IMAGE_PIXELS", d.documents.demo.maxImagePixels) },
+    },
+    organisation: { ...d.organisation, perMinute: n("READING_ORG_PER_MINUTE", d.organisation.perMinute), concurrent: n("READING_ORG_CONCURRENT", d.organisation.concurrent) },
+    user: { perDay: n("READING_USER_PER_DAY", d.user.perDay), perMinute: n("READING_USER_PER_MINUTE", d.user.perMinute) },
+    document: { perDay: n("READING_DOCUMENT_PER_DAY", d.document.perDay) },
+  };
+}
+
+/** D-086: optional overrides of the paid voice limits (whole numbers ≥ 0). 0 closes that door. Server-only. */
+export function voiceLimits(env: NodeJS.ProcessEnv = process.env): VoiceLimitsConfig {
+  const n = (name: string, fallback: number) => {
+    const raw = env[name];
+    const v = raw === undefined || raw === "" ? NaN : Number(raw);
+    return Number.isInteger(v) && v >= 0 ? v : fallback;
+  };
+  const one = (prefix: string, d: VoiceLimitsConfig["speak"]) => ({
+    calls: { ...d.calls, perDay: n(`${prefix}_PROVIDER_CALLS_PER_DAY`, d.calls.perDay), perMinute: n(`${prefix}_PROVIDER_CALLS_PER_MINUTE`, d.calls.perMinute) },
+    global: { perDay: n(`${prefix}_GLOBAL_PER_DAY`, d.global.perDay), perMinute: n(`${prefix}_GLOBAL_PER_MINUTE`, d.global.perMinute), concurrent: n(`${prefix}_GLOBAL_CONCURRENT`, d.global.concurrent) },
+    organisation: { perDay: n(`${prefix}_ORG_PER_DAY`, d.organisation.perDay), perMinute: n(`${prefix}_ORG_PER_MINUTE`, d.organisation.perMinute), concurrent: n(`${prefix}_ORG_CONCURRENT`, d.organisation.concurrent) },
+    user: { perDay: n(`${prefix}_USER_PER_DAY`, d.user.perDay), perMinute: n(`${prefix}_USER_PER_MINUTE`, d.user.perMinute) },
+    demo: { perDay: n(`${prefix}_DEMO_PER_DAY`, d.demo.perDay), perMinute: n(`${prefix}_DEMO_PER_MINUTE`, d.demo.perMinute), concurrent: n(`${prefix}_DEMO_CONCURRENT`, d.demo.concurrent) },
+    demoVisitor: { perDay: n(`${prefix}_DEMO_VISITOR_PER_DAY`, d.demoVisitor.perDay), perMinute: n(`${prefix}_DEMO_VISITOR_PER_MINUTE`, d.demoVisitor.perMinute) },
+    demoNetwork: { perDay: n(`${prefix}_DEMO_NETWORK_PER_DAY`, d.demoNetwork.perDay), perMinute: n(`${prefix}_DEMO_NETWORK_PER_MINUTE`, d.demoNetwork.perMinute) },
+  });
+  return { transcribe: one("VOICE_TRANSCRIBE", DEFAULT_VOICE_LIMITS.transcribe), speak: one("VOICE_SPEAK", DEFAULT_VOICE_LIMITS.speak) };
+}
+
+/** D-085: who may see the usage report. Exact ids only: nothing here means "everyone", and empty means nobody. */
+export function usageAdmins(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  return new Set((env.USAGE_ADMIN_USER_IDS ?? "").split(",").map((id) => id.trim()).filter((id) => /^[0-9a-f-]{36}$/i.test(id)));
+}
+
 /** D-065: optional overrides of the demo workspace's paid-provider budget (whole numbers ≥ 0). */
 export function demoLimits(env: NodeJS.ProcessEnv = process.env) {
   const n = (name: string, fallback: number) => {
@@ -221,6 +270,9 @@ export function getService(): BatchService {
       interpreter: createInterpreter(),
       defaultLanguage: speechLanguage(),
       demoLimits: demoLimits(),
+      readingLimits: readingLimits(),
+      voiceLimits: voiceLimits(),
+      usageAdmins: usageAdmins(),
       orgLimits: orgLimits(),
     });
   }

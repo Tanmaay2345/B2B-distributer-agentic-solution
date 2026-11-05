@@ -76,6 +76,8 @@ export function sniffAudio(bytes: Uint8Array): AudioMimeType | "webm" | null {
 }
 
 export interface SpeechInput {
+  /** Must be awaited immediately before the request to a paid provider; it throws when the request may not be sent (D-086). */
+  beforeRequest?: () => Promise<void>;
   audio: Uint8Array;
   mimeType: AudioMimeType;
   language: SpeechLanguage;
@@ -92,6 +94,8 @@ export interface SpeechResult {
 
 export interface SpeechToText {
   readonly provider: string;
+  /** The adapter awaits `beforeRequest` itself before its request. Otherwise the service does (D-086). */
+  readonly gatesRequests?: boolean;
   transcribe(input: SpeechInput): Promise<SpeechResult>;
 }
 
@@ -101,11 +105,12 @@ export interface SpeechToText {
  */
 export interface TextToSpeech {
   readonly provider: string;
+  readonly gatesRequests?: boolean;
   /**
    * `language`: the reply's language (D-082), spoken with that language's voice. The answer says which language code
    * and voice were used, and `fallback` when the language's own voice could not be used (never pretended).
    */
-  synthesize(input: { text: string; language?: ReplyLanguage }): Promise<{
+  synthesize(input: { text: string; language?: ReplyLanguage; beforeRequest?: () => Promise<void> }): Promise<{
     audio: Uint8Array;
     mimeType: "audio/mpeg" | "audio/wav";
     spokenAs?: { language: string; voice: string };

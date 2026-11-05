@@ -15,6 +15,7 @@ import {
   startManualReview,
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
+import type { DemoPassDecision, ReadingLimits, ReservationDecision, ReservationOutcome, UsageDay, VoiceKind } from "@/domain/reading-quota";
 import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
 import { suggestByVariant } from "@/domain/spoken-variants";
 import { NOT_SAVED } from "./voice/codemix";
@@ -29,7 +30,9 @@ import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, ty
 import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft, ProductRow, ReviewState } from "@/domain/types";
 import { MAX_IMAGE_BYTES, MAX_PDF_BYTES, tooLargeMessage } from "@/domain/upload";
 import { LEGACY_ORG_ID } from "./adapters/local";
-import { ExtractionError, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor } from "./ports";
+import { newChallenge, newPass, verifySolution } from "./demo-pass";
+import { inspectDocument } from "./document-limits";
+import { ExtractionError, ProviderCallRefused, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor, type ProviderTokens } from "./ports";
 import {
   FOCUSED_LINE,
   InterpreterError,
@@ -79,6 +82,12 @@ export type ServiceErrorCode =
   | "PAID_CONFIRMATION_REQUIRED"
   | "IDEMPOTENCY_KEY_REUSED"
   | "RATE_LIMITED"
+  /** A safeguard could not be checked, so nothing was sent to a paid provider (fail closed, D-084). */
+  | "SERVICE_UNAVAILABLE"
+  /** A demo visitor needs a pass before paid reading; the browser gets one by itself (D-085). */
+  | "DEMO_PASS_REQUIRED"
+  /** The document is outside what may be sent to a paid reader (D-085). */
+  | "DOCUMENT_NOT_ACCEPTED"
   | "BAD_REQUEST"
   | BatchError["code"];
 
@@ -112,6 +121,49 @@ function fingerprint(value: unknown): string {
 export const DEFAULT_DEMO_LIMITS = { readingsPerDay: 20, voicePerDay: 60, readingsPerMinute: 2 };
 /** D-066 defaults for every signed-in organisation: a ceiling against runaway cost, well above a pilot's daily use. */
 export const DEFAULT_ORG_LIMITS = { readingsPerDay: 200, voicePerDay: 500 };
+
+/**
+ * D-084 defaults for paid document reading, counted per attempt in the database. One attempt is at most
+ * GEMINI_MAX_ATTEMPTS provider requests. Override with READING_* and DEMO_* variables (see container.ts).
+ */
+export const DEFAULT_READING_LIMITS = {
+  global: { perDay: 200, perMinute: 12, concurrent: 4 },
+  /** Requests really sent to the provider, the hard ceiling: 200 readings plus room for 40 retries. */
+  provider: { perDay: 240, perMinute: 15, tokensPerDay: 3_000_000 },
+  demo: { perDay: 20, perMinute: 2, concurrent: 1 },
+  /** One demo browser (its pass). */
+  demoVisitor: { perDay: 3, perMinute: 1 },
+  /** One network: wider than a visitor, because an office shares one address. */
+  demoNetwork: { perDay: 6, perMinute: 2 },
+  demoPass: { perDay: 40, perNetworkPerDay: 6, difficulty: 17 },
+  documents: {
+    signedIn: { maxPdfBytes: 4 * 1024 * 1024, maxPdfPages: 20, maxPdfContentBytes: 1024 * 1024, maxImagePixels: 50_000_000 },
+    demo: { maxPdfBytes: 2 * 1024 * 1024, maxPdfPages: 3, maxPdfContentBytes: 200 * 1024, maxImagePixels: 25_000_000 },
+  },
+  organisation: { perDay: 200, perMinute: 10, concurrent: 3 },
+  user: { perDay: 100, perMinute: 6 },
+  document: { perDay: 3 },
+};
+export type ReadingLimitsConfig = typeof DEFAULT_READING_LIMITS;
+
+/**
+ * D-086 defaults for paid voice, counted per request in the database. `calls` is the hard cap on requests really sent
+ * to Gnani. The demo's and an organisation's daily transcriptions stay DEMO_VOICE_PER_DAY and ORG_VOICE_PER_DAY.
+ */
+const voiceDefaults = (demoVisitorPerDay: number, callsPerDay: number) => ({
+  calls: { perDay: callsPerDay, perMinute: 90, tokensPerDay: Number.MAX_SAFE_INTEGER },
+  global: { perDay: 1500, perMinute: 60, concurrent: 10 },
+  organisation: { perDay: 500, perMinute: 30, concurrent: 5 },
+  user: { perDay: 400, perMinute: 20 },
+  demo: { perDay: 60, perMinute: 6, concurrent: 2 },
+  demoVisitor: { perDay: demoVisitorPerDay, perMinute: 4 },
+  demoNetwork: { perDay: 2 * demoVisitorPerDay, perMinute: 6 },
+});
+export const DEFAULT_VOICE_LIMITS = { transcribe: voiceDefaults(15, 1500), speak: voiceDefaults(20, 1800) };
+export type VoiceLimitsConfig = typeof DEFAULT_VOICE_LIMITS;
+const VOICE_LEASE_MS = 2 * 60 * 1000;
+/** A reading abandoned by a dead server frees its slot after this. Longer than the provider time limit, retries included. */
+export const READING_LEASE_MS = 5 * 60 * 1000;
 
 class RateLimiter {
   private hits = new Map<string, number[]>();
@@ -299,6 +351,12 @@ export interface ServiceDeps {
   demoLimits?: { readingsPerDay: number; voicePerDay: number; readingsPerMinute: number };
   /** Cost ceiling for every signed-in organisation (D-066): paid readings / transcriptions per rolling 24 h. */
   orgLimits?: { readingsPerDay: number; voicePerDay: number };
+  /** Limits on paid reading, enforced in the database before the provider is called (D-084). */
+  readingLimits?: ReadingLimitsConfig;
+  /** Limits on paid voice, enforced in the database before Gnani is called (D-086). */
+  voiceLimits?: VoiceLimitsConfig;
+  /** User ids allowed to see the usage report (D-085). Empty: nobody. */
+  usageAdmins?: ReadonlySet<string>;
   now?: () => Date;
   newId?: () => string;
 }
@@ -307,6 +365,19 @@ export interface ServiceDeps {
 export type EditResult = { status: "applied"; batch: Batch; replayed: boolean } | { status: "proposal_created"; proposal: Proposal };
 
 const SYSTEM_USER = "system";
+
+/** One paid voice request in progress (D-086). */
+interface VoiceGate {
+  beforeRequest(): Promise<void>;
+  settle(succeeded: boolean): Promise<void>;
+}
+
+/** "in about 3 hours", worded for a person; the exact time goes with it as `retryAt`. */
+function tryAgainIn(seconds: number): string {
+  if (seconds < 90) return "in about a minute";
+  if (seconds < 90 * 60) return `in about ${Math.ceil(seconds / 60)} minutes`;
+  return `in about ${Math.ceil(seconds / 3600)} hours`;
+}
 
 /**
  * Spoken/typed changes of a number need the employee to confirm that exact number (D-033).
@@ -399,7 +470,8 @@ export class BatchService {
   private newId: () => string;
   private limiter: RateLimiter;
   private demoLimits: { readingsPerDay: number; voicePerDay: number; readingsPerMinute: number };
-  private demoReadingLimiter: RateLimiter;
+  private readingLimits: ReadingLimitsConfig;
+  private voiceLimits: VoiceLimitsConfig;
   private orgLimits: { readingsPerDay: number; voicePerDay: number };
   private inflightTranscriptions = new Map<string, Promise<Transcription>>();
   private lastPurge = 0;
@@ -409,21 +481,25 @@ export class BatchService {
     this.newId = deps.newId ?? (() => crypto.randomUUID());
     this.limiter = new RateLimiter(deps.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE, this.now);
     this.demoLimits = deps.demoLimits ?? DEFAULT_DEMO_LIMITS;
-    this.demoReadingLimiter = new RateLimiter(this.demoLimits.readingsPerMinute, this.now);
+    this.readingLimits = deps.readingLimits ?? DEFAULT_READING_LIMITS;
+    this.voiceLimits = deps.voiceLimits ?? DEFAULT_VOICE_LIMITS;
     this.orgLimits = deps.orgLimits ?? DEFAULT_ORG_LIMITS;
   }
 
   /** A view of the service bound to one actor (used by routes and tests). */
   forActor(actor: Actor) {
-    // The public Production demo workspace (D-064/D-065) may use the paid providers only within its budget.
-    const checkDemoBudget = (what: "reading" | "voice") => this.checkDemoBudget(actor, what);
     return {
       upload: (input: { bytes: Uint8Array; originalName: string }) => this.upload(actor, input),
       runExtraction: async (batchId: string) => {
         await this.requireBatch(actor, batchId);
-        await checkDemoBudget("reading");
-        return this.runExtraction(batchId);
+        const { started, reservationId } = await this.beginReading(actor, batchId);
+        return this.finishExtraction(started, reservationId);
       },
+      /** Refuses an upload before it is stored when the demo could not read it anyway (D-084). Changes nothing. */
+      checkUploadCapacity: () => this.checkUploadCapacity(actor),
+      demoChallenge: async () => this.demoChallenge(actor),
+      issueDemoPass: (input: { challenge: string; solution: string }) => this.issueDemoPass(actor, input),
+      usageReport: () => this.usageReport(actor),
       /**
        * The employee's "Read document" (D-045): checks access and the paid-reader confirmation,
        * then claims the document (uploaded / failed / stuck → extracting) before answering, so a
@@ -432,13 +508,12 @@ export class BatchService {
        */
       startReading: async (batchId: string, opts: { allowPaid?: boolean } = {}) => {
         await this.requireBatch(actor, batchId);
-        await checkDemoBudget("reading");
         const info = this.extractionInfo();
         if (info.external && opts.allowPaid !== true) {
           throw new ServiceError("PAID_CONFIRMATION_REQUIRED", `Reading this document sends it to a paid external service (${info.provider}). Confirm before it is read.`, { provider: info.provider });
         }
-        const started = await this.claimExtraction(batchId);
-        return { batch: started, finish: () => this.finishExtraction(started) };
+        const { started, reservationId } = await this.beginReading(actor, batchId);
+        return { batch: started, finish: () => this.finishExtraction(started, reservationId) };
       },
       startManualEntry: (batchId: string) => this.startManualEntry(actor, batchId),
       answerPlacement: (batchId: string, input: { target: string | null; choice: PlacementChoice; expectedRevision: number }) => this.answerPlacement(actor, batchId, input),
@@ -479,10 +554,7 @@ export class BatchService {
       cancelClarification: (batchId: string, clarificationId: string) => this.cancelClarification(actor, batchId, clarificationId),
       openProposals: (batchId: string) => this.openProposals(actor, batchId),
       proposeRevert: (batchId: string, eventId: string) => this.previewAction(actor, batchId, { action: "revert_change", audit_event_id: eventId }, "manual", {}),
-      transcribe: async (input: TranscribeInput) => {
-        await checkDemoBudget("voice");
-        return this.transcribe(actor, input);
-      },
+      transcribe: (input: TranscribeInput) => this.transcribe(actor, input),
       interpretCommand: (batchId: string, input: CommandInput) => this.interpretCommand(actor, batchId, input),
       commandComplete: (batchId: string, text: string) => this.commandComplete(actor, batchId, text),
       interpretWorkspaceCommand: (input: WorkspaceCommandInput) => this.interpretWorkspaceCommand(actor, input),
@@ -501,6 +573,8 @@ export class BatchService {
     if (bytes.length > limit) {
       throw new ServiceError("FILE_TOO_LARGE", tooLargeMessage(bytes.length, mimeType === "application/pdf" ? "PDF" : "photo"));
     }
+    // The demo keeps nothing it would refuse to read (D-085).
+    if (actor.demoWorkspace && this.extractionInfo().external) await this.assertReadable(bytes, mimeType, actor);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const existing = await this.deps.repo.findActiveBySha256(sha256, actor.orgId);
     if (existing) throw new ServiceError("DUPLICATE_DOCUMENT", "This exact document has already been uploaded.", { batchId: existing.id });
@@ -529,7 +603,151 @@ export class BatchService {
 
   /** Runs extraction to completion. Internal/background: callers must have checked access. */
   async runExtraction(batchId: string): Promise<Batch> {
-    return this.finishExtraction(await this.claimExtraction(batchId));
+    const { started, reservationId } = await this.beginReading(null, batchId);
+    return this.finishExtraction(started, reservationId);
+  }
+
+  /**
+   * The gate to paid reading (D-084): a reservation first, then the claim. A document that cannot be read takes no
+   * quota, and a lost claim gives its reservation back. Free readers need neither.
+   */
+  private async beginReading(actor: Actor | null, batchId: string): Promise<{ started: Batch; reservationId: string | null }> {
+    if (!this.extractionInfo().external) return { started: await this.claimExtraction(batchId), reservationId: null };
+    const batch = await this.requireBatch(actor, batchId);
+    try {
+      startExtraction(batch, this.now());
+    } catch (error) {
+      throw this.translate(error);
+    }
+    await this.assertReadable(await this.deps.storage.get(batch.document.storageKey), batch.document.mimeType, actor);
+    const reservationId = this.newId();
+    const request = { ...this.quotaRequest(actor, orgOf(batch), batch.createdBy), id: reservationId, batchId };
+    let decision: ReservationDecision;
+    try {
+      decision = await this.deps.repo.reserveReading(request);
+    } catch (error) {
+      throw this.quotaUnavailable(error);
+    }
+    if (!decision.ok) throw await this.quotaRefused(decision, request.demo);
+    try {
+      return { started: await this.claimExtraction(batchId), reservationId };
+    } catch (error) {
+      await this.settleReading(reservationId, "released");
+      throw error;
+    }
+  }
+
+  private quotaRequest(actor: Actor | null, orgId: string, createdBy?: string) {
+    const l = this.readingLimits;
+    const demo = actor?.demoWorkspace === true;
+    if (demo && !actor?.clientKey) throw new ServiceError("DEMO_PASS_REQUIRED", "A demo pass is needed before this document can be read.");
+    const limits: ReadingLimits = {
+      global: l.global,
+      provider: l.provider,
+      network: demo ? l.demoNetwork : null,
+      organisation: demo ? { ...l.demo, perDay: this.demoLimits.readingsPerDay, perMinute: this.demoLimits.readingsPerMinute } : { ...l.organisation, perDay: this.orgLimits.readingsPerDay },
+      client: demo ? l.demoVisitor : l.user,
+      document: l.document,
+    };
+    const userId = actor?.userId ?? createdBy ?? SYSTEM_USER;
+    // Everything here comes from the server: a verified pass and a keyed network hash, or the signed-in user.
+    const clientKey = demo ? actor!.clientKey! : `user:${userId}`;
+    return { orgId, userId, clientKey, networkKey: demo ? (actor?.networkKey ?? "network:unknown") : null, demo, now: this.now(), leaseMs: READING_LEASE_MS, limits };
+  }
+
+  /** The demo refuses an upload it could not read before the file is stored. Nothing is reserved. */
+  private async checkUploadCapacity(actor: Actor): Promise<void> {
+    if (!actor.demoWorkspace || !this.extractionInfo().external) return;
+    const request = this.quotaRequest(actor, actor.orgId);
+    let decision: ReservationDecision;
+    try {
+      decision = await this.deps.repo.readingCapacity(request);
+    } catch (error) {
+      throw this.quotaUnavailable(error);
+    }
+    if (!decision.ok) throw await this.quotaRefused(decision, true);
+  }
+
+  /** A document outside the limits never reaches a reservation or the provider (D-085). */
+  private async assertReadable(bytes: Uint8Array, mimeType: AllowedMimeType, actor: Actor | null): Promise<void> {
+    const demo = actor?.demoWorkspace === true;
+    const refusal = await inspectDocument(bytes, mimeType, demo ? this.readingLimits.documents.demo : this.readingLimits.documents.signedIn, demo);
+    if (!refusal) return;
+    await this.countBlock("document", refusal.reason, demo);
+    throw new ServiceError("DOCUMENT_NOT_ACCEPTED", refusal.message);
+  }
+
+  /** Monitoring must never decide anything: a failure here is only logged. */
+  private async countBlock(scope: string, window: string, demo: boolean): Promise<void> {
+    await this.deps.repo.recordReadingBlock({ day: this.now().toISOString().slice(0, 10), scope, window, demo }).catch((e) => console.error("block not counted", e instanceof Error ? e.name : "unknown"));
+  }
+
+  /** Step 1 of a demo pass: a fresh challenge for the browser. */
+  private demoChallenge(actor: Actor) {
+    if (!actor.demoWorkspace) throw new ServiceError("FORBIDDEN", "Passes are for the demo workspace.");
+    return newChallenge(this.readingLimits.demoPass.difficulty, this.now());
+  }
+
+  /** Step 2: a solved challenge becomes a signed pass, within the limits. A challenge works once. */
+  private async issueDemoPass(actor: Actor, input: { challenge: string; solution: string }): Promise<{ value: string }> {
+    if (!actor.demoWorkspace) throw new ServiceError("FORBIDDEN", "Passes are for the demo workspace.");
+    const nonce = verifySolution(input.challenge, input.solution, this.now());
+    if (!nonce) {
+      await this.countBlock("pass", "invalid", true);
+      throw new ServiceError("VALIDATION_FAILED", "This demo pass request is not valid. Try again.");
+    }
+    const pass = newPass(this.now());
+    const limits = this.readingLimits.demoPass;
+    let decision: DemoPassDecision;
+    try {
+      decision = await this.deps.repo.issueDemoPass({ id: pass.id, nonce, networkKey: actor.networkKey ?? "network:unknown", now: this.now(), expiresAt: pass.expiresAt, limits });
+    } catch (error) {
+      throw this.quotaUnavailable(error);
+    }
+    if (!decision.ok) {
+      await this.countBlock("pass", decision.reason, true);
+      if (decision.reason === "used") throw new ServiceError("VALIDATION_FAILED", "This demo pass request was already used. Try again.");
+      throw await this.quotaRefused({ ok: false, scope: "organisation", window: "day", retryAt: decision.retryAt }, true, false);
+    }
+    return { value: pass.value };
+  }
+
+  /** Daily usage against the configured limits, for an administrator (D-085). Counts only; never a key or a visitor. */
+  private async usageReport(actor: Actor): Promise<{ limits: Record<string, unknown>; days: UsageDay[] }> {
+    if (actor.demoWorkspace || !this.deps.usageAdmins?.has(actor.userId)) throw new ServiceError("FORBIDDEN", "This page is for administrators.");
+    const since = new Date(this.now().getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const { global, provider, organisation, user, demo, demoVisitor, demoNetwork, demoPass, document } = this.readingLimits;
+    return {
+      limits: { voice: { transcribeCallsPerDay: this.voiceLimits.transcribe.calls.perDay, speakCallsPerDay: this.voiceLimits.speak.calls.perDay }, global, provider, organisation: { ...organisation, perDay: this.orgLimits.readingsPerDay }, user, demo: { ...demo, perDay: this.demoLimits.readingsPerDay, perMinute: this.demoLimits.readingsPerMinute }, demoVisitor, demoNetwork, demoPass: { perDay: demoPass.perDay, perNetworkPerDay: demoPass.perNetworkPerDay }, document },
+      days: await this.deps.repo.readingUsage(since),
+    };
+  }
+
+  /** Limits are never named: a client learns only when it can try again. */
+  private async quotaRefused(decision: Extract<ReservationDecision, { ok: false }>, demo: boolean, count = true): Promise<ServiceError> {
+    if (decision.scope === "document" && decision.window === "concurrent") return new ServiceError("INVALID_STATE", "This document is already being read.");
+    if (count) await this.countBlock(decision.scope, decision.window, demo);
+    const seconds = decision.retryAt ? Math.max(1, Math.ceil((Date.parse(decision.retryAt) - this.now().getTime()) / 1000)) : null;
+    const wait = seconds === null ? "" : ` Try again ${tryAgainIn(seconds)}.`;
+    const message =
+      decision.scope === "document"
+        ? `This document has been tried several times, so it will not be read again for now.${wait} You can enter it manually.`
+        : decision.window === "day" || decision.window === "tokens" || decision.scope === "global" || decision.scope === "provider"
+          ? `${demo ? "The demo reading limit has been reached" : decision.scope === "global" || decision.scope === "provider" ? "Automatic reading has reached its limit for now" : "Your reading limit has been reached"}, so this document was not read.${wait}${demo ? " You can sign in, or enter it manually." : " You can enter it manually."}`
+          : `Too many documents are being read right now, so this one was not read.${wait}`;
+    return new ServiceError("RATE_LIMITED", message, seconds === null ? {} : { retryAt: decision.retryAt, retryAfterSeconds: seconds });
+  }
+
+  /** Fail closed: without a working quota nothing goes to the paid provider. */
+  private quotaUnavailable(error: unknown): ServiceError {
+    console.error("reading quota unavailable", error instanceof Error ? error.name : "unknown");
+    return new ServiceError("SERVICE_UNAVAILABLE", "Automatic reading is temporarily unavailable, so this document was not read. Try again in a few minutes.", { retryAfterSeconds: 120 });
+  }
+
+  /** A failure to record the end is not the document's problem: the lease expires and the attempt stays counted. */
+  private async settleReading(id: string | null, outcome: ReservationOutcome): Promise<void> {
+    if (!id) return;
+    await this.deps.repo.settleReading(id, outcome, this.now().toISOString()).catch((e) => console.error("reading not settled", e instanceof Error ? e.name : "unknown"));
   }
 
   /** Marks the document as being read (uploaded / failed / stuck → extracting); refused (INVALID_STATE) otherwise. */
@@ -539,7 +757,7 @@ export class BatchService {
   }
 
   /** Reads a claimed document and stores the validated result (or the failure). */
-  private async finishExtraction(started: Batch): Promise<Batch> {
+  private async finishExtraction(started: Batch, reservationId: string | null): Promise<Batch> {
     const batchId = started.id;
     const system = { userId: SYSTEM_USER, via: "system" as const };
     const { extractor } = this.deps;
@@ -547,11 +765,34 @@ export class BatchService {
     let record: ExtractionRecord | undefined;
     let failure: string | null = null;
     let understood: ReviewState | null = null;
+    let providerCalled = false;
+    let callId: string | null = null;
+    /** One atomic permission per real request: the hard cap (D-085). Nothing is sent without it. */
+    const beforeRequest = async (attempt: number) => {
+      if (!reservationId) return;
+      const id = this.newId();
+      let decision: ReservationDecision;
+      try {
+        decision = await this.deps.repo.reserveProviderCall({ id, reservationId, attempt, now: this.now(), limits: this.readingLimits.provider });
+      } catch (error) {
+        console.error("provider call not reserved", error instanceof Error ? error.name : "unknown");
+        throw new ProviderCallRefused("Automatic reading is temporarily unavailable, so this document was not read. Try again in a few minutes.");
+      }
+      if (!decision.ok) throw new ProviderCallRefused((await this.quotaRefused(decision, false)).message);
+      providerCalled = true;
+      callId = id;
+    };
+    const onUsage = (usage: ProviderTokens) => {
+      if (callId) return this.deps.repo.recordProviderUsage(callId, usage).catch((e) => console.error("usage not recorded", e instanceof Error ? e.name : "unknown"));
+    };
     try {
+      // Unreachable by the routes above; it keeps this the one place a paid provider is called, and only with a reservation.
+      if (this.extractionInfo().external && !reservationId) throw new Error("paid reading without a reservation");
       // Loaded before reading, so a failure here never wastes a paid reading.
       const context = await this.integrationContextFor(started);
       const bytes = await this.deps.storage.get(started.document.storageKey);
-      const output = await extractor.extract({ bytes, mimeType: started.document.mimeType });
+      if (!extractor.gatesRequests) await beforeRequest(1);
+      const output = await extractor.extract({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage });
       const review = understandDocument(toReviewState(output, this.newId), output, context);
       understood = review;
       record = {
@@ -572,6 +813,8 @@ export class BatchService {
       const message = failure;
       outcome = (b) => failExtraction(b, message, { provider: extractor.provider, model: extractor.model }, this.now());
     }
+    // Reached the provider: counted, succeeded or not, because it may be billed. Never reached it: given back.
+    await this.settleReading(reservationId, !providerCalled ? "released" : failure === null ? "succeeded" : "failed");
     try {
       return await this.mutate(null, batchId, outcome, system, {
         extraction: record,
@@ -1218,6 +1461,8 @@ export class BatchService {
     if (input.audio.length === 0) throw new ServiceError("EMPTY_FILE", "The recording is empty.");
     if (input.audio.length > MAX_AUDIO_BYTES) throw new ServiceError("FILE_TOO_LARGE", `The recording is too large. Keep voice commands under ${MAX_AUDIO_SECONDS} seconds.`);
     const kind = sniffAudio(input.audio);
+    // Only WAV's length can be checked here, and it is all the app records: the demo takes nothing it cannot measure (D-086).
+    if (actor.demoWorkspace && speech.provider !== "mock" && kind && kind !== "audio/wav") throw new ServiceError("UNSUPPORTED_AUDIO", "Only the app's own recordings can be used in the demo.");
     if (kind === "webm") throw new ServiceError("UNSUPPORTED_AUDIO", "WebM recordings are not supported by the speech service. Record as OGG, M4A, MP3 or WAV.");
     if (!kind) throw new ServiceError("UNSUPPORTED_AUDIO", "Unsupported audio format. Use WAV, MP3, OGG, FLAC, AAC or M4A.");
     if (kind === "audio/wav") {
@@ -1239,10 +1484,15 @@ export class BatchService {
       throw new ServiceError("VALIDATION_FAILED", "Unsupported language.", { fieldErrors: { language: `Use one of ${SPEECH_LANGUAGES.join(", ")}` } });
     }
     const requestId = input.requestId ?? this.newId();
+    const gate = await this.beginVoice(actor, "transcribe", speech, input.requestId);
     let result;
     try {
-      result = await speech.transcribe({ audio: input.audio, mimeType: kind, language, requestId, vocabulary });
+      if (!speech.gatesRequests) await gate.beforeRequest();
+      result = await speech.transcribe({ audio: input.audio, mimeType: kind, language, requestId, vocabulary, beforeRequest: gate.beforeRequest });
+      await gate.settle(true);
     } catch (error) {
+      await gate.settle(false);
+      if (error instanceof ServiceError) throw error;
       if (error instanceof SpeechError) throw new ServiceError("SPEECH_FAILED", error.message, { reason: error.code });
       console.error("speech provider error", error instanceof Error ? error.message : "unknown");
       throw new ServiceError("SPEECH_FAILED", "Voice input failed unexpectedly. Edit the field manually instead.", { reason: "FAILED" });
@@ -1797,38 +2047,65 @@ export class BatchService {
   }
 
   /**
-   * Demo workspace budget (D-065). Real organisations are not limited here. Counts come from stored records, so the
-   * daily cap holds across server instances; the per-minute burst limit is per instance. Free providers are not limited.
+   * The gate to paid voice (D-086): the same atomic reservation as reading, then one permission per request really
+   * sent. Free speech services need neither. Nothing reaches Gnani without both, and if they cannot be checked, nothing does.
    */
-  private async checkDemoBudget(actor: Actor, what: "reading" | "voice"): Promise<void> {
-    if (!actor.demoWorkspace) return this.checkOrgBudget(actor, what);
-    const paid = what === "reading" ? this.extractionInfo().external : (this.deps.speech?.provider ?? "disabled") === "gnani";
-    if (!paid) return;
-    if (what === "reading" && !this.demoReadingLimiter.take(`demo-read:${actor.orgId}`)) {
-      throw new ServiceError("RATE_LIMITED", "The demo workspace is reading other documents right now. Wait a minute and try again.");
+  private async beginVoice(actor: Actor, kind: VoiceKind, provider: { provider: string; gatesRequests?: boolean }, requestId?: string): Promise<VoiceGate> {
+    if (["disabled", "mock"].includes(provider.provider)) return { beforeRequest: async () => {}, settle: async () => {} };
+    const demo = actor.demoWorkspace === true;
+    if (demo && !actor.clientKey) throw new ServiceError("DEMO_PASS_REQUIRED", "A demo pass is needed before voice can be used.");
+    const l = this.voiceLimits[kind];
+    const id = this.newId();
+    const limits: ReadingLimits = {
+      global: l.global,
+      provider: l.calls,
+      network: demo ? l.demoNetwork : null,
+      organisation: demo ? { ...l.demo, perDay: kind === "transcribe" ? this.demoLimits.voicePerDay : l.demo.perDay } : { ...l.organisation, perDay: kind === "transcribe" ? this.orgLimits.voicePerDay : l.organisation.perDay },
+      client: demo ? l.demoVisitor : l.user,
+      document: { perDay: Number.MAX_SAFE_INTEGER },
+    };
+    const clientKey = demo ? actor.clientKey! : `user:${actor.userId}`;
+    // A retry of one request shares a key, across instances too; anything else is its own request.
+    const dedupe = requestId ? `${actor.orgId}:${kind}:${requestId}` : id;
+    const request = { id, kind, orgId: actor.orgId, userId: actor.userId, clientKey, networkKey: demo ? (actor.networkKey ?? "network:unknown") : null, demo, batchId: dedupe, now: this.now(), leaseMs: VOICE_LEASE_MS, limits };
+    let decision: ReservationDecision;
+    try {
+      decision = await this.deps.repo.reserveVoice(request);
+    } catch (error) {
+      throw this.voiceUnavailable(error);
     }
-    const since = new Date(this.now().getTime() - 24 * 60 * 60 * 1000).toISOString();
-    const used = await this.deps.repo.countPaidUsageSince(actor.orgId, since);
-    if (what === "reading" && used.readings >= this.demoLimits.readingsPerDay) {
-      throw new ServiceError("RATE_LIMITED", `The demo workspace has used its ${this.demoLimits.readingsPerDay} automatic readings for today. Enter the order manually, try again tomorrow, or sign in.`);
-    }
-    if (what === "voice" && used.transcriptions >= this.demoLimits.voicePerDay) {
-      throw new ServiceError("RATE_LIMITED", `The demo workspace has used its ${this.demoLimits.voicePerDay} voice commands for today. Type the instruction instead, try again tomorrow, or sign in.`);
-    }
+    if (!decision.ok) throw await this.voiceRefused(decision, kind, demo);
+    let sent = false;
+    return {
+      beforeRequest: async () => {
+        let call: ReservationDecision;
+        try {
+          call = await this.deps.repo.reserveVoiceCall({ id: this.newId(), reservationId: id, kind, now: this.now(), limits: l.calls });
+        } catch (error) {
+          throw this.voiceUnavailable(error);
+        }
+        if (!call.ok) throw await this.voiceRefused(call, kind, demo);
+        sent = true;
+      },
+      settle: async (succeeded) => {
+        await this.deps.repo.settleVoice(id, !sent ? "released" : succeeded ? "succeeded" : "failed", this.now().toISOString()).catch((e) => console.error("voice not settled", e instanceof Error ? e.name : "unknown"));
+      },
+    };
   }
 
-  /** D-066: every organisation has a daily ceiling on paid provider use, counted like the demo budget. */
-  private async checkOrgBudget(actor: Actor, what: "reading" | "voice"): Promise<void> {
-    const paid = what === "reading" ? this.extractionInfo().external : (this.deps.speech?.provider ?? "disabled") === "gnani";
-    if (!paid) return;
-    const since = new Date(this.now().getTime() - 24 * 60 * 60 * 1000).toISOString();
-    const used = await this.deps.repo.countPaidUsageSince(actor.orgId, since);
-    if (what === "reading" && used.readings >= this.orgLimits.readingsPerDay) {
-      throw new ServiceError("RATE_LIMITED", `Your organisation has reached its limit of ${this.orgLimits.readingsPerDay} automatic readings in 24 hours. Enter the order manually or ask your administrator to raise the limit.`);
-    }
-    if (what === "voice" && used.transcriptions >= this.orgLimits.voicePerDay) {
-      throw new ServiceError("RATE_LIMITED", `Your organisation has reached its limit of ${this.orgLimits.voicePerDay} voice commands in 24 hours. Type the instruction instead or ask your administrator to raise the limit.`);
-    }
+  private voiceUnavailable(error: unknown): ServiceError {
+    console.error("voice quota unavailable", error instanceof Error ? error.name : "unknown");
+    return new ServiceError("SERVICE_UNAVAILABLE", "Voice is temporarily unavailable, so nothing was sent. Try again in a few minutes.", { retryAfterSeconds: 120 });
+  }
+
+  /** Limits are never named: a client learns only when it can try again. */
+  private async voiceRefused(decision: Extract<ReservationDecision, { ok: false }>, kind: VoiceKind, demo: boolean): Promise<ServiceError> {
+    if (decision.scope === "document") return new ServiceError("CONFLICT", "This recording is already being processed.");
+    await this.countBlock(`voice_${kind}:${decision.scope}`, decision.window, demo);
+    const seconds = decision.retryAt ? Math.max(1, Math.ceil((Date.parse(decision.retryAt) - this.now().getTime()) / 1000)) : null;
+    const wait = seconds === null ? "" : ` Try again ${tryAgainIn(seconds)}.`;
+    const message = decision.window === "minute" || decision.window === "concurrent" ? `Voice is busy right now, so nothing was sent.${wait}` : `${demo ? "The demo voice limit has been reached" : "The voice limit has been reached"}, so nothing was sent.${wait}${demo ? " You can sign in, or use the tables directly." : " You can use the tables directly."}`;
+    return new ServiceError("RATE_LIMITED", message, seconds === null ? {} : { retryAt: decision.retryAt, retryAfterSeconds: seconds });
   }
 
   /** Whether spoken commands can be transcribed here, and by what (no key or other detail is returned). */
@@ -1848,9 +2125,15 @@ export class BatchService {
     if (!clean) throw new ServiceError("VALIDATION_FAILED", "Nothing to read aloud.");
     if (clean.length > MAX_SPEECH_TEXT) throw new ServiceError("VALIDATION_FAILED", `Replies read aloud are limited to ${MAX_SPEECH_TEXT} characters.`);
     if (!this.limiter.take(`tts:${actor.orgId}:${actor.userId}`)) throw new ServiceError("RATE_LIMITED", "Too many spoken replies. Wait a minute and try again.");
+    const gate = await this.beginVoice(actor, "speak", tts);
     try {
-      return await tts.synthesize({ text: clean, ...(language ? { language } : {}) });
+      if (!tts.gatesRequests) await gate.beforeRequest();
+      const spoken = await tts.synthesize({ text: clean, ...(language ? { language } : {}), beforeRequest: gate.beforeRequest });
+      await gate.settle(true);
+      return spoken;
     } catch (error) {
+      await gate.settle(false);
+      if (error instanceof ServiceError) throw error;
       if (error instanceof SpeechError) throw new ServiceError("SPEECH_FAILED", error.message, { reason: error.code });
       console.error("speech output error", error instanceof Error ? error.message : "unknown");
       throw new ServiceError("SPEECH_FAILED", "The reply could not be read aloud.", { reason: "FAILED" });
