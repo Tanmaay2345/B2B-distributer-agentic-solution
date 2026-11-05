@@ -1,5 +1,4 @@
 import "server-only";
-import { GoogleGenAI } from "@google/genai";
 import { ExtractionOutputSchema, type ExtractionOutput } from "@/domain/extraction";
 import { ExtractionError, ProviderCallRefused, type Extractor, type ExtractorInput } from "../ports";
 import { describeGeminiError, isHardQuota, type ProviderErrorDetails } from "./gemini-errors";
@@ -202,6 +201,8 @@ export class GeminiExtractor implements Extractor {
 
     this.lastUsage = null;
     // geminiFetch keeps the cancel signal attached (the SDK's own Request clone can lose it; see gemini-fetch.ts).
+    // Loaded here, not at the top: most requests never read a document, and they should not pay for this library (D-087).
+    const { GoogleGenAI } = await import("@google/genai");
     this.client ??= new GoogleGenAI({ apiKey: this.apiKey, httpOptions: { fetch: geminiFetch, ...(this.baseUrl ? { baseUrl: this.baseUrl } : {}) } }) as unknown as GeminiClient;
     const interaction = await this.send(beforeRequest, {
       model: this.model,

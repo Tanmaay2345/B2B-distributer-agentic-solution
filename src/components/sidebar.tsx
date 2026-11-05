@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link, { useLinkStatus } from "next/link";
 import { DOCUMENTS_HREF, RETAILERS_HREF, UPLOAD_HREF } from "./opening";
 import { usePathname } from "next/navigation";
 
@@ -14,6 +14,12 @@ const ITEMS: { label: string; icon: string; href?: string; match?: (path: string
   { label: "Order", icon: "/figma/purchase-order.png", href: "/orders", match: (p) => p.startsWith("/orders") },
   { label: "Voice Assistant", icon: "/figma/micro.png", href: "/assistant", match: (p) => p.startsWith("/assistant") },
 ];
+
+/** Shows on the link itself the moment it is clicked, for as long as the screen is really on its way (D-087). */
+function Pending() {
+  const { pending } = useLinkStatus();
+  return pending ? <span className="spinner nav-pending" role="status" aria-label="Opening" /> : null;
+}
 
 export function Sidebar() {
   const path = usePathname() ?? "/";
@@ -33,6 +39,7 @@ export function Sidebar() {
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img src={item.icon} alt="" width={24} height={24} />
                 {item.label}
+                <Pending />
               </Link>
             ) : (
               <span className="nav-item" aria-disabled="true" title={item.unavailable}>

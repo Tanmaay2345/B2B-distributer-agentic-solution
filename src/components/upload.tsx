@@ -25,6 +25,8 @@ export interface UploadDeps {
   read(batchId: string, opts?: { allowPaid?: boolean }): Promise<unknown>;
   /** POST /api/batches/:id/manual — continue by typing the order in. */
   manual(batchId: string): Promise<unknown>;
+  /** Gets ready ahead of the Upload click (a demo visitor's pass); never required, never fails the upload. */
+  prepare?(): void;
 }
 
 /** The subset of GET /api/batches/:id this screen uses. */
@@ -93,6 +95,7 @@ export function UploadPanel({
   const choose = (file: File | undefined | null) => {
     if (!file || inFlight.current) return;
     const check = checkFile(file);
+    if (check.ok) deps.prepare?.();
     setState(check.ok ? { step: "selected", file } : { step: "empty", problem: { code: check.code, message: `${file.name}: ${check.message}` } });
   };
 

@@ -144,7 +144,10 @@ describe("Retailers page (D-074)", () => {
   const batch = (id: string, status: string, createdAt: string, originalName = `${id}.jpg`) => ({ id, status, createdAt, originalName, demo: false, retailerCount: 3, rowCount: 6 });
   const renderWith = async (batches: unknown[]) => {
     vi.resetModules();
-    vi.doMock("@/components/api", async (real) => ({ ...(await real<typeof import("@/components/api")>()), api: async () => ({ batches }) }));
+    vi.doMock("@/components/api", async (real) => ({ ...(await real<typeof import("@/components/api")>()), api: async () => {
+      const latest = latestRetailerDocument(batches as { id: string; status: string; createdAt: string }[]);
+      return { batches, workspace: latest ? { view: { batch: { id: latest } } } : null };
+    } }));
     vi.doMock("@/components/document-workspace", () => ({ DocumentWorkspace: ({ id }: { id: string }) => <div data-testid="workspace">{id}</div> }));
     const { default: RetailersPage } = await import("@/app/retailers/page");
     render(<RetailersPage />);

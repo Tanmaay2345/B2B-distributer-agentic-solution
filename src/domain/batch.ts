@@ -39,6 +39,20 @@ export function newBatch(id: string, document: StoredDocument, now: Date, owner?
   };
 }
 
+/** One line of the documents list: computed from the same validation as the review screen; not stored. */
+export function documentSummary(b: Batch) {
+  return {
+    id: b.id,
+    createdAt: b.createdAt,
+    status: b.status,
+    originalName: b.document.originalName,
+    demo: b.extraction?.demo ?? false,
+    retailerCount: b.review?.groups.length ?? 0,
+    rowCount: b.review?.rows.length ?? 0,
+    blockingCount: b.status === "in_review" && b.review ? validateReview(b.review).filter((i) => i.severity === "blocking").length : 0,
+  };
+}
+
 /**
  * An extraction that has not finished within this time is treated as lost
  * (server restart, crashed background job, failed final save) and may be retried.

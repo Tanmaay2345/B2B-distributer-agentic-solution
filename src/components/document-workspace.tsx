@@ -18,7 +18,7 @@ import { nextQuestion, type PlacementChoice } from "@/domain/integration";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
 import type { AuditEvent } from "@/domain/types";
-import type { ActionOutcome, BatchView, ProposalDecision } from "@/server/service";
+import type { ActionOutcome, BatchView, ProposalDecision, WorkspaceData } from "@/server/service";
 import type { ReplyLanguage } from "@/server/voice/language";
 import type { Carry } from "@/server/voice/understand";
 import { DOCUMENTS_HREF, conversationHref, documentHref } from "@/components/opening";
@@ -36,23 +36,25 @@ const POLL_STATUSES = new Set(["extracting"]);
  * every other part — proposals, confirmation, approval, undo, activity — is the same code.
  * `integrating` (D-083, right after an upload) shows the document being understood and organised into these tables.
  */
-export function DocumentWorkspace({ id, mode = "review", autoListen = false, integrating = false }: { id: string; mode?: "review" | "conversation"; autoListen?: boolean; integrating?: boolean }) {
+export function DocumentWorkspace({ id, mode = "review", autoListen = false, integrating = false, initial }: { id: string; mode?: "review" | "conversation"; autoListen?: boolean; integrating?: boolean; initial?: WorkspaceData }) {
   const router = useRouter();
   const base = `/api/batches/${id}`;
-  const [view, setView] = useState<BatchView | null>(null);
+  const [view, setView] = useState<BatchView | null>(initial?.view ?? null);
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
   /** Append-only audit trail (null until loaded, or when it could not be loaded). */
-  const [audit, setAudit] = useState<AuditEvent[] | null>(null);
+  const [audit, setAudit] = useState<AuditEvent[] | null>(initial?.events ?? null);
+  /** The status and revision the proposals and audit trail on screen belong to: they are reloaded only when these move on. */
+  const opened = useRef(initial ? `${initial.view.batch.status}:${initial.view.batch.revision}` : "");
   /** True while a typed-command proposal awaits the employee's decision (approval waits for it). */
   const [commandPending, setCommandPending] = useState(false);
   /** The proposal the assistant box is showing (not repeated in the waiting list). */
   const [assistantProposal, setAssistantProposal] = useState<Proposal | null>(null);
   /** The caller's undecided proposals stored on the server (restored after a reload, OPEN-Q45). */
-  const [waiting, setWaiting] = useState<Proposal[]>([]);
+  const [waiting, setWaiting] = useState<Proposal[]>(initial?.proposals ?? []);
   /** Proposals decided or found closed in this page; a decision is final, so they never wait again. */
   const decidedIds = useRef(new Set<string>());
   /** Proposals that expired or went stale since they were made (told once, not applied). */
-  const [closedProposals, setClosedProposals] = useState<Proposal[]>([]);
+  const [closedProposals, setClosedProposals] = useState<Proposal[]>(initial?.closed ?? []);
   /** Rows changed by the last applied proposal, valid for the revision it produced [Figma 442:1571–442:2028]. */
   const [applied, setApplied] = useState<{ cells: FeedbackCells; revision: number; proposalId: string } | null>(null);
   /**
@@ -111,6 +113,7 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
   /** Line the employee last clicked or focused; commands can call it "this product". */
   const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const running = useRef(false);
   const [correcting, setCorrecting] = useState(false);
   /** A destructive edit waiting for the employee's decision in the in-page dialog. */
   const [pending, setPending] = useState<Proposal | null>(null);
@@ -146,9 +149,20 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
     }
   }, [base]);
 
+  // One request opens the screen: the document, its open proposals and its audit trail together (D-087).
   useEffect(() => {
-    load();
-  }, [load]);
+    if (initial) return;
+    api<WorkspaceData>(`${base}/workspace`).then(
+      (w) => {
+        opened.current = `${w.view.batch.status}:${w.view.batch.revision}`;
+        setView(w.view);
+        setWaiting(w.proposals.filter((p) => !decidedIds.current.has(p.id)));
+        if (w.closed.length) setClosedProposals((prev) => [...prev, ...w.closed.filter((c) => !prev.some((p) => p.id === c.id))]);
+        setAudit(w.events);
+      },
+      (e: ApiError) => setError({ message: e.message, code: e.code }),
+    );
+  }, [base, initial]);
 
   const loadProposals = useCallback(async () => {
     try {
@@ -162,14 +176,13 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
 
   const status = view?.batch.status;
   const revision = view?.batch.revision;
+  // Proposals and the audit trail change with every revision or status change; reload them then, together.
   useEffect(() => {
-    if (status !== undefined) loadProposals();
-  }, [status, revision, loadProposals]);
-  // The audit trail changes with every revision or status change; reload it then.
-  useEffect(() => {
-    if (status === undefined) return;
+    if (status === undefined || opened.current === `${status}:${revision}`) return;
+    opened.current = `${status}:${revision}`;
+    loadProposals();
     api<{ events: AuditEvent[] }>(`${base}/audit`).then((r) => setAudit(r.events), () => setAudit(null));
-  }, [base, status, revision]);
+  }, [base, status, revision, loadProposals]);
   useEffect(() => {
     if (!status || !POLL_STATUSES.has(status)) return;
     const t = setInterval(load, 1500);
@@ -196,6 +209,11 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
 
   /** Runs an action; on concurrency conflicts reloads so the user sees the current truth. */
   async function act(fn: () => Promise<BatchView>, rethrow = false) {
+    if (running.current) return; // a second click before the first has answered is not a second action
+    running.current = true;
+    // The button pressed shows it is working straight away; the server's answer decides what happens next.
+    const pressed = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+    pressed?.setAttribute("aria-busy", "true");
     setBusy(true);
     setError(null);
     try {
@@ -207,6 +225,8 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
       setError({ message: err.message, code: err.code });
       if (rethrow) throw err;
     } finally {
+      running.current = false;
+      pressed?.removeAttribute("aria-busy");
       setBusy(false);
     }
   }

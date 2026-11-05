@@ -1,13 +1,13 @@
-import { connection } from "next/server";
 import { previewDemoEmail, productionDemoEmail, syntheticSessionEmail } from "@/server/synthetic-session";
 
 /**
- * Fixed corner badge for the local test session (D-053) and the Vercel Preview demo session (D-058). Rendered per
- * request (not at build time), so it always reflects the deployment's runtime settings. Outside the layout, so the
- * Figma screens keep their geometry.
+ * Fixed corner badge for the local test session (D-053), the Vercel Preview demo session (D-058) and the demo workspace.
+ * Rendered at build time, from the deployment's own settings: forcing it per request made EVERY page dynamic, so each
+ * click went to the server's region instead of the CDN next to the user (D-087). Changing those settings needs a new
+ * deployment, which it did anyway for the server code that reads them. Outside the layout, so the Figma screens keep
+ * their geometry.
  */
-export async function SessionBadge() {
-  await connection();
+export function SessionBadge() {
   const local = syntheticSessionEmail();
   const preview = local ? null : previewDemoEmail();
   const production = local || preview ? null : productionDemoEmail();

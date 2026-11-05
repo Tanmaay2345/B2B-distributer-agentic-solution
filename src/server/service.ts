@@ -8,6 +8,7 @@ import {
   canRetryExtraction,
   completeExtraction,
   confirmPopulation,
+  documentSummary,
   failExtraction,
   newBatch,
   reviewSummary,
@@ -29,6 +30,7 @@ import { validateReview } from "@/domain/validation";
 import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
 import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft, ProductRow, ReviewState } from "@/domain/types";
 import { MAX_IMAGE_BYTES, MAX_PDF_BYTES, tooLargeMessage } from "@/domain/upload";
+import { latestRetailerDocument } from "@/domain/opening";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { newChallenge, newPass, verifySolution } from "./demo-pass";
 import { inspectDocument } from "./document-limits";
@@ -196,6 +198,14 @@ export function sniffMimeType(bytes: Uint8Array): AllowedMimeType | null {
   if (startsWith([0x52, 0x49, 0x46, 0x46]) && startsWith([0x57, 0x45, 0x42, 0x50], 8)) return "image/webp";
   if (startsWith([0x25, 0x50, 0x44, 0x46, 0x2d])) return "application/pdf";
   return null;
+}
+
+/** One document's screen, in one answer (D-087). */
+export interface WorkspaceData {
+  view: BatchView;
+  proposals: Proposal[];
+  closed: Proposal[];
+  events: AuditEvent[];
 }
 
 export interface BatchView {
@@ -528,6 +538,10 @@ export class BatchService {
       voiceInfo: () => this.voiceInfo(),
       speak: (text: string, language?: ReplyLanguage) => this.speak(actor, text, language),
       list: () => this.list(actor),
+      /** The documents without their change logs: what lists need (D-087). */
+      listSummaries: () => this.deps.repo.listBatches(actor.orgId, { edits: false }),
+      workspace: (batchId: string) => this.workspace(actor, batchId),
+      latestWorkspace: () => this.latestWorkspace(actor),
       document: (batchId: string) => this.document(actor, batchId),
       extraction: (batchId: string) => this.extraction(actor, batchId),
       audit: (batchId: string) => this.audit(actor, batchId),
@@ -685,7 +699,7 @@ export class BatchService {
   /** Step 1 of a demo pass: a fresh challenge for the browser. */
   private demoChallenge(actor: Actor) {
     if (!actor.demoWorkspace) throw new ServiceError("FORBIDDEN", "Passes are for the demo workspace.");
-    return newChallenge(this.readingLimits.demoPass.difficulty, this.now());
+    return { ...newChallenge(this.readingLimits.demoPass.difficulty, this.now()), hasPass: Boolean(actor.clientKey) };
   }
 
   /** Step 2: a solved challenge becomes a signed pass, within the limits. A challenge works once. */
@@ -2155,6 +2169,23 @@ export class BatchService {
     return { bytes: await this.deps.storage.get(batch.document.storageKey), mimeType: batch.document.mimeType };
   }
 
+  /**
+   * Everything one document's screen opens with, in one request (D-087): the same three reads the screen made one after
+   * the other, now together. Access is checked once, on the document, exactly as each of them did.
+   */
+  async workspace(actor: Actor, batchId: string): Promise<WorkspaceData> {
+    const batch = await this.requireBatch(actor, batchId);
+    const [view, open, events] = await Promise.all([this.viewOf(batch), this.openProposals(actor, batchId, batch), this.deps.repo.listAuditEvents({ batchId })]);
+    return { view, ...open, events };
+  }
+
+  /** The list and the latest document together, so Retailers and the Voice Assistant open in one request (D-087). */
+  async latestWorkspace(actor: Actor): Promise<{ batches: ReturnType<typeof documentSummary>[]; workspace: WorkspaceData | null }> {
+    const batches = (await this.deps.repo.listBatches(actor.orgId, { edits: false })).map(documentSummary);
+    const latest = latestRetailerDocument(batches);
+    return { batches, workspace: latest ? await this.workspace(actor, latest) : null };
+  }
+
   async audit(actor: Actor, batchId: string): Promise<AuditEvent[]> {
     await this.requireBatch(actor, batchId);
     return this.deps.repo.listAuditEvents({ batchId });
@@ -2196,7 +2227,7 @@ export class BatchService {
 
   /** Retailers named in this organisation's orders and documents in review (no master data exists, D-062). */
   async retailers(actor: Actor): Promise<RetailerSummary[]> {
-    const batches = await this.deps.repo.listBatches(actor.orgId);
+    const batches = await this.deps.repo.listBatches(actor.orgId, { edits: false });
     return summariseRetailers(await this.orgOrders(actor, batches), batches);
   }
 
@@ -2255,8 +2286,8 @@ export class BatchService {
    * returned separately as `closed`, so the employee is told they were not applied.
    * Nothing is ever applied by this call.
    */
-  async openProposals(actor: Actor, batchId: string): Promise<{ proposals: Proposal[]; closed: Proposal[] }> {
-    const batch = await this.requireBatch(actor, batchId);
+  async openProposals(actor: Actor, batchId: string, loaded?: Batch): Promise<{ proposals: Proposal[]; closed: Proposal[] }> {
+    const batch = loaded ?? (await this.requireBatch(actor, batchId));
     const mine = (await this.deps.repo.listProposals(batchId)).filter((p) => p.orgId === actor.orgId && p.createdBy === actor.userId && p.status === "pending");
     const proposals: Proposal[] = [];
     const closed: Proposal[] = [];

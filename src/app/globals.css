@@ -473,3 +473,11 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .integration-steps ul li { display: grid; grid-template-columns: 16px 1fr; gap: 6px; align-items: baseline; padding: 2px 0; }
 .integration-steps .mark { width: 16px; display: inline-block; text-align: center; color: var(--ok); }
 .integration-done .check { color: var(--ok); font-weight: 700; }
+
+/* Immediate feedback (D-087): the press, the screen on its way, and an action still running. */
+.btn:active:not(:disabled), a.nav-item:active { transform: translateY(1px); }
+.nav-item:has(.nav-pending) { background: #efefef; }
+.nav-pending { margin-left: auto; width: 14px; height: 14px; }
+.page-loading { display: flex; align-items: center; gap: 8px; }
+.btn[aria-busy="true"]::after { content: ""; display: inline-block; width: 12px; height: 12px; margin-left: 8px; vertical-align: -2px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .btn[aria-busy="true"]::after { animation: none; } }

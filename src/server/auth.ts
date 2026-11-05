@@ -39,6 +39,22 @@ export interface AuthContext {
   memberships: Memberships;
 }
 
+/**
+ * The synthetic account behind the local, Preview and demo sessions never changes while a server runs, and every public
+ * request needs it (D-087). Kept for a minute per server. Only this lookup: a real sign-in is checked on every request.
+ */
+const SYNTHETIC_MEMBER_TTL_MS = 60_000;
+const syntheticMembers = new WeakMap<Memberships, Map<string, { actor: Actor; until: number }>>();
+async function syntheticMember(memberships: Memberships, email: string): Promise<Actor | null> {
+  const known = syntheticMembers.get(memberships) ?? new Map<string, { actor: Actor; until: number }>();
+  syntheticMembers.set(memberships, known);
+  const hit = known.get(email);
+  if (hit && hit.until > Date.now()) return hit.actor;
+  const actor = (await memberships.syntheticMember?.(email)) ?? null;
+  if (actor) known.set(email, { actor, until: Date.now() + SYNTHETIC_MEMBER_TTL_MS });
+  return actor;
+}
+
 export async function getActor(request: Request, supabase?: () => AuthContext): Promise<Actor> {
   const mode = authMode();
   if (mode === "supabase") {
@@ -50,7 +66,7 @@ export async function getActor(request: Request, supabase?: () => AuthContext): 
       // explicitly switched on, synthetic organisation only.
       const fallback = fallbackSessionEmail(request.url);
       if (fallback && memberships.syntheticMember) {
-        const actor = await memberships.syntheticMember(fallback.email);
+        const actor = await syntheticMember(memberships, fallback.email);
         const label = { local: "local test session", preview: "Preview demo session", "production-demo": "Production demo workspace" }[fallback.kind];
         if (!actor) throw new ServiceError("FORBIDDEN", `The ${label} needs ${fallback.email} to be a member of a SYNTHETIC TEST organisation (npm run supabase:synthetic-accounts).`);
         // Public on Production: no paid calls for this visitor (the service enforces it).

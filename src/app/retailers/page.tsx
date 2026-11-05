@@ -5,8 +5,10 @@ import { useCallback, useEffect, useState } from "react";
 import { STATUS_LABEL, api, type ApiError } from "@/components/api";
 import { ErrorNote } from "@/components/assistant";
 import { DocumentWorkspace } from "@/components/document-workspace";
-import { DOCUMENTS_HREF, UPLOAD_HREF, documentHref, latestRetailerDocument } from "@/components/opening";
+import { DOCUMENTS_HREF, UPLOAD_HREF, documentHref } from "@/components/opening";
+import { PageLoading } from "@/components/page-loading";
 import type { BatchSummary } from "@/components/status";
+import type { WorkspaceData } from "@/server/service";
 
 /**
  * Retailers (D-062, D-073, D-074): opened from the sidebar it shows, in place, the retailer-wise tables of the latest
@@ -15,13 +17,13 @@ import type { BatchSummary } from "@/components/status";
  * combined. Other documents open from Documents.
  */
 export default function RetailersPage() {
-  const [batches, setBatches] = useState<BatchSummary[] | null>(null);
+  const [data, setData] = useState<{ batches: BatchSummary[]; workspace: WorkspaceData | null } | null>(null);
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      setBatches((await api<{ batches: BatchSummary[] }>("/api/batches")).batches);
+      setData(await api<{ batches: BatchSummary[]; workspace: WorkspaceData | null }>("/api/workspace/latest"));
     } catch (e) {
       const err = e as ApiError;
       setError({ message: err.message, code: err.code });
@@ -40,10 +42,10 @@ export default function RetailersPage() {
       </section>
     );
   }
-  if (batches === null) return <p className="muted">Loading…</p>;
+  if (data === null) return <PageLoading label="Opening retailers…" />;
 
-  const latest = latestRetailerDocument(batches);
-  if (latest) {
+  const { batches, workspace } = data;
+  if (workspace) {
     const others = batches.length - 1;
     return (
       <>
@@ -56,7 +58,7 @@ export default function RetailersPage() {
             </>
           )}
         </p>
-        <DocumentWorkspace key={latest} id={latest} />
+        <DocumentWorkspace key={workspace.view.batch.id} id={workspace.view.batch.id} initial={workspace} />
       </>
     );
   }

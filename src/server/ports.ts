@@ -36,7 +36,8 @@ export interface BatchWriteExtras {
  */
 export interface BatchRepository {
   getBatch(id: string): Promise<Batch | null>;
-  listBatches(orgId: string): Promise<Batch[]>;
+  /** `edits: false` leaves out each document's change log, for lists that do not show it. */
+  listBatches(orgId: string, options?: { edits?: boolean }): Promise<Batch[]>;
   findActiveBySha256(sha256: string, orgId: string): Promise<Batch | null>;
   /**
    * Saves a batch only if its stored revision/status/updatedAt still match `expected`

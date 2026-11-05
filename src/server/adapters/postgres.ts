@@ -97,10 +97,10 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
    * Batches with their edit log and approval in ONE statement (OPEN-Q54: each round trip to Supabase
    * costs ≈150 ms or more, so the three separate reads per load were the largest cost of every operation).
    */
-  private selectBatches(where: postgres.PendingQuery<Row[]>, tail: postgres.PendingQuery<Row[]> = this.sql``) {
+  private selectBatches(where: postgres.PendingQuery<Row[]>, tail: postgres.PendingQuery<Row[]> = this.sql``, edits = true) {
     return this.sql<Row[]>`
       select b.*,
-        coalesce((select json_agg(e order by e.seq) from batch_edits e where e.batch_id = b.id), '[]'::json) as edits_json,
+        ${edits ? this.sql`coalesce((select json_agg(e order by e.seq) from batch_edits e where e.batch_id = b.id), '[]'::json)` : this.sql`'[]'::json`} as edits_json,
         (select row_to_json(a) from approvals a where a.batch_id = b.id) as approval_json
       from batches b where ${where} ${tail}`;
   }
@@ -143,8 +143,8 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
     return rows.length ? this.toBatch(rows[0]) : null;
   }
 
-  async listBatches(orgId: string): Promise<Batch[]> {
-    const rows = await this.selectBatches(this.sql`b.org_id = ${orgId}::uuid`, this.sql`order by b.created_at desc`);
+  async listBatches(orgId: string, options: { edits?: boolean } = {}): Promise<Batch[]> {
+    const rows = await this.selectBatches(this.sql`b.org_id = ${orgId}::uuid`, this.sql`order by b.created_at desc`, options.edits !== false);
     return rows.map((r) => this.toBatch(r));
   }
 

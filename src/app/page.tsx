@@ -5,7 +5,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { ApiError, api, postForm, postJson } from "@/components/api";
 import { SignInPrompt } from "@/components/assistant";
 import { UPLOAD_HREF, integrateHref, openingDocument, documentHref, type ListedDocument } from "@/components/opening";
-import { withDemoPass } from "@/components/demo-pass";
+import { prepareDemoPass, withDemoPass } from "@/components/demo-pass";
 import { UploadPanel, type DocumentStatus, type UploadDeps } from "@/components/upload";
 
 /** Upload Doc [Figma 442:2 shell]. The tracked document id stays in ?doc= so a reload keeps showing its status. */
@@ -23,6 +23,7 @@ function UploadPage() {
       status: (id) => api<DocumentStatus>(`/api/batches/${encodeURIComponent(id)}`),
       read: (id, opts = {}) => withDemoPass(() => postJson(`/api/batches/${encodeURIComponent(id)}/extract`, opts.allowPaid ? { allowPaid: true } : {})),
       manual: (id) => postJson(`/api/batches/${encodeURIComponent(id)}/manual`, {}),
+      prepare: () => void prepareDemoPass(),
     }),
     [],
   );

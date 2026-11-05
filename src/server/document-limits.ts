@@ -1,5 +1,5 @@
 import { inflateSync } from "node:zlib";
-import { PDFDict, PDFDocument, PDFName, PDFRawStream } from "pdf-lib";
+import type { PDFDict, PDFDocument, PDFRawStream } from "pdf-lib";
 import type { AllowedMimeType } from "@/domain/types";
 
 /**
@@ -17,13 +17,10 @@ export interface DocumentLimits {
 
 export type DocumentRefusal = { reason: "pdf_size" | "pdf_pages" | "pdf_content" | "pdf_unreadable" | "image_pixels" | "image_unreadable"; message: string };
 
-const FILTER = PDFName.of("Filter");
-const SUBTYPE = PDFName.of("Subtype");
-const IMAGE = PDFName.of("Image");
-const FONT_KEYS = ["Length1", "Length2", "Length3"].map((k) => PDFName.of(k));
-
 /** Decoded size of one content stream, stopping at `room`. Inflating is capped, so a decompression bomb cannot run. */
-function decodedSize(stream: PDFRawStream, room: number): number {
+function decodedSize(lib: typeof import("pdf-lib"), stream: PDFRawStream, room: number): number {
+  const { PDFName } = lib;
+  const FILTER = PDFName.of("Filter");
   const filter = stream.dict.lookup(FILTER);
   const raw = stream.contents;
   if (filter === undefined) return raw.length;
@@ -41,6 +38,9 @@ function decodedSize(stream: PDFRawStream, room: number): number {
 async function inspectPdf(bytes: Uint8Array, limits: DocumentLimits): Promise<DocumentRefusal | null> {
   const mb = (n: number) => `${Math.round((n / (1024 * 1024)) * 10) / 10} MB`;
   if (bytes.length > limits.maxPdfBytes) return { reason: "pdf_size", message: `This PDF is larger than the ${mb(limits.maxPdfBytes)} allowed for automatic reading, so it was not read.` };
+  // Loaded here: only a PDF about to be read needs this library, and every request would otherwise load it (D-087).
+  const lib = await import("pdf-lib");
+  const { PDFDocument, PDFName, PDFRawStream: RawStream } = lib;
   let pdf: PDFDocument;
   let treePages: number;
   try {
@@ -53,12 +53,15 @@ async function inspectPdf(bytes: Uint8Array, limits: DocumentLimits): Promise<Do
   const markers = Buffer.from(bytes).toString("latin1").match(/\/Type\s*\/Page(?![a-zA-Z])/g)?.length ?? 0;
   const pages = Math.max(treePages, markers);
   if (pages > limits.maxPdfPages) return { reason: "pdf_pages", message: `This PDF has ${pages} pages, more than the ${limits.maxPdfPages} allowed for automatic reading, so it was not read. Upload the pages you need.` };
+  const SUBTYPE = PDFName.of("Subtype");
+  const IMAGE = PDFName.of("Image");
+  const FONT_KEYS = ["Length1", "Length2", "Length3"].map((k) => PDFName.of(k));
   let content = 0;
   for (const [, object] of pdf.context.enumerateIndirectObjects()) {
-    if (!(object instanceof PDFRawStream)) continue;
+    if (!(object instanceof RawStream)) continue;
     const dict: PDFDict = object.dict;
     if (dict.lookup(SUBTYPE) === IMAGE || FONT_KEYS.some((k) => dict.has(k))) continue;
-    content += decodedSize(object, limits.maxPdfContentBytes - content);
+    content += decodedSize(lib, object, limits.maxPdfContentBytes - content);
     if (content > limits.maxPdfContentBytes) return { reason: "pdf_content", message: "This PDF holds too much text for automatic reading, so it was not read. Upload just the pages you need." };
   }
   return null;

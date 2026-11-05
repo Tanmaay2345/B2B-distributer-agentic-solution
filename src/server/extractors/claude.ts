@@ -1,5 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
+import type Anthropic from "@anthropic-ai/sdk";
 import { ExtractionOutputSchema, type ExtractionOutput } from "@/domain/extraction";
 import { ExtractionError, type Extractor, type ExtractorInput } from "../ports";
 import { EXTRACTION_SYSTEM_PROMPT as SYSTEM_PROMPT, EXTRACTION_USER_PROMPT } from "./prompt";
@@ -23,9 +22,12 @@ export class ClaudeExtractor implements Extractor {
         : { type: "image", source: { type: "base64", media_type: mimeType, data } };
 
     await beforeRequest?.(1);
+    // Loaded here: most requests never read a document, and they should not pay for this library (D-087).
+    const { default: Sdk } = await import("@anthropic-ai/sdk");
+    const { betaZodOutputFormat } = await import("@anthropic-ai/sdk/helpers/beta/zod");
     let response;
     try {
-      this.client ??= new Anthropic();
+      this.client ??= new Sdk();
       response = await this.client.beta.messages.parse({
         model: MODEL,
         max_tokens: 16000,
@@ -41,15 +43,15 @@ export class ClaudeExtractor implements Extractor {
         ],
       });
     } catch (error) {
-      if (error instanceof Anthropic.AuthenticationError) {
+      if (error instanceof Sdk.AuthenticationError) {
         throw new ExtractionError("The extraction service rejected our credentials. Check the Anthropic API key configuration.");
-      } else if (error instanceof Anthropic.RateLimitError) {
+      } else if (error instanceof Sdk.RateLimitError) {
         throw new ExtractionError("The extraction service is busy (rate limited). Please retry in a minute.");
-      } else if (error instanceof Anthropic.BadRequestError) {
+      } else if (error instanceof Sdk.BadRequestError) {
         throw new ExtractionError(`The extraction service could not process this file: ${error.message}`);
-      } else if (error instanceof Anthropic.APIError) {
+      } else if (error instanceof Sdk.APIError) {
         throw new ExtractionError(`The extraction service failed (${error.status ?? "network"}). Please retry.`);
-      } else if (error instanceof Anthropic.AnthropicError) {
+      } else if (error instanceof Sdk.AnthropicError) {
         // e.g. no credentials configured: the client cannot be constructed.
         throw new ExtractionError(`Extraction is not configured: ${error.message}`);
       }

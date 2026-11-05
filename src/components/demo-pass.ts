@@ -21,11 +21,29 @@ export async function solveChallenge(challenge: string, difficulty: number): Pro
   }
 }
 
+let preparing: Promise<void> | null = null;
+
+/**
+ * Gets a pass ahead of time, as soon as a document is chosen (D-087), so the Upload click does not wait for it. For
+ * anyone who is not a demo visitor, or already holds a pass, this asks once and does nothing. It never reads or sends a
+ * document, and never fails an action: if it does not work, `withDemoPass` gets the pass when it is needed.
+ */
+export function prepareDemoPass(): Promise<void> {
+  preparing ??= (async () => {
+    const { challenge, difficulty, hasPass } = await api<{ challenge: string; difficulty: number; hasPass: boolean }>("/api/demo/pass");
+    if (!hasPass) await postJson("/api/demo/pass", { challenge, solution: await solveChallenge(challenge, difficulty) });
+  })()
+    .catch(() => undefined)
+    .finally(() => (preparing = null));
+  return preparing;
+}
+
 /**
  * Runs an action that may need a demo pass (D-085). Only a demo visitor without a valid pass is refused, so everyone
  * else never does this work; the browser then gets a pass by itself and tries once more. Nothing is typed.
  */
 export async function withDemoPass<T>(action: () => Promise<T>): Promise<T> {
+  await preparing; // one being prepared right now is about to be there
   try {
     return await action();
   } catch (e) {

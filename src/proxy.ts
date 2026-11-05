@@ -32,7 +32,15 @@ export async function proxy(request: NextRequest) {
   return response;
 }
 
+/**
+ * Only a browser holding a Supabase session has anything to refresh (D-087): running this for everyone sent every
+ * signed-out page view to the server's region. The cookie name carries the public project ref (must match
+ * NEXT_PUBLIC_SUPABASE_URL; Next.js needs it literal here) and may be split in parts.
+ */
 export const config = {
   // Pages only: not /api, not Next.js assets, not files in /public.
-  matcher: ["/((?!api/|_next/|figma/|favicon\\.ico).*)"],
+  matcher: [
+    { source: "/((?!api/|_next/|figma/|favicon\\.ico).*)", has: [{ type: "cookie", key: "sb-bfzpkeodgqlqelrsvdoi-auth-token" }] },
+    { source: "/((?!api/|_next/|figma/|favicon\\.ico).*)", has: [{ type: "cookie", key: "sb-bfzpkeodgqlqelrsvdoi-auth-token.0" }] },
+  ],
 };

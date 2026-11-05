@@ -11,7 +11,22 @@ export class ApiError extends Error {
 /** Longest wait for an answer; the slowest call is re-reading a document with a real AI reader. */
 export const REQUEST_TIMEOUT_MS = 120_000;
 
-export async function api<T>(path: string, init?: RequestInit, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+/**
+ * Identical reads running at the same moment share one request. Nothing is kept once it answers, so business data is
+ * never served from a cache: every screen always shows what the server said just now (D-087).
+ */
+const reading = new Map<string, Promise<unknown>>();
+
+export function api<T>(path: string, init?: RequestInit, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+  if (init) return request<T>(path, init, timeoutMs);
+  const running = reading.get(path) as Promise<T> | undefined;
+  if (running) return running;
+  const started = request<T>(path, init, timeoutMs).finally(() => reading.delete(path));
+  reading.set(path, started);
+  return started;
+}
+
+async function request<T>(path: string, init: RequestInit | undefined, timeoutMs: number): Promise<T> {
   let res: Response;
   try {
     res = await fetch(path, { cache: "no-store", signal: AbortSignal.timeout(timeoutMs), ...init });

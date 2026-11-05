@@ -78,11 +78,16 @@ export function fail(code: string, message: string, status: number, extra: Recor
 
 /** Runs a handler and maps domain/service errors; unexpected errors become a generic 500 with no internals. */
 export async function handle(fn: () => Promise<unknown>): Promise<NextResponse> {
+  const started = performance.now();
+  let response: NextResponse;
   try {
-    return ok(await fn());
+    response = ok(await fn());
   } catch (error) {
-    return errorResponse(error);
+    response = errorResponse(error);
   }
+  // How long the server itself took, visible in the browser's network panel: tells a slow server from a slow network.
+  response.headers.set("Server-Timing", `app;dur=${Math.round(performance.now() - started)}`);
+  return response;
 }
 
 export function errorResponse(error: unknown): NextResponse {

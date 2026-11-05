@@ -1,5 +1,4 @@
 import "server-only";
-import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { ActionSchema, EDITABLE_LINE_FIELDS } from "@/domain/actions";
 import { validGeminiModel, type GeminiClient } from "../extractors/gemini";
@@ -101,6 +100,7 @@ export class GeminiCommandInterpreter implements CommandInterpreter {
   async interpret(text: string, context: InterpretContext): Promise<Interpretation> {
     if (!this.apiKey && !this.client) throw new InterpreterError("Command interpretation is not configured: GEMINI_API_KEY is not set on the server.");
     // geminiFetch keeps the cancel signal attached (see extractors/gemini-fetch.ts); SDK retries are off.
+    const { GoogleGenAI } = await import("@google/genai");
     this.client ??= new GoogleGenAI({ apiKey: this.apiKey, httpOptions: { fetch: geminiFetch, ...(this.baseUrl ? { baseUrl: this.baseUrl } : {}) } }) as unknown as GeminiClient;
     const client = this.client;
     const controller = new AbortController();
