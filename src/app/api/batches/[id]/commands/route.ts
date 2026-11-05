@@ -6,6 +6,8 @@ const Body = z
   .object({
     text: z.string().trim().min(1).max(500).optional(),
     transcriptionId: z.string().min(1).max(80).optional(),
+    // A command spoken with pauses, recorded in parts (D-081): its transcriptions in order.
+    transcriptionIds: z.array(z.string().min(1).max(80)).min(1).max(8).optional(),
     requestId: z.string().min(8).max(80).optional(),
     context: z
       .object({
@@ -32,7 +34,7 @@ const Body = z
     directApply: z.boolean().optional(),
   })
   .strict()
-  .refine((b) => Boolean(b.text) !== Boolean(b.transcriptionId), { message: "Send exactly one of text or transcriptionId." });
+  .refine((b) => [b.text, b.transcriptionId, b.transcriptionIds].filter(Boolean).length === 1, { message: "Send exactly one of text, transcriptionId or transcriptionIds." });
 
 /**
  * Interpret a typed or transcribed instruction. Applies nothing, except with `directApply` (voice-first screen, D-079):

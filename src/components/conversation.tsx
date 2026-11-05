@@ -29,6 +29,7 @@ import {
   type Lang,
   type VoiceState,
 } from "./conversation-text";
+import { ENDPOINT_DEFAULTS, Endpointer, type EndpointConfig, type EndpointStatus } from "./endpointer";
 import { MAX_RECORDING_MS, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
 
@@ -68,11 +69,6 @@ type Waiting = Extract<ActionOutcome, { status: "proposal_created" }> | Extract<
 const errorText = (e: ApiError) => [e.message, recoveryHint(e.code)].filter(Boolean).join(" ");
 /** Failures worth sending the same recording or transcription again for; anything else asks the employee to speak again. */
 const TRANSIENT = new Set(["NETWORK", "SPEECH_FAILED", "RATE_LIMITED", "INTERNAL", "SERVICE_UNAVAILABLE"]);
-/** Simple end-of-speech detection on the input loudness (RMS): speech above SPEECH, then QUIET_MS below QUIET stops. */
-const SPEECH = 0.03;
-const QUIET = 0.012;
-const QUIET_MS = 1500;
-const NOTHING_HEARD_MS = 8000;
 const WAVE_BARS = 28;
 /** The shared microphone messages offer typing instead, which this screen does not have. */
 const noTyping = (message: string) => message.replace(/,? or type the command instead/i, "").replace(/\s*Type the command instead\./i, "");
@@ -116,14 +112,16 @@ export function ConversationPanel({
   onLangChange,
   voiceEnabled = true,
   autoListen = false,
+  endpoint,
 }: {
   review: ReviewState;
   issues: Issue[];
   disabled: boolean;
   /** A recording → POST /api/voice/transcriptions (refused when speech is off). */
-  transcribe: (audio: Uint8Array, requestId?: string) => Promise<Transcription>;
+  /** `prefix`: the words of earlier parts of the same command; the answer says whether all of it is complete (D-081). */
+  transcribe: (audio: Uint8Array, requestId?: string, prefix?: string) => Promise<Transcription & { complete?: boolean | null }>;
   /** A transcription → POST /api/batches/:id/commands { transcriptionId }. */
-  interpret: (transcriptionId: string, requestId?: string, extra?: { carry?: Carry }) => Promise<ActionOutcome>;
+  interpret: (transcriptionId: string | string[], requestId?: string, extra?: { carry?: Carry }) => Promise<ActionOutcome>;
   /** A command without a recording (D-079): a number chosen on screen, or "undo"; same server path, applied when clear. */
   command?: (text: string, extra?: { carry?: Carry; chosenValue?: string }) => Promise<ActionOutcome>;
   /** Confirms or rejects on the server; resolves with the proposal actually applied (a corrected number). */
@@ -150,6 +148,8 @@ export function ConversationPanel({
   voiceEnabled?: boolean;
   /** Start listening as soon as the screen opens (the browser asks for the microphone first). */
   autoListen?: boolean;
+  /** End-of-speech thresholds (D-080); the defaults keep natural pauses of 2–5 s open. */
+  endpoint?: Partial<EndpointConfig>;
 }) {
   const [lang, setLangState] = useState<Lang>(() => initialLang ?? (saved(LANG_KEY) === "english" ? "english" : "hinglish"));
   useEffect(() => onLangChange?.(lang), [lang, onLangChange]);
@@ -181,7 +181,19 @@ export function ConversationPanel({
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
   const recorder = useRef<Recorder | null>(null);
-  const vad = useRef({ started: 0, spoke: false, quietSince: null as number | null });
+  /** Decides when a spoken command has ended (D-080): one per recording. */
+  const endpointer = useRef<Endpointer | null>(null);
+  /** The parts of the current command already transcribed, in order (D-081). */
+  const pieces = useRef<{ id: string; text: string }[]>([]);
+  /** A part being transcribed and checked; at most one at a time. */
+  const inflight = useRef<Promise<boolean> | null>(null);
+  /** Which recording a part belongs to: a discarded or failed recording's late parts are dropped. */
+  const listenGen = useRef(0);
+  /** The words so far are a complete command: finish once the quiet after the last word is long enough (D-081). */
+  const finishWhenQuiet = useRef(false);
+  /** While listening: a part is being checked, or the check said the sentence goes on. */
+  const [checking, setChecking] = useState<"checking" | "go_on" | null>(null);
+  const [listen, setListen] = useState<EndpointStatus | null>(null);
   const reviewRef = useRef(review);
   reviewRef.current = review;
   /** Replies are read one after another, never over each other; a new generation drops what is still queued. */
@@ -388,21 +400,31 @@ export function ConversationPanel({
     setHeard(null);
     setReply(null);
     setLevels([]);
-    vad.current = { started: Date.now(), spoke: false, quietSince: null };
+    setListen(null);
+    setChecking(null);
+    pieces.current = [];
+    listenGen.current++;
+    finishWhenQuiet.current = false;
+    const ep = new Endpointer(endpoint);
+    endpointer.current = ep;
     try {
-      recorder.current = await startRecording(() => void stopRef.current(), (level) => {
-        setLevels((l) => [...l.slice(1 - WAVE_BARS), level]);
-        const v = vad.current;
-        const now = Date.now();
-        if (level > SPEECH) {
-          v.spoke = true;
-          v.quietSince = null;
-        } else if (v.spoke && level < QUIET) {
-          v.quietSince ??= now;
-          if (now - v.quietSince > QUIET_MS) void stopRef.current();
-        }
-        if (!v.spoke && now - v.started > NOTHING_HEARD_MS) void stopRef.current();
-      });
+      recorder.current = await startRecording(
+        () => void stopRef.current(),
+        (level, atMs) => {
+          setLevels((l) => [...l.slice(1 - WAVE_BARS), level]);
+          const st = ep.push(level, atMs);
+          setListen(st);
+          // A safeguard or the long pause (D-080) ends listening; a short quiet only sends the words so far to be
+          // checked, while listening goes on (D-081).
+          if (st.decision) void stopRef.current();
+          else if (finishWhenQuiet.current) {
+            // Complete — but the person went on: keep listening; quiet long enough: done.
+            if (ep.speechSinceCut) finishWhenQuiet.current = false;
+            else if (st.pauseMs >= ep.config.confirmQuietMs) void stopRef.current();
+          } else if (st.segmentReady && !inflight.current) void sendPartRef.current();
+        },
+        () => void interruptedRef.current(),
+      );
       setPhase("listening");
     } catch (e) {
       tell({ text: say_.micFailed(noTyping(startFailureMessage(e))), tone: "error", detail: say_.micHelp });
@@ -414,53 +436,169 @@ export function ConversationPanel({
   function discard() {
     recorder.current?.cancel();
     recorder.current = null;
+    endpointer.current = null;
+    pieces.current = [];
+    listenGen.current++;
+    setChecking(null);
     setLevels([]);
     setPhase("ready");
     tell({ text: say_.discarded });
   }
 
+  /**
+   * The person went quiet for a moment (D-081): the words not yet sent are sent — once — to be transcribed and checked,
+   * while the microphone stays open. If, with the earlier parts, they make a complete command and the person has not
+   * gone on, listening ends and the command is interpreted at once. Otherwise listening simply continues: an
+   * unfinished sentence is never interpreted.
+   */
+  function sendPart() {
+    const rec = recorder.current;
+    const ep = endpointer.current;
+    if (!rec?.snapshot || !ep || inflight.current) return;
+    const cut = ep.cutSegment();
+    if (!cut) return;
+    setChecking("checking");
+    const gen = listenGen.current;
+    const job = (async (): Promise<boolean> => {
+      let audio: Uint8Array;
+      try {
+        audio = await rec.snapshot!(cut);
+      } catch {
+        return false; // too short to be words: nothing sent, listening goes on
+      }
+      const prefix = pieces.current.map((x) => x.text).join(" ");
+      let t: Transcription & { complete?: boolean | null };
+      try {
+        t = await transcribe(audio, newRequestId(), prefix || undefined);
+      } catch (e) {
+        if (gen !== listenGen.current) return false;
+        abandonListening();
+        failed(e, () => void startListening());
+        return false;
+      }
+      if (gen !== listenGen.current) return false; // that recording was discarded
+      const words = t.transcript?.trim();
+      if (words) pieces.current.push({ id: t.id, text: words });
+      setHeard(pieces.current.map((x) => x.text).join(" ") || null);
+      if (recorder.current !== rec) return false; // stopped meanwhile: the stop sends what is left, with this part
+      // Complete, and the person has not started speaking again: done listening.
+      if (t.complete !== false && words && !ep.speechSinceCut) return true;
+      setChecking(t.complete === false ? "go_on" : null);
+      return false;
+    })();
+    inflight.current = job;
+    void job.then((done) => {
+      inflight.current = null;
+      // Complete: finish now if the quiet after the last word is already long enough, else at the next reading that is.
+      if (done && ep.current().pauseMs >= ep.config.confirmQuietMs) void stopRef.current();
+      else if (done) finishWhenQuiet.current = true;
+      // The person went on while this part was checked and has paused again: check the next part now.
+      else if (recorder.current === rec && endpointer.current === ep && ep.current().segmentReady) sendPartRef.current();
+    });
+  }
+  const sendPartRef = useRef(sendPart);
+  sendPartRef.current = sendPart;
+
+  function abandonListening() {
+    recorder.current?.cancel();
+    recorder.current = null;
+    endpointer.current = null;
+    pieces.current = [];
+    listenGen.current++;
+    setChecking(null);
+    setLevels([]);
+    setListen(null);
+  }
+
+  /**
+   * Ends listening and sends what is left — once (the recorder is taken first, so the end-of-speech decision, the Stop
+   * button and the time limit cannot send twice). Parts already sent are not sent again; the command is interpreted
+   * once, from all its parts. If nobody spoke, nothing is sent at all (D-080, D-081).
+   */
   async function stopListening() {
     const rec = recorder.current;
     if (!rec) return;
     recorder.current = null;
+    const ep = endpointer.current;
+    endpointer.current = null;
     setLevels([]);
+    setListen(null);
+    setChecking(null);
     setPhase("transcribing");
-    let audio: Uint8Array;
-    try {
-      audio = await rec.stop();
-    } catch (e) {
-      // Too short or silent: nothing was sent.
-      tell({ text: say_.error(noTyping((e as Error).message)), tone: "error" });
-      setRetry(() => () => void startListening());
-      setPhase("error");
+    if (inflight.current) await inflight.current; // a part being checked is part of this command
+    const rest = ep?.remainingParts() ?? null;
+    if (!rest && pieces.current.length === 0 && ep?.decision === "no_speech") {
+      rec.cancel();
+      tell({ text: say_.heardNothingSilent, tone: "warn" });
+      setPhase("notice");
       return;
     }
-    await sendRecording(audio, newRequestId());
+    if (rest || pieces.current.length === 0) {
+      let audio: Uint8Array;
+      try {
+        // Pressing Stop before any speech was detected sends the whole recording: the person may speak softly.
+        audio = await rec.stop(rest ?? undefined);
+      } catch (e) {
+        if (pieces.current.length === 0) {
+          // Too short or silent: nothing was sent.
+          tell({ text: say_.error(noTyping((e as Error).message)), tone: "error" });
+          setRetry(() => () => void startListening());
+          setPhase("error");
+          return;
+        }
+        await understandAll();
+        return;
+      }
+      await sendRecording(audio, newRequestId());
+      return;
+    }
+    rec.cancel(); // everything said was already sent
+    await understandAll();
   }
   const stopRef = useRef(stopListening);
   stopRef.current = stopListening;
 
-  /** The same requestId on a retry: the server replays the first answer instead of transcribing again. */
+  /** The microphone stopped delivering audio mid-sentence: nothing is sent; the person can try again. */
+  function interrupted() {
+    if (!recorder.current) return;
+    abandonListening();
+    tell({ text: say_.micInterrupted, tone: "error", detail: say_.micHelp });
+    setRetry(() => () => void startListening());
+    setPhase("error");
+  }
+  const interruptedRef = useRef(interrupted);
+  interruptedRef.current = interrupted;
+
+  /** The last part of a command. The same requestId on a retry: the server replays the first answer instead of transcribing again. */
   async function sendRecording(audio: Uint8Array, requestId: string) {
     setPhase("transcribing");
     let transcription: Transcription;
     try {
-      transcription = await transcribe(audio, requestId);
+      transcription = await transcribe(audio, requestId, pieces.current.map((x) => x.text).join(" ") || undefined);
     } catch (e) {
       failed(e, () => void sendRecording(audio, requestId));
       return;
     }
     const words = transcription.transcript?.trim();
-    if (!words) {
+    if (words) pieces.current.push({ id: transcription.id, text: words });
+    await understandAll();
+  }
+
+  /** Interprets the whole command — all its parts, as one sentence — exactly once. */
+  async function understandAll() {
+    const all = pieces.current;
+    pieces.current = [];
+    if (all.length === 0) {
       tell({ text: say_.heardNothing, tone: "warn" });
       setPhase("notice");
       return;
     }
-    setHeard(words);
-    await understand(transcription.id, newRequestId());
+    setHeard(all.map((x) => x.text).join(" "));
+    const ids = all.map((x) => x.id);
+    await understand(ids.length === 1 ? ids[0] : ids, newRequestId());
   }
 
-  async function understand(transcriptionId: string, requestId: string) {
+  async function understand(transcriptionId: string | string[], requestId: string) {
     setPhase("thinking");
     try {
       respond(await interpret(transcriptionId, requestId, { carry: carry.current }));
@@ -468,6 +606,7 @@ export function ConversationPanel({
       failed(e, () => void understand(transcriptionId, requestId));
     }
   }
+
 
   async function onDecide(proposal: Proposal, confirm: boolean, confirmedValue?: string) {
     setPhase("applying");
@@ -561,7 +700,21 @@ export function ConversationPanel({
   const processing = phase === "transcribing" || phase === "thinking" || phase === "applying";
   const decisionOpen = phase === "confirming" || phase === "choosing";
   const micUsable = voiceEnabled && !disabled && !processing && !decisionOpen;
-  const title = !voiceEnabled ? words.notice : speaking && !listening && !processing ? words.speaking : words[phase];
+  // While listening: waiting for speech, hearing it, or a pause — a pause says it is still listening (D-080).
+  const paused = listening && listen?.state === "paused" && listen.pauseMs >= (endpoint?.pauseNoticeMs ?? ENDPOINT_DEFAULTS.pauseNoticeMs);
+  // A part is being checked and the person has not gone on: the screen moves to processing at once (D-081).
+  const checkingNow = listening && checking === "checking" && listen?.state !== "speaking";
+  const listenWords = !listening
+    ? null
+    : checkingNow
+      ? say_.checkingWords
+      : paused
+        ? say_.listenPaused
+        : listen?.state === "speaking" || listen?.state === "paused"
+          ? say_.listenSpeaking
+          : null;
+  const title = !voiceEnabled ? words.notice : speaking && !listening && !processing ? words.speaking : (listenWords ?? words[phase]);
+  const sendsIn = paused && listen?.endsInMs != null && listen.endsInMs <= 3500 ? Math.ceil(listen.endsInMs / 1000) : null;
   const canSpeak = Boolean(speak) || browserVoice;
   const level = levels.length ? levels[levels.length - 1] : 0;
   const crumbs = current && (decisionOpen || phase === "applying" || phase === "done") ? focusLabel(current, currentReview.current ?? review, lang) : [];
@@ -601,6 +754,11 @@ export function ConversationPanel({
       <p className="vf-title" role="status" aria-live="polite">
         {title}
         {listening && <span className="vf-time"> {seconds}s / {MAX_RECORDING_MS / 1000}s</span>}
+        {listening && (
+          <span className="vf-listen-note" aria-live="polite">
+            {checkingNow ? "" : checking === "go_on" && listen?.state !== "speaking" ? say_.goOn : paused ? (sendsIn !== null ? say_.sendingIn(sendsIn) : say_.takeYourTime) : listen?.heardSpeech ? "" : say_.speakNow}
+          </span>
+        )}
       </p>
 
       <div className="vf-stage">
@@ -615,7 +773,7 @@ export function ConversationPanel({
           >
             {phase === "done" ? (
               <svg className="vf-check" viewBox="0 0 52 52" aria-hidden="true"><path d="M14 27 l8 8 l16 -18" /></svg>
-            ) : processing ? (
+            ) : processing || checkingNow ? (
               <span className="vf-spinner" aria-hidden="true" />
             ) : (
               // eslint-disable-next-line @next/next/no-img-element
@@ -624,7 +782,7 @@ export function ConversationPanel({
           </button>
         </div>
         {listening && (
-          <div className="vf-wave" aria-hidden="true">
+          <div className={`vf-wave${paused ? " paused" : ""}`} aria-hidden="true">
             {Array.from({ length: WAVE_BARS }, (_, i) => {
               const v = levels[levels.length - WAVE_BARS + i] ?? 0;
               return <i key={i} style={{ height: `${Math.max(4, Math.min(48, v * 600))}px` }} />;

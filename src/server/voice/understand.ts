@@ -46,7 +46,7 @@ export type Understood =
 
 const GENERIC = new Set(["store", "stores", "general", "kirana", "shop", "mart", "the", "of", "and", "brothers", "traders", "provision", "provisions", "enterprises", "agency", "agencies"]);
 const STOP = new Set([
-  "mein", "me", "main", "vich", "wich", "ch", "ke", "ka", "ki", "ko", "nu", "se", "ton", "de", "da", "di", "the", "a", "an", "for", "to", "in", "at", "of", "from", "and", "aur", "jo", "hai", "hain",
+  "mein", "me", "main", "mine", "may", "vich", "wich", "ch", "ke", "ka", "ki", "ko", "nu", "se", "ton", "de", "da", "di", "the", "a", "an", "for", "to", "in", "at", "of", "from", "and", "aur", "jo", "hai", "hain",
   "yahan", "yaha", "wahan", "usko", "isko", "iska", "iski", "uska", "uski", "is", "us", "isme", "usme", "wala", "wali", "wale", "liye", "lai", "kar", "do", "karo", "kardo", "cardo", "card",
   "dena", "dijiye", "karna", "karni", "karne", "please", "bhai", "ji", "ab", "abhi", "toh", "to", "bhi", "na", "haan", "ok", "okay", "tak", "jagah", "wahi", "same", "this", "that", "it", "its",
 ]);
@@ -349,7 +349,7 @@ export function understandCommand(text: string, context: InterpretContext & { fo
 
   // update / add: a value is needed.
   const pick = pickValue(tokens, values, intent, productName ? context.products.find((x) => x.name === productName && (!retailerName || x.retailer === retailerName)) : undefined, field);
-  if ("ask" in pick) return { kind: "ask", missing: "which_number", reason: pick.ask, carry: outCarry, options: pick.options };
+  if ("ask" in pick) return pick.options.length ? { kind: "ask", missing: "which_number", reason: pick.ask, carry: outCarry, options: pick.options } : { kind: "ask", missing: "value", reason: pick.ask, carry: { ...outCarry, field: field ?? "quantity" } };
   const value = pick.value;
 
   if (intent === "add") {
@@ -435,6 +435,11 @@ function pickValue(
     const n = numbers[0];
     const next = tokens.slice(n.end, n.end + 3).join(" ");
     const prev = tokens.slice(Math.max(0, n.start - 2), n.start).join(" ");
+    // "chaalis se …" names what the line has NOW (from 40); the new value was not heard (live test 2026-11-05: Gnani
+    // dropped "battees" after "chaalis se"). Asked for — never applied as the new value.
+    if (/^(?:se|ton|from)\b/.test(next) || /\bfrom$/.test(prev)) {
+      return { ask: `I heard "from ${n.value}" but not the new value. What should it be?`, options: [] };
+    }
     // "5 aur badha do", "by 5", "5 se badha do": an amount; "badha ke 32 kar do", "badha kar 32", "32 tak": a target.
     const relative = /^(?:aur|or|more|extra|zyada)\b/.test(next) || /\bby$/.test(prev) || /^(?:se\s+)?(?:badha|ghata|kam|increase|decrease|reduce)/.test(next);
     const target = /\b(?:ke|kar|karke|to|tak)$/.test(prev) || /^(?:tak|kar|kardo|cardo|karo|karna|karni|kar\s+do)/.test(next);
@@ -479,7 +484,7 @@ function unmatchedPlace(tokens: string[], used: Set<number>, numbers: NumberMent
   const isNumber = (i: number) => numbers.some((n) => i >= n.start && i < n.end);
   for (let m = 1; m < tokens.length; m++) {
     const t = tokens[m];
-    const marker = /^(?:mein|me|main|vich|wich|ch|lai|se|ton|ko)$/.test(t) || (t === "yahan" && tokens[m - 1] === "ke") || (t === "liye" && tokens[m - 1] === "ke");
+    const marker = /^(?:mein|me|main|mine|may|vich|wich|ch|lai|se|ton|ko)$/.test(t) || (t === "yahan" && tokens[m - 1] === "ke") || (t === "liye" && tokens[m - 1] === "ke");
     if (!marker) continue;
     const end = t === "yahan" || t === "liye" ? m - 1 : m;
     const name: string[] = [];

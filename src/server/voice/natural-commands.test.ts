@@ -127,6 +127,25 @@ describe("natural commands: action, retailer, product, field and value from any 
     expect(understandCommand("New Bharat kirana vich attadi quantity das cardo", DOC)).toMatchObject({ kind: "action", action: { product: "Aashirvaad Atta 5kg", new_value: "10" }, certain: true });
   });
 
+  it("live 2026-11-05: 'mine' (Gnani's spelling of 'mein' after a pause) is read as 'mein'", async () => {
+    const r = await new RuleBasedInterpreter().interpret("Raju General Store. Mine Colgate ki quantity chalis kar do.", DOC);
+    expect(r).toMatchObject({ kind: "action", action: { action: "update_order_line", new_value: "40" } });
+    expect(JSON.stringify(r)).toMatch(/Raju General Store|raju general store/);
+  });
+
+  it("live 2026-11-05 (F3): a number said with 'se' is the old value — without the new one it is asked, never applied", async () => {
+    const r = await new RuleBasedInterpreter().interpret("Raju General Store mein Colgate ki quantity chaalis se. Bat is carni hai.", DOC);
+    expect(r).toMatchObject({ kind: "ask", missing: "value" });
+    expect(understandCommand("Colgate ki quantity 24 se", DOC)).toMatchObject({ kind: "ask", missing: "value" });
+    // With both numbers the new one is used, as before.
+    expect(understandCommand("Raju General Store mein Colgate ki quantity 24 se 32 kar do", DOC)).toMatchObject({ kind: "action", action: { new_value: "32" } });
+  });
+
+  it("live 2026-11-05 (F2): 'may' is Gnani's spelling of 'mein' — not part of the product name", async () => {
+    const r = await new RuleBasedInterpreter().interpret("Annapurna stores may Maggie. paanch packet add kar do.", DOC);
+    expect(r).toMatchObject({ kind: "action", action: { action: "add_order_line", retailer: "Annapurna Stores", product_name: "Maggie", quantity: "5", unit: "packet" } });
+  });
+
   it("Gnani's spellings of names are matched to the names on the document", () => {
     expect(understandCommand("Anapana stores mein surf excel chaar packet kar do", DOC)).toMatchObject({ action: { retailer: "Annapurna Stores", product: "Surf Excel 1kg", new_value: "4" }, certain: true });
     expect(understandCommand("New Bharat mein Aashirwad atta ki quantity panj kar do", DOC)).toMatchObject({ action: { retailer: "New Bharat Kirana", product: "Aashirvaad Atta 5kg", new_value: "5" } });
@@ -306,5 +325,62 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
     });
     const other = core.forActor({ userId: "bharat", orgId: "org-b" });
     await expect(other.interpretCommand(id, { text: "Raju General Store mein Colgate 32 kar do", directApply: true })).rejects.toBeInstanceOf(ServiceError);
+  });
+});
+
+describe("is the command complete yet? (D-081: send as soon as the person has finished)", () => {
+  it.each([
+    // The user's examples, cut where people pause to think, and finished.
+    ["Raju General Store mein", false],
+    ["Raju General Store mein Colgate ki quantity 32 kar do", true],
+    ["Annapurna Stores mein Maggi", false],
+    ["Annapurna Stores mein Maggi 5 packet add kar do", true],
+    ["Colgate ki quantity 24 se", false],
+    ["Colgate ki quantity 24 se 32 karni hai", true],
+    ["Raju General Store mein Colgate 32 kar do", true],
+    // More unfinished shapes: a field word, a possessive, "aur", a filler, a name without a verb or number.
+    ["Raju General Store mein Colgate ki quantity", false],
+    ["Raju General Store mein Colgate ki", false],
+    ["Raju General Store mein Colgate 32 kar do aur", false],
+    ["Raju General Store mein umm", false],
+    ["Raju ke yahan jo Colgate hai", false],
+    // Live 2026-11-05: Gnani heard the unfinished "… chaalis se" as "… chaalis hai" — no verb, not an instruction yet.
+    ["Raju General Store mein Colgate ki quantity chaalis hai", false],
+    ["Raju General Store mein Colgate 32", false],
+    // Finished: short commands, undo, questions, a place word after the verb, a number to choose.
+    ["pichla change undo kar do", true],
+    ["kya missing hai", true],
+    ["Dettol hata do Raju General Store se", true],
+    ["Raju General Store mein Colgate 30 kar do", true],
+    ["Colgate 32 chahiye Raju General Store ko", true],
+  ])("%j → complete: %s", async (text, complete) => {
+    const { a, id } = await setup();
+    expect(await a.commandComplete(id, text)).toBe(complete);
+  });
+
+  it("a command spoken in two parts is read as one sentence, applied once, and audited with the whole sentence", async () => {
+    const { a, id } = await setup();
+    const p1 = await a.transcribe({ audio: textAsWav("Raju General Store mein"), batchId: id });
+    const p2 = await a.transcribe({ audio: textAsWav("Colgate ki quantity 32 kar do"), batchId: id });
+    const o = await a.interpretCommand(id, { transcriptionIds: [p1.id, p2.id], requestId: "req-two-parts-01", directApply: true });
+    expect(o).toMatchObject({ status: "applied", proposal: { transcript: "Raju General Store mein Colgate ki quantity 32 kar do" } });
+    expect(await qty(a, id, "Colgate 100g")).toBe(32);
+    const again = await a.interpretCommand(id, { transcriptionIds: [p1.id, p2.id], requestId: "req-two-parts-01", directApply: true });
+    expect(again).toMatchObject({ status: "applied", replayed: true });
+    expect((await a.audit(id)).filter((e) => e.action === "set_row_field")).toHaveLength(1);
+  });
+
+  it("parts recorded by someone else cannot be used", async () => {
+    const { a, id } = await setup();
+    const p1 = await a.transcribe({ audio: textAsWav("Raju General Store mein"), batchId: id });
+    const core = new BatchService({
+      storage: new LocalDocumentStorage(path.join(dir, "docs")),
+      repo: new JsonFileRepository(path.join(dir, "db.json")),
+      extractor: new FixtureExtractor(SLIP),
+      speech: new MockSpeechToText({}, { echo: true }),
+      interpreter: new RuleBasedInterpreter(),
+    });
+    const colleague = core.forActor({ userId: "ravi", orgId: "org-a" });
+    await expect(colleague.interpretCommand(id, { transcriptionIds: [p1.id], directApply: true })).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 });

@@ -246,6 +246,8 @@ export interface AwaitingReview {
 export interface CommandInput {
   text?: string;
   transcriptionId?: string;
+  /** One spoken command recorded in parts (D-081): its transcriptions in order, read as one sentence. */
+  transcriptionIds?: string[];
   requestId?: string;
   /**
    * The line the employee has selected ("this product"); validated against the batch. `carry`: what the previous
@@ -310,6 +312,16 @@ function valueCheckOf(batch: Batch, ops: { op: string }[], via: ChangeVia, doubt
   return { field: op.field, value: op.value, before: current?.value === null || current?.value === undefined ? null : String(current.value), mustRetype };
 }
 const orgOf = (b: { orgId?: string }) => b.orgId ?? LEGACY_ORG_ID;
+
+/**
+ * A sentence that stops on a joining word is not finished (D-081). Always: "aur", a possessive ("Colgate ki"), a field
+ * word ("… ki quantity"), "24 se" (a number then "from"), English "to/for/of", or a filler ("umm"). A place word
+ * ("Raju store mein", "… ko", "… se") only when no verb was said yet — "Dettol hata do Raju store se" is finished.
+ */
+const DANGLING_ALWAYS = /(?:^|\s)(?:aur|ate|and|or|ka|ki|ke|di|da|quantity|qty|matra|maatra|rate|price|jagah|yaani|matlab|to|for|of|from|umm*|hmm+|uh+|um|aa+|err?|\d+ (?:se|ton|to|from))$/;
+const DANGLING_PLACE = /(?:^|\s)(?:mein|me|main|mine|vich|wich|ch|ko|nu|se|ton|in|at|wala|wali|wale|jo)$/;
+const SAID_VERB = /(?:^|\s)(?:kar|karo|kardo|cardo|card|karna|karni|karne|karde|kijiye|hata\w*|nikal\w*|kaat\w*|remove|delete|move|shift|transfer|add|jod\w*|daal\w*|bhej\w*|badha\w*|ghata\w*|undo|wapas|set|change|update|make|chahiye|dikha\w*|batao|bataiye|show)(?:\s|$)/;
+const danglingEnd = (words: string) => DANGLING_ALWAYS.test(words) || (DANGLING_PLACE.test(words) && !SAID_VERB.test(words));
 
 /** The number a spoken update or addition would set, if any. */
 function spokenValue(action: Action): string | null {
@@ -447,6 +459,7 @@ export class BatchService {
         return this.transcribe(actor, input);
       },
       interpretCommand: (batchId: string, input: CommandInput) => this.interpretCommand(actor, batchId, input),
+      commandComplete: (batchId: string, text: string) => this.commandComplete(actor, batchId, text),
       interpretWorkspaceCommand: (input: WorkspaceCommandInput) => this.interpretWorkspaceCommand(actor, input),
     };
   }
@@ -1151,18 +1164,24 @@ export class BatchService {
    * not applied (not understood, ambiguous, invalid, blocked) are audited.
    */
   /** The command's words: typed text, or a transcription recorded by this same user (D-037). */
-  private async commandText(actor: Actor, input: { text?: string; transcriptionId?: string }): Promise<{ text: string; via: ChangeVia; transcriptionId: string | null }> {
+  private async commandText(actor: Actor, input: { text?: string; transcriptionId?: string; transcriptionIds?: string[] }): Promise<{ text: string; via: ChangeVia; transcriptionId: string | null }> {
     let text = input.text?.trim() ?? "";
     let via: ChangeVia = "text_command";
     let transcriptionId: string | null = null;
-    if (input.transcriptionId) {
-      const t = await this.deps.repo.getTranscription(input.transcriptionId);
-      if (!t || t.orgId !== actor.orgId) throw new ServiceError("NOT_FOUND", "Transcription not found.");
-      // Only the person who recorded it can turn it into a change (D-037).
-      if (t.createdBy !== actor.userId) throw new ServiceError("FORBIDDEN", "Only the person who recorded this instruction can use it.");
-      text = t.transcript;
+    const ids = input.transcriptionIds?.length ? input.transcriptionIds : input.transcriptionId ? [input.transcriptionId] : [];
+    if (ids.length) {
+      const parts: string[] = [];
+      for (const id of ids) {
+        const t = await this.deps.repo.getTranscription(id);
+        if (!t || t.orgId !== actor.orgId) throw new ServiceError("NOT_FOUND", "Transcription not found.");
+        // Only the person who recorded it can turn it into a change (D-037).
+        if (t.createdBy !== actor.userId) throw new ServiceError("FORBIDDEN", "Only the person who recorded this instruction can use it.");
+        parts.push(t.transcript.trim());
+      }
+      // A command spoken with pauses arrives in parts (D-081): read as the one sentence it is.
+      text = parts.filter(Boolean).join(" ");
       via = "voice";
-      transcriptionId = t.id;
+      transcriptionId = ids[0];
     }
     if (!text) throw new ServiceError("VALIDATION_FAILED", "Provide a command text or a transcription.", { fieldErrors: { text: "Required" } });
     if (text.length > 500) throw new ServiceError("VALIDATION_FAILED", "The command is too long.", { fieldErrors: { text: "At most 500 characters" } });
@@ -1236,8 +1255,8 @@ export class BatchService {
     const batch = await this.requireBatch(actor, batchId);
     // A retried command returns the proposal it already produced (no second interpretation).
     const fp = fingerprint({
-      text: input.transcriptionId ? null : text,
-      transcriptionId,
+      text: input.transcriptionId || input.transcriptionIds?.length ? null : text,
+      transcriptionId: input.transcriptionIds && input.transcriptionIds.length > 1 ? input.transcriptionIds.join(",") : transcriptionId,
       focusedRowId: input.context?.focusedRowId ?? null,
       ...(input.context?.carry ? { carry: input.context.carry } : {}),
       ...(input.context?.chosenValue ? { chosenValue: input.context.chosenValue } : {}),
@@ -1396,6 +1415,43 @@ export class BatchService {
         }
       }
     }
+  }
+
+
+  /**
+   * Whether the words heard so far form a complete command (D-081), so the voice screen can send it as soon as the
+   * person stops — and keep listening when they only paused mid-sentence. Read-only: nothing is stored, audited or
+   * changed, and nothing is interpreted for real. Incomplete: a sentence that ends on a joining word ("… mein", "… se",
+   * "… ki quantity", "aur"), or one that names a change but leaves a part out (no number, product, retailer or unit),
+   * or that cannot be read yet. Complete: a full change, an undo, a question, navigation or an approval request.
+   */
+  async commandComplete(actor: Actor, batchId: string, text: string): Promise<boolean> {
+    const words = text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
+    if (!words) return false;
+    if (danglingEnd(words)) return false;
+    const interpreter = this.deps.interpreter;
+    const batch = await this.requireBatch(actor, batchId);
+    if (!interpreter || !batch.review) return true;
+    const review = batch.review;
+    let r: Interpretation;
+    try {
+      r = await interpreter.interpret(text, {
+        retailers: review.groups.map((g) => g.retailerName.value ?? g.retailerName.raw ?? "").filter(Boolean),
+        products: review.rows.map((row) => ({
+          name: row.productName.value ?? row.productName.raw ?? "",
+          retailer: review.groups.find((g) => g.id === row.groupId)?.retailerName.value ?? null,
+          quantity: row.quantity.value === null ? null : String(row.quantity.value),
+          unit: row.unit.value === null ? null : String(row.unit.value),
+        })),
+      });
+    } catch {
+      return true; // cannot tell: do not keep the person waiting; the real interpretation reports the problem
+    }
+    if (r.kind === "ask") return r.missing === "which_number" && SAID_VERB.test(words);
+    // A change needs its verb ("kar do", "karni hai", "chahiye", "hata do", "add" …): "Colgate ki quantity chaalis hai"
+    // is how Gnani heard the unfinished "… chaalis se" (live test 2026-11-05) — a statement, not yet an instruction.
+    if (r.kind === "action") return SAID_VERB.test(words);
+    return r.kind !== "unsupported";
   }
 
   /** Read-only answers built from the same validation the review screen shows. */

@@ -30,7 +30,8 @@ export type CodeMixed = { english?: string; action?: Record<string, unknown>; un
 
 // "lee" is how Gnani en-IN wrote Punjabi "lai" (ਲਈ) in the 2026-10-24 evaluation.
 const FOR = String.raw`(?:ke\s+liye|ke\s+liey|ke\s+lie|keliye|ke\s+waste|ke\s+vaaste|lai|layi|lyi|lee|vaaste|waaste)`;
-const IN = String.raw`(?:mein|me|main|vich|wich)`;
+// "mine", "may": how Gnani wrote "mein" after a pause (live tests 2026-11-05).
+const IN = String.raw`(?:mein|me|main|mine|may|vich|wich)`;
 // "cardo" / "card do": how Gnani wrote "kar do" (Prisma v3.0 / v2.5, 2026-11-04).
 const VERB = String.raw`(?:kar\s+do|kardo|cardo|card\s+do|kar\s+de|kar\s+dena|kar\s+dijiye|kar\s+deo|krdo|karo|kro|kar)`;
 const OF = String.raw`(?:de|da|di|ke|ka|ki)`;

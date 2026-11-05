@@ -108,21 +108,28 @@ type Outcome = ActionOutcome;
 const wav = new Uint8Array([1, 2, 3]);
 
 function setup(overrides: Partial<Parameters<typeof ConversationPanel>[0]> = {}) {
-  const mic = { level: undefined as ((l: number) => void) | undefined, autoStop: undefined as (() => void) | undefined, cancel: vi.fn() };
+  const mic = {
+    level: undefined as ((l: number, atMs: number) => void) | undefined,
+    autoStop: undefined as (() => void) | undefined,
+    interrupted: undefined as (() => void) | undefined,
+    cancel: vi.fn(),
+    stop: vi.fn(async (_parts?: { startMs: number; endMs: number }[]) => wav),
+  };
   const props = {
     review,
     issues: [] as Issue[],
     disabled: false,
     transcribe: vi.fn(async (_audio: Uint8Array, _requestId?: string) => ({ id: "t1", transcript: "Raju General Store mein Colgate ki quantity tees kar do" }) as Transcription),
-    interpret: vi.fn(async (_id: string, _requestId?: string): Promise<Outcome> => ({ status: "proposal_created", proposal: colgate30() })),
+    interpret: vi.fn(async (_id: string | string[], _requestId?: string, _extra?: object): Promise<Outcome> => ({ status: "proposal_created", proposal: colgate30() })),
     decide: vi.fn(async () => undefined as Proposal | void),
     resolveClarification: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal: colgate30() })),
     cancelClarification: vi.fn(async () => ({})),
     command: vi.fn(async (_text: string, _extra?: object): Promise<Outcome> => ({ status: "unsupported", reason: "x", transcript: null })),
-    startRecording: vi.fn(async (onAutoStop: () => void, onLevel?: (l: number) => void) => {
+    startRecording: vi.fn(async (onAutoStop: () => void, onLevel?: (l: number, atMs: number) => void, onInterrupted?: () => void) => {
       mic.autoStop = onAutoStop;
       mic.level = onLevel;
-      return { stop: async () => wav, cancel: mic.cancel };
+      mic.interrupted = onInterrupted;
+      return { stop: mic.stop, cancel: mic.cancel };
     }),
     onFocus: vi.fn(),
     onAttention: vi.fn(),
@@ -135,6 +142,19 @@ function setup(overrides: Partial<Parameters<typeof ConversationPanel>[0]> = {})
   return { ...props, mic };
 }
 const title = () => document.querySelector(".vf-title")!.textContent ?? "";
+const note = () => document.querySelector(".vf-listen-note")?.textContent ?? "";
+/** Background noise and speech loudness (RMS), fed as ~85 ms microphone readings on the recording's clock. */
+const NOISE = 0.004;
+const SPEECH = 0.08;
+function feeder(p: { mic: { level?: (l: number, atMs: number) => void } }) {
+  let t = 0;
+  return (level: number, ms: number) => {
+    for (let e = 0; e < ms; e += 85) {
+      t += 85;
+      act(() => p.mic.level?.(level, t));
+    }
+  };
+}
 /** Tap the microphone, then stop: the recording goes to the speech service and the command interpreter. */
 async function speakCommand(stopName = "Stop and send") {
   fireEvent.click(screen.getByRole("button", { name: /^(Speak|Boliye)$/ }));
@@ -162,7 +182,7 @@ describe("voice-first screen (D-078)", () => {
     const p = setup({ transcribe: vi.fn(() => new Promise<Transcription>((r) => (finish = r))) });
     fireEvent.click(screen.getByRole("button", { name: "Speak" }));
     await waitFor(() => expect(title()).toMatch(/^Listening…/));
-    act(() => p.mic.level!(0.05));
+    act(() => p.mic.level!(0.05, 85));
     const bars = document.querySelectorAll(".vf-wave i");
     expect(bars.length).toBe(28);
     expect((bars[bars.length - 1] as HTMLElement).style.height).toBe("30px");
@@ -193,18 +213,16 @@ describe("voice-first screen (D-078)", () => {
     expect(screen.queryByRole("button", { name: "Apply change" })).toBeNull();
   });
 
-  it("stops by itself after the speaker goes quiet", async () => {
-    let now = 1_000;
-    vi.spyOn(Date, "now").mockImplementation(() => now);
+  it("stops by itself only after the speaker has finished (a long quiet), not at a short pause", async () => {
     const p = setup();
     fireEvent.click(screen.getByRole("button", { name: "Speak" }));
     await waitFor(() => expect(title()).toMatch(/^Listening…/));
-    act(() => p.mic.level!(0.1)); // speech
-    now += 200;
-    act(() => p.mic.level!(0.002)); // quiet starts
+    const feed = feeder(p);
+    feed(NOISE, 300);
+    feed(SPEECH, 1500);
+    feed(NOISE, 3000);
     expect(p.transcribe).not.toHaveBeenCalled();
-    now += 1600;
-    act(() => p.mic.level!(0.002));
+    feed(NOISE, 3200);
     await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
   });
 
@@ -271,7 +289,7 @@ describe("voice-first screen (D-078)", () => {
 
   it("a network failure while understanding: Try again re-sends the transcription only (no second recording or transcription)", async () => {
     let fail = true;
-    const interpret = vi.fn(async (_id: string, _r?: string): Promise<Outcome> => {
+    const interpret = vi.fn(async (_id: string | string[], _r?: string): Promise<Outcome> => {
       if (fail) throw Object.assign(new Error("offline"), { code: "NETWORK", message: "Could not reach the server." });
       return { status: "proposal_created", proposal: colgate30() };
     });
@@ -509,6 +527,364 @@ describe("voice-first screen (D-078)", () => {
 });
 
 
+
+describe("pause-tolerant listening (D-080)", () => {
+  async function listen(overrides: Parameters<typeof setup>[0] = {}) {
+    const p = setup(overrides);
+    fireEvent.click(screen.getByRole("button", { name: /^(Speak|Boliye)$/ }));
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalled());
+    return { p, feed: feeder(p) };
+  }
+
+  it("a sentence without pauses is sent once, trimmed to the speech, after the speaker stops", async () => {
+    const { p, feed } = await listen();
+    feed(NOISE, 400);
+    feed(SPEECH, 2500);
+    feed(NOISE, 5900);
+    expect(p.transcribe).not.toHaveBeenCalled();
+    feed(NOISE, 300);
+    await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
+    const parts = p.mic.stop.mock.calls[0][0]!;
+    expect(parts).toHaveLength(1);
+    expect(parts[0].startMs).toBeGreaterThanOrEqual(0);
+    expect(parts[0].startMs).toBeLessThan(500);
+    expect(parts[0].endMs).toBeGreaterThan(2800);
+    expect(parts[0].endMs).toBeLessThan(3800); // the trailing quiet is not sent
+  });
+
+  it.each([
+    ["2-second pauses", 2000],
+    ["5-second pauses", 5000],
+  ])("%s between retailer, product and quantity do not end the command", async (_name, pause) => {
+    const { p, feed } = await listen();
+    feed(NOISE, 300);
+    feed(SPEECH, 1200); // "Raju General Store mein"
+    feed(NOISE, pause);
+    expect(p.transcribe).not.toHaveBeenCalled();
+    feed(SPEECH, 900); // "Colgate"
+    feed(NOISE, pause);
+    expect(p.transcribe).not.toHaveBeenCalled();
+    feed(SPEECH, 900); // "32 kar do"
+    feed(NOISE, 6200);
+    await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
+    expect(p.interpret).toHaveBeenCalledTimes(1);
+    // The whole sentence, in its three spoken parts; the long pauses are not sent (they garble recognition).
+    const parts = p.mic.stop.mock.calls[0][0]!;
+    expect(parts).toHaveLength(3);
+    const sent = parts.reduce((n, x) => n + (x.endMs - x.startMs), 0);
+    expect(sent).toBeGreaterThan(3000);
+    expect(sent).toBeLessThan(3000 + 2500); // speech plus short joins, whatever the pauses were
+  });
+
+  it("during a pause it says it is still listening, then when it will send; the meter changes colour", async () => {
+    const { feed } = await listen({ initialLang: undefined });
+    feed(NOISE, 300);
+    feed(SPEECH, 1000);
+    expect(title()).toMatch(/^Sun rahe hain…/);
+    feed(NOISE, 1800);
+    expect(title()).toMatch(/^Hum abhi bhi sun rahe hain…/);
+    expect(note()).toMatch(/^Aaram se boliye — ruk kar sochna theek hai/);
+    expect(document.querySelector(".vf-wave.paused")).toBeTruthy();
+    feed(NOISE, 2000);
+    expect(note()).toMatch(/^Aap ruk gaye hain — [1-3] second mein bhej denge/);
+    feed(SPEECH, 500); // they continue: back to listening, no countdown
+    expect(title()).toMatch(/^Sun rahe hain…/);
+    expect(note()).toBe("");
+  });
+
+  it("a slow speaker with short gaps inside words and a soft voice is one command", async () => {
+    const { p, feed } = await listen();
+    feed(NOISE, 300);
+    for (let i = 0; i < 12; i++) {
+      feed(0.03, 500);
+      feed(NOISE, 350);
+    }
+    expect(p.transcribe).not.toHaveBeenCalled();
+    feed(NOISE, 6200);
+    await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
+  });
+
+  it("steady background noise is learned: pauses at the noise level still end the command; speech above it is heard", async () => {
+    const { p, feed } = await listen();
+    feed(0.02, 400); // shop noise
+    feed(0.15, 1500);
+    feed(0.022, 3000); // pause, noise only
+    expect(p.transcribe).not.toHaveBeenCalled();
+    feed(0.15, 1000);
+    feed(0.021, 6200);
+    await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
+  });
+
+  it("nobody speaks: listening stops after the safeguard and NOTHING is sent", async () => {
+    const { p, feed } = await listen({ initialLang: undefined });
+    feed(NOISE, 12200);
+    await screen.findByText("Kuch sunai nahi diya, isliye kuch bhi bheja nahi gaya. Mic dabakar phir se boliye.");
+    expect(p.mic.cancel).toHaveBeenCalled();
+    expect(p.mic.stop).not.toHaveBeenCalled();
+    expect(p.transcribe).not.toHaveBeenCalled();
+  });
+
+  it("a click or cough is not a command", async () => {
+    const { p, feed } = await listen();
+    feed(NOISE, 300);
+    feed(0.2, 85); // one loud reading
+    feed(NOISE, 12000);
+    await waitFor(() => expect(p.mic.cancel).toHaveBeenCalled());
+    expect(p.transcribe).not.toHaveBeenCalled();
+  });
+
+  it("the microphone stopping mid-sentence sends nothing and offers to try again", async () => {
+    const { p, feed } = await listen({ initialLang: undefined });
+    feed(NOISE, 300);
+    feed(SPEECH, 1000);
+    act(() => p.mic.interrupted?.());
+    await screen.findByText("Microphone beech mein band ho gaya, isliye recording bheji nahi gayi. Phir se koshish kijiye.");
+    expect(p.transcribe).not.toHaveBeenCalled();
+    expect(p.mic.cancel).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Phir se koshish kijiye" }));
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+  });
+
+  it("Stop during a pause sends at once — and only once, even if the end-of-speech decision follows", async () => {
+    const { p, feed } = await listen();
+    feed(NOISE, 300);
+    feed(SPEECH, 1500);
+    feed(NOISE, 2000);
+    fireEvent.click(screen.getAllByRole("button", { name: "Stop and send" })[0]);
+    feed(NOISE, 7000); // late readings after stopping change nothing
+    act(() => p.mic.autoStop?.());
+    await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+    expect(p.mic.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("someone talking for the whole limit is stopped by the safeguard and sent once", async () => {
+    const { p, feed } = await listen({ endpoint: { maxRecordingMs: 10000 } });
+    feed(NOISE, 300);
+    feed(SPEECH, 10000);
+    await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
+  });
+
+  it("nothing is interpreted while the person is still speaking or pausing", async () => {
+    const { p, feed } = await listen();
+    feed(NOISE, 300);
+    for (let i = 0; i < 3; i++) {
+      feed(SPEECH, 800);
+      feed(NOISE, 4000);
+    }
+    expect(p.transcribe).not.toHaveBeenCalled();
+    expect(p.interpret).not.toHaveBeenCalled();
+    expect(p.decide).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("fast end of speech (D-081): sent as soon as the command is complete, never mid-sentence", () => {
+  /** A recorder that can hand over parts while recording (as the browser recorder does). */
+  async function listenWithParts(answers: { transcript: string; complete: boolean }[], overrides: Parameters<typeof setup>[0] = {}) {
+    const calls: { audioParts: unknown; prefix?: string }[] = [];
+    let n = 0;
+    const transcribe = vi.fn(async (_audio: Uint8Array, _r?: string, prefix?: string) => {
+      const a = answers[n++] ?? { transcript: "", complete: false };
+      calls.push({ audioParts: null, prefix });
+      return { id: `t${n}`, transcript: a.transcript, complete: a.complete } as Transcription & { complete: boolean };
+    });
+    const p = setup({ transcribe, ...overrides });
+    const snapshot = vi.fn(async (_parts: { startMs: number; endMs: number }[]) => wav);
+    (p.startRecording as ReturnType<typeof vi.fn>).mockImplementation(async (onAutoStop: () => void, onLevel?: (l: number, atMs: number) => void, onInterrupted?: () => void) => {
+      p.mic.autoStop = onAutoStop;
+      p.mic.level = onLevel;
+      p.mic.interrupted = onInterrupted;
+      return { stop: p.mic.stop, cancel: p.mic.cancel, snapshot };
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^(Speak|Boliye)$/ }));
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalled());
+    let t = 0;
+    const feed = (level: number, ms: number) => {
+      for (let e = 0; e < ms; e += 85) {
+        t += 85;
+        act(() => p.mic.level?.(level, t));
+      }
+    };
+    const settle = () => act(async () => {});
+    return { p, feed, snapshot, transcribe, calls, now: () => t, settle };
+  }
+
+  it("no pause: sent about 0.7–0.9 s after the last word (not 6 s), interpreted once", async () => {
+    const { p, feed, snapshot, transcribe, now, settle } = await listenWithParts([{ transcript: "Raju store mein Colgate 32 kar do", complete: true }]);
+    feed(NOISE, 300);
+    feed(SPEECH, 2500);
+    const lastWord = now();
+    let sentAt = -1;
+    for (let i = 0; i < 30 && sentAt < 0; i++) {
+      feed(NOISE, 85);
+      if (snapshot.mock.calls.length) sentAt = now();
+    }
+    expect(sentAt - lastWord).toBeGreaterThanOrEqual(700);
+    expect(sentAt - lastWord).toBeLessThanOrEqual(900);
+    await settle();
+    // Complete — but nothing is acted on before 1.2 s of quiet after the last word (someone may still go on).
+    expect(p.interpret).not.toHaveBeenCalled();
+    feed(NOISE, 500);
+    await settle();
+    expect(now() - lastWord).toBeLessThanOrEqual(1500);
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+    expect(p.interpret).toHaveBeenCalledWith("t1", expect.any(String), expect.anything());
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(p.mic.stop).not.toHaveBeenCalled(); // nothing left to send
+    expect(p.mic.cancel).toHaveBeenCalled();
+  });
+
+  it.each([
+    ["short (1 s)", 1000],
+    ["medium (2 s)", 2000],
+    ["long (4.5 s)", 4500],
+  ])("'Raju store mein… [%s pause] Colgate ki quantity 32 kar do': the first part is checked but not interpreted; the whole sentence is", async (_n, pause) => {
+    const { p, feed, snapshot, transcribe, calls, settle } = await listenWithParts([
+      { transcript: "Raju store mein", complete: false },
+      { transcript: "Colgate ki quantity 32 kar do", complete: true },
+    ], { initialLang: undefined });
+    feed(NOISE, 300);
+    feed(SPEECH, 1200);
+    feed(NOISE, pause);
+    await settle();
+    expect(p.interpret).not.toHaveBeenCalled();
+    if (pause >= 1000) expect(note()).toBe("Haan, aage boliye — hum sun rahe hain.");
+    feed(SPEECH, 1800);
+    feed(NOISE, 1000);
+    await settle();
+    feed(NOISE, 400);
+    await settle();
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+    expect(p.interpret).toHaveBeenCalledWith(["t1", "t2"], expect.any(String), expect.anything());
+    expect(transcribe).toHaveBeenCalledTimes(2);
+    expect(calls[1].prefix).toBe("Raju store mein");
+    // Each part was sent once, and the parts do not overlap.
+    const [a] = snapshot.mock.calls[0];
+    const [b] = snapshot.mock.calls[1];
+    expect(b[0].startMs).toBeGreaterThanOrEqual(a[a.length - 1].endMs); // contiguous at most: no audio sent twice
+  });
+
+  it("the person goes on while a part is being checked: nothing is interpreted until they finish", async () => {
+    let release!: (v: Transcription & { complete: boolean }) => void;
+    const transcribe = vi
+      .fn<(a: Uint8Array, r?: string, prefix?: string) => Promise<Transcription & { complete?: boolean | null }>>()
+      .mockImplementationOnce(() => new Promise((r) => (release = r)))
+      .mockResolvedValueOnce({ id: "t2", transcript: "32 karni hai", complete: true } as Transcription & { complete: boolean });
+    const { p, feed, snapshot, settle } = await listenWithParts([], { transcribe });
+    feed(NOISE, 300);
+    feed(SPEECH, 1500); // "Colgate ki quantity 24 se"
+    feed(NOISE, 900);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    feed(SPEECH, 1000); // goes on before the first part is back
+    await settle();
+    await waitFor(() => expect(transcribe).toHaveBeenCalledTimes(1));
+    await act(async () => release({ id: "t1", transcript: "Colgate ki quantity 24 se", complete: true } as Transcription & { complete: boolean }));
+    expect(p.interpret).not.toHaveBeenCalled();
+    feed(NOISE, 1000);
+    await settle();
+    feed(NOISE, 400);
+    await settle();
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledWith(["t1", "t2"], expect.any(String), expect.anything()));
+    expect(p.interpret).toHaveBeenCalledTimes(1);
+  });
+
+  it("live 2026-11-05 (F3): a part that looks complete is not acted on if the person goes on within 1.2 s", async () => {
+    const { p, feed, transcribe, settle } = await listenWithParts([
+      { transcript: "Colgate ki quantity chaalis kar do", complete: true }, // a mishearing that reads as complete
+      { transcript: "nahi battees kar do", complete: true },
+    ]);
+    feed(NOISE, 300);
+    feed(SPEECH, 1500);
+    feed(NOISE, 1100); // checked at ~0.7 s; the answer is back; quiet not yet 1.2 s
+    await settle();
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(p.interpret).not.toHaveBeenCalled();
+    feed(SPEECH, 1000); // they go on
+    feed(NOISE, 1400);
+    await settle();
+    feed(NOISE, 300);
+    await settle();
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+    expect(p.interpret).toHaveBeenCalledWith(["t1", "t2"], expect.any(String), expect.anything());
+  });
+
+  it("an unfinished sentence and then silence: after the long pause the parts are interpreted once (the server asks the missing part)", async () => {
+    const { p, feed, transcribe, settle } = await listenWithParts([{ transcript: "Raju store mein Colgate", complete: false }]);
+    feed(NOISE, 300);
+    feed(SPEECH, 1500);
+    feed(NOISE, 5000);
+    await settle();
+    expect(p.interpret).not.toHaveBeenCalled();
+    feed(NOISE, 1200);
+    await settle();
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+    expect(transcribe).toHaveBeenCalledTimes(1); // the silence was not sent again
+  });
+
+  it("Stop while a part is being checked: the rest is sent once and the command interpreted once", async () => {
+    const { p, feed, transcribe, settle } = await listenWithParts([
+      { transcript: "Annapurna mein Maggi", complete: false },
+      { transcript: "5 packet add kar do", complete: true },
+    ]);
+    feed(NOISE, 300);
+    feed(SPEECH, 1200);
+    feed(NOISE, 900);
+    feed(SPEECH, 1200);
+    fireEvent.click(screen.getAllByRole("button", { name: "Stop and send" })[0]);
+    await settle();
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+    expect(p.interpret).toHaveBeenCalledWith(["t1", "t2"], expect.any(String), expect.anything());
+    expect(transcribe).toHaveBeenCalledTimes(2);
+    expect(p.mic.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("a slow speaker: the quiet that ends a command grows with their own gaps between words", async () => {
+    const { p, feed, snapshot, settle } = await listenWithParts([
+      { transcript: "Raju store mein", complete: false },
+      { transcript: "Colgate battees kar do", complete: true },
+    ]);
+    feed(NOISE, 300);
+    for (let i = 0; i < 6; i++) {
+      feed(0.03, 400);
+      feed(NOISE, 600); // 0.6 s between words
+    }
+    // After the first gaps the threshold adapts above the speaker's 0.6 s gaps (550 + 1.5 × 600 = 1.4 s).
+    const checks = snapshot.mock.calls.length;
+    feed(0.03, 400);
+    feed(NOISE, 1200);
+    expect(snapshot.mock.calls.length).toBe(checks); // 1.2 s is still within this speaker's rhythm
+    feed(NOISE, 400);
+    await settle();
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+  });
+
+  it("a very short command ('undo kar do') is sent quickly too", async () => {
+    const { p, feed, snapshot, now, settle } = await listenWithParts([{ transcript: "undo kar do", complete: true }]);
+    feed(NOISE, 300);
+    feed(SPEECH, 700);
+    const last = now();
+    for (let i = 0; i < 20 && snapshot.mock.calls.length === 0; i++) feed(NOISE, 85);
+    expect(now() - last).toBeLessThanOrEqual(900);
+    await settle();
+    feed(NOISE, 500);
+    await settle();
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+  });
+
+  it("low-volume speech in a noisy room is still detected and sent early", async () => {
+    const { p, feed, snapshot, settle } = await listenWithParts([{ transcript: "Raju store mein Colgate 32 kar do", complete: true }]);
+    feed(0.012, 400); // noise
+    feed(0.045, 2000); // soft voice, ~3.7× the noise
+    feed(0.013, 1000);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    await settle();
+    feed(0.013, 400);
+    await settle();
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+  });
+});
+
 describe("direct application and questions (D-079)", () => {
   const applied = (proposal: Proposal): Outcome => ({ status: "applied", proposal: { ...proposal, status: "applied" } as Proposal, view: {} as never, transcript: "x", carry: { action: "update", retailer: "Raju General Store", product: "Colgate 100g", field: "quantity" } });
   const colgate32 = () =>
@@ -563,7 +939,7 @@ describe("direct application and questions (D-079)", () => {
   it("a missing part is one specific question, answered by voice with the context", async () => {
     const carry = { action: "update" as const, retailer: "Raju General Store", product: "Colgate 100g", field: "quantity" as const };
     const interpret = vi
-      .fn<(id: string, r?: string, extra?: { carry?: object }) => Promise<Outcome>>()
+      .fn<(id: string | string[], r?: string, extra?: { carry?: object }) => Promise<Outcome>>()
       .mockResolvedValueOnce({ status: "ask", missing: "value", message: "What should the quantity of Colgate 100g be? Say the number.", carry, transcript: "x" })
       .mockResolvedValueOnce(applied(colgate32()));
     setup({ initialLang: undefined, interpret });

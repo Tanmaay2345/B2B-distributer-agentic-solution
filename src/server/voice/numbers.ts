@@ -39,7 +39,7 @@ const WORDS: Record<number, string[]> = {
   29: ["untis", "untees", "unatis", "unatti"],
   30: ["tees", "tis", "tih", "tease"],
   31: ["ikattis", "iktees", "ekatis", "ikatees", "ikatis", "ikatti"],
-  32: ["battis", "battees", "batis", "batees", "batti"],
+  32: ["battis", "battees", "batis", "batees", "batti", "baties"],
   33: ["taintis", "taintees", "tetis", "tentis", "tetti"],
   34: ["chauntis", "chautees", "chautis", "chauntees", "chauti"],
   35: ["paintis", "paintees", "pentis", "painti"],

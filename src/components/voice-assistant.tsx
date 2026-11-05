@@ -40,16 +40,28 @@ export const PHASE_LABEL: Record<VoicePhase, string> = {
   failed: "Failed — retry available",
 };
 
-/** Browser recordings stop here; the server accepts at most 30 s (Gnani's limit). */
-export const MAX_RECORDING_MS = 25_000;
+/** Browser recordings stop here at the latest (a safeguard, D-080); the server accepts at most 30 s (Gnani's limit). */
+export const MAX_RECORDING_MS = 28_000;
 
 export interface Recorder {
-  /** Stops and returns a 16 kHz mono WAV file. */
-  stop(): Promise<Uint8Array>;
+  /**
+   * Stops and returns a mono WAV file. With `parts` (ms on the recording's clock) only those parts are kept, joined in
+   * order: the spoken sentence without the silence around it and with long pauses shortened (D-080).
+   */
+  stop(parts?: { startMs: number; endMs: number }[]): Promise<Uint8Array>;
+  /**
+   * The given parts as a WAV file while recording goes on (D-081): a command spoken with pauses is sent in parts, each
+   * part once. Optional: a recorder without it is stopped and sent whole.
+   */
+  snapshot?(parts: { startMs: number; endMs: number }[]): Promise<Uint8Array>;
   cancel(): void;
 }
-/** `onLevel` (optional) receives the input loudness (RMS, 0–1) about ten times a second while recording, for a live meter. */
-export type StartRecording = (onAutoStop: () => void, onLevel?: (level: number) => void) => Promise<Recorder>;
+/**
+ * `onLevel` (optional) receives the input loudness (RMS, 0–1) about ten times a second while recording, with the time
+ * in ms on the recording's own clock (samples captured), for a live meter and end-of-speech detection (D-080).
+ * `onInterrupted` (optional) is called when the microphone stops delivering audio (unplugged, taken by another app).
+ */
+export type StartRecording = (onAutoStop: () => void, onLevel?: (level: number, atMs: number) => void, onInterrupted?: () => void) => Promise<Recorder>;
 
 /** Plain-language reason a microphone could not be opened (browser error names per the Media Capture spec). */
 export function microphoneMessage(error: unknown): string {
@@ -125,7 +137,7 @@ export function recordingProblem(samples: Float32Array, sampleRate: number): str
 }
 
 /** Records raw microphone samples with Web Audio (browsers' WebM is not accepted by Gnani). */
-export const startMicRecording: StartRecording = async (onAutoStop, onLevel) => {
+export const startMicRecording: StartRecording = async (onAutoStop, onLevel, onInterrupted) => {
   // Development only (removed from production builds): a test can set window.__testRecording to a WAV made with
   // textAsWav, so the offline mock speech provider is driven through the real Speak button (D-075).
   if (process.env.NODE_ENV !== "production") {
@@ -162,11 +174,15 @@ export const startMicRecording: StartRecording = async (onAutoStop, onLevel) => 
   // ScriptProcessor is deprecated but needs no separate worklet file; fine for short commands.
   const node = ctx.createScriptProcessor(4096, 1, 1);
   const chunks: Float32Array[] = [];
+  let captured = 0;
   node.onaudioprocess = (e) => {
     const block = new Float32Array(e.inputBuffer.getChannelData(0));
     chunks.push(block);
-    if (onLevel) onLevel(Math.sqrt(block.reduce((n, v) => n + v * v, 0) / block.length));
+    captured += block.length;
+    if (onLevel) onLevel(Math.sqrt(block.reduce((n, v) => n + v * v, 0) / block.length), (captured / ctx.sampleRate) * 1000);
   };
+  // The microphone went away mid-sentence (unplugged, muted by the system, taken by another app): nothing is sent.
+  for (const track of tracks) track.onended = () => onInterrupted?.();
   source.connect(node);
   node.connect(ctx.destination);
   const started = Date.now();
@@ -174,34 +190,66 @@ export const startMicRecording: StartRecording = async (onAutoStop, onLevel) => 
   const timer = setTimeout(onAutoStop, MAX_RECORDING_MS);
   const release = () => {
     clearTimeout(timer);
+    for (const track of tracks) track.onended = null;
     node.disconnect();
     source.disconnect();
     stream.getTracks().forEach((t) => t.stop());
     void ctx.close();
   };
+  /** The recorded samples of `parts` (all so far without parts), joined with short fades; a problem stops it. */
+  const encode = (parts: { startMs: number; endMs: number }[] | undefined, event: string, contextState: string) => {
+    const all = new Float32Array(chunks.reduce((n, c) => n + c.length, 0));
+    let o = 0;
+    for (const c of chunks) {
+      all.set(c, o);
+      o += c.length;
+    }
+    // Only the spoken parts are sent: no silence before or after, and long pauses shortened (D-080).
+    const at = (ms: number) => Math.max(0, Math.min(all.length, Math.round((ms / 1000) * ctx.sampleRate)));
+    let samples = all;
+    if (parts?.length) {
+      const pieces = parts.map((p) => all.subarray(at(p.startMs), Math.max(at(p.startMs), at(p.endMs))));
+      samples = new Float32Array(pieces.reduce((n, p) => n + p.length, 0));
+      let w = 0;
+      // A short fade at each join: a hard cut clicks, and speech recognition hears the click as a syllable.
+      const fade = Math.round(0.02 * ctx.sampleRate);
+      for (const piece of pieces) {
+        samples.set(piece, w);
+        if (pieces.length > 1) {
+          for (let k = 0; k < Math.min(fade, piece.length); k++) {
+            const g = k / fade;
+            samples[w + k] *= g;
+            samples[w + piece.length - 1 - k] *= g;
+          }
+        }
+        w += piece.length;
+      }
+    }
+    const problem = recordingProblem(samples, ctx.sampleRate);
+    const wav = problem ? null : encodeWav(samples, ctx.sampleRate);
+    micLog(event, {
+      heldSeconds: (Date.now() - started) / 1000,
+      trimmedFromSeconds: parts?.length ? Number((all.length / ctx.sampleRate).toFixed(2)) : null,
+      parts: parts?.length ?? 0,
+      audioContext: contextState,
+      chunks: chunks.length,
+      capturedSeconds: Number((samples.length / ctx.sampleRate).toFixed(2)),
+      mimeType: "audio/wav",
+      wavBytes: wav?.length ?? 0,
+      notSent: problem ? problem.split(":")[0].split(" (")[0] : null,
+    });
+    if (problem) throw new Error(problem);
+    return wav!;
+  };
   return {
-    async stop() {
+    async stop(parts) {
       const contextState = ctx.state;
       release();
-      const samples = new Float32Array(chunks.reduce((n, c) => n + c.length, 0));
-      let o = 0;
-      for (const c of chunks) {
-        samples.set(c, o);
-        o += c.length;
-      }
-      const problem = recordingProblem(samples, ctx.sampleRate);
-      const wav = problem ? null : encodeWav(samples, ctx.sampleRate);
-      micLog("recording stopped", {
-        heldSeconds: (Date.now() - started) / 1000,
-        audioContext: contextState,
-        chunks: chunks.length,
-        capturedSeconds: Number((samples.length / ctx.sampleRate).toFixed(2)),
-        mimeType: "audio/wav",
-        wavBytes: wav?.length ?? 0,
-        notSent: problem ? problem.split(":")[0].split(" (")[0] : null,
-      });
-      if (problem) throw new Error(problem);
-      return wav!;
+      return encode(parts, "recording stopped", contextState);
+    },
+    // A part of the command so far, while recording goes on (D-081).
+    async snapshot(parts) {
+      return encode(parts, "recording part taken", ctx.state);
     },
     cancel: () => {
       micLog("recording discarded");

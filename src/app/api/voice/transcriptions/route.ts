@@ -9,9 +9,11 @@ export async function GET(request: Request) {
 }
 
 /**
- * Transcribe a short voice command (multipart: audio, language?, requestId?, batchId?).
- * With batchId (must belong to the caller's organisation), names on that document are sent as recognition hints.
- * Returns { transcription }; the audio itself is not stored.
+ * Transcribe a short voice command (multipart: audio, language?, requestId?, batchId?, prefix?).
+ * With batchId (must belong to the caller's organisation), names on that document are sent as recognition hints, and
+ * `complete` says whether `prefix` (the words of earlier parts of the same command) plus this transcript is a complete
+ * command on that document (D-081; read-only, nothing is interpreted or changed).
+ * Returns { transcription, complete? }; the audio itself is not stored.
  */
 export async function POST(request: Request) {
   return handle(async () => {
@@ -24,12 +26,15 @@ export async function POST(request: Request) {
     const language = form.get("language");
     const requestId = form.get("requestId");
     const batchId = form.get("batchId");
+    const prefix = form.get("prefix");
     const transcription = await service.transcribe({
       audio: new Uint8Array(await audio.arrayBuffer()),
       language: typeof language === "string" && language ? language : undefined,
       requestId: typeof requestId === "string" && requestId ? requestId.slice(0, 80) : undefined,
       batchId: typeof batchId === "string" && batchId ? batchId.slice(0, 80) : undefined,
     });
-    return { transcription };
+    if (typeof batchId !== "string" || !batchId) return { transcription };
+    const said = [typeof prefix === "string" ? prefix.slice(0, 500) : "", transcription.transcript].join(" ").trim();
+    return { transcription, complete: await service.commandComplete(batchId.slice(0, 80), said) };
   });
 }

@@ -262,12 +262,15 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
 
   /** Recorded command: transcribed on the server (refused when speech is off), then interpreted like typed text. */
   /** `requestId` is reused when the same recording or transcription is retried, so the server replays it (no second charge or proposal). */
-  const transcribe = async (audio: Uint8Array, requestId = newRequestId()) => {
+  const transcribe = async (audio: Uint8Array, requestId = newRequestId(), prefix?: string) => {
     const form = new FormData();
     form.append("audio", new Blob([audio as BlobPart], { type: "audio/wav" }), "command.wav");
     form.append("requestId", requestId);
     form.append("batchId", id);
-    return (await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form })).transcription;
+    // The words of earlier parts of the same spoken command: the answer says whether all of it is complete (D-081).
+    if (prefix) form.append("prefix", prefix);
+    const r = await api<{ transcription: Transcription; complete?: boolean }>("/api/voice/transcriptions", { method: "POST", body: form });
+    return { ...r.transcription, complete: r.complete ?? null };
   };
   /** Voice-first (D-079): a clear change comes back already applied — the table and its sweep update like a confirmation. */
   const settleApplied = (o: ActionOutcome) => {
@@ -279,9 +282,10 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
     return o;
   };
   const conversation = mode === "conversation";
-  const interpret = (transcriptionId: string, requestId = newRequestId(), extra?: { carry?: Carry }) =>
+  const interpret = (transcriptionId: string | string[], requestId = newRequestId(), extra?: { carry?: Carry }) =>
     postJson<ActionOutcome>(`${base}/commands`, {
-      transcriptionId,
+      // A command spoken with pauses arrives in parts (D-081): all of them, read as one sentence.
+      ...(Array.isArray(transcriptionId) ? { transcriptionIds: transcriptionId } : { transcriptionId }),
       requestId,
       ...(conversation ? { directApply: true } : {}),
       ...(commandContext() || extra?.carry ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}) } } : {}),
