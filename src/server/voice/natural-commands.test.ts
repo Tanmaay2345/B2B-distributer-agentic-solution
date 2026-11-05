@@ -146,6 +146,11 @@ describe("natural commands: action, retailer, product, field and value from any 
     expect(r).toMatchObject({ kind: "action", action: { action: "add_order_line", retailer: "Annapurna Stores", product_name: "Maggie", quantity: "5", unit: "packet" } });
   });
 
+  it("live 2026-11-05 (Production F10): 'Pitchla change undo kardo' is an undo", async () => {
+    expect(await new RuleBasedInterpreter().interpret("Pitchla change undo kardo.", DOC)).toMatchObject({ kind: "undo" });
+    expect(await new RuleBasedInterpreter().interpret("pitchle change undo kar do", DOC)).toMatchObject({ kind: "undo" });
+  });
+
   it("Gnani's spellings of names are matched to the names on the document", () => {
     expect(understandCommand("Anapana stores mein surf excel chaar packet kar do", DOC)).toMatchObject({ action: { retailer: "Annapurna Stores", product: "Surf Excel 1kg", new_value: "4" }, certain: true });
     expect(understandCommand("New Bharat mein Aashirwad atta ki quantity panj kar do", DOC)).toMatchObject({ action: { retailer: "New Bharat Kirana", product: "Aashirvaad Atta 5kg", new_value: "5" } });

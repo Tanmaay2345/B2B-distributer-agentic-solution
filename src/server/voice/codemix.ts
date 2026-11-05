@@ -131,8 +131,9 @@ export function fromCodeMixed(text: string, isRetailer: (spoken: string) => bool
   const notSaved = (retailer: string | null) =>
     clause ? [`${NOT_SAVED}"${clause}". A delivery instruction is saved as its own command — send "${retailer ?? "<retailer>"} ke liye ${clause}" next to save it.`] : [];
 
-  // Undo: "pichla change undo kar do", "undo karo", "last change wapas lo" (the server plans which change; D-076)
-  if (new RegExp(String.raw`^(?:(?:pichla|pichhla|pichhle|pichle|picchla|last|aakhri|akhri)\s+)?(?:(?:change|badlav|badlaav)\s+)?(?:ko\s+|nu\s+)?(?:undo|wapas|vapas)(?:\s+(?:le\s+lo|lo|${VERB}))?$`).test(main)) {
+  // Undo: "pichla change undo kar do", "undo karo", "last change wapas lo" (the server plans which change; D-076).
+  // "pitchla": how Gnani wrote "pichla" on Production (live test 2026-11-05).
+  if (new RegExp(String.raw`^(?:(?:pichla|pichhla|pichhle|pichle|picchla|pitchla|pitchle|pichala|last|aakhri|akhri)\s+)?(?:(?:change|badlav|badlaav)\s+)?(?:ko\s+|nu\s+)?(?:undo|wapas|vapas)(?:\s+(?:le\s+lo|lo|${VERB}))?$`).test(main)) {
     return { english: "undo", understood: understood("undo the last change"), notes: [] };
   }
 
