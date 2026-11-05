@@ -8,7 +8,7 @@ import { JsonFileRepository, LocalDocumentStorage } from "../adapters/local";
 import { FixtureExtractor } from "../extractors/fixture";
 import { BatchService, type ActionOutcome } from "../service";
 import { GnaniTextToSpeech, GNANI_TTS_URL } from "./gnani-tts";
-import { GNANI_REPLY_VOICE, type ReplyLanguage } from "./language";
+import { GNANI_REPLY_VOICE, readPunjabiSpelling, type ReplyLanguage } from "./language";
 import { MockSpeechToText, RuleBasedInterpreter } from "./offline";
 import { appliedText, askText, confirmText, declinedText, factsOf, refusalText, workingText, type ChangeFacts } from "./replies";
 
@@ -137,6 +137,31 @@ describe("the full pipeline answers in the language of the command", () => {
     expect(two.reply?.language).toBe(one.reply?.language);
     expect((await a.audit(id)).filter((e) => e.action === "proposal_applied" || e.action === "change_applied").length).toBeLessThanOrEqual(1);
     expect(await qty(a, id, "Colgate 100g")).toBe("32");
+  });
+});
+
+describe("Punjabi as Gnani wrote it on Production (live test 2026-11-05)", () => {
+  it("'which' is 'vich', 'the quantity' is 'di quantity', 'card deo' is 'kar deo': the right change, in Punjabi", async () => {
+    const { a, id } = await setup();
+    const o = await say(a, id, "Raju General Store, which Dettol, the quantity tin card deo.");
+    expect(o).toMatchObject({ status: "applied", language: { language: "pa", transcript: "Raju General Store, which Dettol, the quantity tin card deo." } });
+    expect(o.reply?.text).toBe("ਹੋ ਗਿਆ! Raju General Store ਵਿੱਚ Dettol Soap 75g ਦੀ quantity 1 ਤੋਂ 3 ਕਰ ਦਿੱਤੀ ਹੈ।");
+    expect(await qty(a, id, "Dettol Soap 75g")).toBe("3");
+  });
+
+  it("'satkar deo' is a number and a verb; a product heard wrongly is never guessed at", async () => {
+    const { a, id } = await setup();
+    const o = await say(a, id, "Annapurna Stores, which serve Excel D quantity satkar deo.");
+    expect(o.language?.language).toMatch(/^pa/);
+    expect(["applied", "ask", "proposal_created"]).toContain(o.status);
+    if (o.status === "applied") expect(await qty(a, id, "Surf Excel 1kg")).toBe("7");
+    else expect(await qty(a, id, "Surf Excel 1kg")).toBe("4");
+    expect(await qty(a, id, "Colgate 100g")).toBe("24");
+  });
+
+  it("English and Hindi are never rewritten", () => {
+    for (const text of ["Which product needs review?", "Show which items are missing", "Change the quantity of Colgate to 5", "Raju mein which kar do", "Card do"]) expect(readPunjabiSpelling(text)).toBe(text);
+    expect(readPunjabiSpelling("Which store vich kar deo")).toBe("Which store vich kar deo");
   });
 });
 

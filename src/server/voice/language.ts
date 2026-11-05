@@ -94,8 +94,23 @@ export interface DetectInput {
   chosen?: ReplyLanguage | null;
 }
 
+const PUNJABI_VERB = /\b(?:kar|kr|card|kard)\s+(?:deo|dyo|diyo)\b|\bkardeo\b|\b\w+kar\s+(?:deo|dyo|diyo)\b/i;
+/**
+ * How Gnani wrote spoken Punjabi on Production (live test 2026-11-05): "vich" as "which", "di" as "D" or "the", "kar deo"
+ * as "card deo", "satt kar deo" as "satkar deo". Only inside a sentence that ends in the Punjabi verb, so English is
+ * never rewritten; a sentence-opening "which" stays a question. The stored transcript keeps what was heard.
+ */
+export function readPunjabiSpelling(text: string): string {
+  if (!PUNJABI_VERB.test(text)) return text;
+  return text
+    .replace(/\b(?:card|kard)\s+(deo|dyo|diyo)\b/gi, "kar $1")
+    .replace(/\b(ek|ikk|tin|tinn|char|chaar|panj|chhe|sat|saat|satt|ath|aath|atth|nau|das)kar\s+(deo|dyo|diyo)\b/gi, (_, n: string, verb: string) => `${n.toLowerCase() === "sat" ? "satt" : n} kar ${verb}`)
+    .replace(/(?<!^\s*)\bwhich\b/gi, "vich")
+    .replace(/\b(?:d|the)\s+(?=(?:quantity|qty|rate|price)\b)/gi, "di ");
+}
+
 export function detectLanguage(transcript: string, input: DetectInput = {}): LanguageContext {
-  const text = transcript.trim();
+  const text = readPunjabiSpelling(transcript.trim());
   const deva = (text.match(/[ऀ-ॿ]/g) ?? []).length;
   const guru = (text.match(/[਀-੿]/g) ?? []).length;
   const latin = (text.match(/[A-Za-z]/g) ?? []).length;
@@ -146,13 +161,13 @@ export function detectLanguage(transcript: string, input: DetectInput = {}): Lan
   } else {
     const indic = Math.max(hiScore, paScore);
     if (indic === 0 && en === 0 && content === 0 && !provider) {
-      return keep(text, input);
+      return keep(transcript.trim(), input);
     }
     if (indic === 0) {
       // English grammar only (or English content with English grammar): English.
       mix = ["en"];
       confidence = en >= 2 ? "high" : en === 1 || provider === "en" ? "medium" : "low";
-      if (confidence === "low") return keep(text, input);
+      if (confidence === "low") return keep(transcript.trim(), input);
     } else {
       const base: Base = paScore > hiScore || (paScore === hiScore && provider === "pa") ? "pa" : "hi";
       const other: Base = base === "pa" ? "hi" : "pa";
@@ -164,7 +179,7 @@ export function detectLanguage(transcript: string, input: DetectInput = {}): Lan
   }
   const language = languageOf(mix, script);
   const reply = input.chosen ?? language;
-  return { language, mix, reply, script, replyScript: scriptOf(reply), confidence, source: input.chosen ? "chosen" : "transcript", transcript: text };
+  return { language, mix, reply, script, replyScript: scriptOf(reply), confidence, source: input.chosen ? "chosen" : "transcript", transcript: transcript.trim() };
 }
 
 /** Pure Hindi or Punjabi is answered in its own script; mixed with English in Latin letters, as it was spoken. */

@@ -4,7 +4,7 @@ import { WAV_SAMPLE_RATE, describeWav, wavData, wavFromPcm16 } from "@/lib/wav";
 import { FOCUSED_LINE, SpeechError, type CommandInterpreter, type InterpretContext, type Interpretation, type SpeechInput, type SpeechResult, type SpeechToText, type TextToSpeech } from "./ports";
 import { fromCodeMixed } from "./codemix";
 import { understandCommand, type Understood } from "./understand";
-import { GNANI_REPLY_VOICE, type ReplyLanguage } from "./language";
+import { GNANI_REPLY_VOICE, readPunjabiSpelling, type ReplyLanguage } from "./language";
 
 /**
  * Offline voice components for development and tests (no network, no cost).
@@ -264,7 +264,7 @@ export class RuleBasedInterpreter implements CommandInterpreter {
 
   /** `codeMixed` is set when re-reading a code-mixed command's English form (no second rewrite). */
   async interpret(text: string, context: InterpretContext, codeMixed = false): Promise<Interpretation> {
-    const t = splitJoinedCaseWords(normaliseSpokenNumbers(text), context)
+    const t = splitJoinedCaseWords(normaliseSpokenNumbers(readPunjabiSpelling(text)), context)
       .trim()
       .replace(/\s+/g, " ")
       .replace(/^(?:please|ok(?:ay)?|hey)[, ]+/i, "")
