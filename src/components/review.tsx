@@ -171,6 +171,8 @@ function RowsTable({
   run,
   delivery,
   feedback,
+  activeRowId,
+  readOnly = false,
 }: {
   /** Prefix that makes every control's accessible name unique on the page. */
   context: string;
@@ -182,6 +184,8 @@ function RowsTable({
   /** The retailer's delivery date / instructions (stored once per retailer), shown on its first line. */
   delivery?: React.ReactNode;
   feedback?: RowFeedback;
+  activeRowId?: string | null;
+  readOnly?: boolean;
 }) {
   // A waiting proposal is the current state of its cells: its outline replaces an earlier sweep there.
   const fbClass = (rowId: string, cell: FeedbackCell) =>
@@ -215,6 +219,7 @@ function RowsTable({
             <tr
               key={feedback?.applied.has(row.id) ? `${row.id}@${feedback.appliedKey}` : row.id}
               data-row-id={row.id} // which line the voice assistant's "this product" refers to
+              className={activeRowId === row.id ? "working-row" : undefined}
             >
               {ROW_COLUMNS.map((c, ci) => {
                 const cell = (
@@ -246,25 +251,27 @@ function RowsTable({
               <td className="row-actions">
                 {/* Not in Figma: one control for the line's move/delete actions, so a row stays 35px tall.
                     Both still become server proposals that the employee confirms (D-021). */}
-                <select
-                  aria-label={`${context}, row ${i + 1}, line actions`}
-                  value=""
-                  disabled={disabled}
-                  onChange={(e) => {
-                    const choice = e.target.value;
-                    if (choice === "delete") fire(run, { op: "delete_row", rowId: row.id });
-                    else if (choice) fire(run, { op: "move_row", rowId: row.id, toGroupId: choice === "unassigned" ? null : choice.slice(3) });
-                  }}
-                >
-                  <option value="">Line…</option>
-                  <optgroup label="Move to">
-                    {groups.filter((g) => g.id !== row.groupId).map((g) => (
-                      <option key={g.id} value={`to:${g.id}`}>{g.retailerName.value ?? `Retailer ${groups.indexOf(g) + 1} (no name)`}</option>
-                    ))}
-                    {row.groupId !== null && <option value="unassigned">Unassigned</option>}
-                  </optgroup>
-                  <option value="delete">Delete line</option>
-                </select>
+                {!readOnly && (
+                  <select
+                    aria-label={`${context}, row ${i + 1}, line actions`}
+                    value=""
+                    disabled={disabled}
+                    onChange={(e) => {
+                      const choice = e.target.value;
+                      if (choice === "delete") fire(run, { op: "delete_row", rowId: row.id });
+                      else if (choice) fire(run, { op: "move_row", rowId: row.id, toGroupId: choice === "unassigned" ? null : choice.slice(3) });
+                    }}
+                  >
+                    <option value="">Line…</option>
+                    <optgroup label="Move to">
+                      {groups.filter((g) => g.id !== row.groupId).map((g) => (
+                        <option key={g.id} value={`to:${g.id}`}>{g.retailerName.value ?? `Retailer ${groups.indexOf(g) + 1} (no name)`}</option>
+                      ))}
+                      {row.groupId !== null && <option value="unassigned">Unassigned</option>}
+                    </optgroup>
+                    <option value="delete">Delete line</option>
+                  </select>
+                )}
               </td>
             </tr>
           ))}
@@ -283,6 +290,8 @@ export function ReviewEditor({
   activeGroupId,
   attentionGroupIds,
   workingText = (retailer) => `The assistant is working on ${retailer}`,
+  activeRowId,
+  readOnly = false,
 }: {
   review: ReviewState;
   issues: Issue[];
@@ -295,7 +304,12 @@ export function ReviewEditor({
   attentionGroupIds?: ReadonlySet<string>;
   /** The "working on" line in the conversation's language (D-076); English when absent. */
   workingText?: (retailer: string) => string;
+  /** The line the assistant is working on (D-078): highlighted in its retailer's table. */
+  activeRowId?: string | null;
+  /** Voice-first screen (D-078): the tables only show the data; changes are made by voice, with confirmation. */
+  readOnly?: boolean;
 }) {
+  if (readOnly) disabled = true;
   const unassigned = review.rows.filter((r) => r.groupId === null);
   return (
     <div>
@@ -308,7 +322,7 @@ export function ReviewEditor({
             </span>
           </div>
           <div className="group-body">
-            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} feedback={feedback} />
+            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} />
           </div>
         </div>
       )}
@@ -353,11 +367,13 @@ export function ReviewEditor({
                   onSave={(status, value) => run({ op: "set_group_field", groupId: g.id, field: "retailerName", status, value })}
                 />
               </div>
-              <div style={{ marginLeft: "auto" }}>
-                <button className="btn link" disabled={disabled} onClick={() => fire(run, { op: "delete_group", groupId: g.id })}>
-                  Remove retailer
-                </button>
-              </div>
+              {!readOnly && (
+                <div style={{ marginLeft: "auto" }}>
+                  <button className="btn link" disabled={disabled} onClick={() => fire(run, { op: "delete_group", groupId: g.id })}>
+                    Remove retailer
+                  </button>
+                </div>
+              )}
             </div>
             <div className="group-body">
               <RowsTable
@@ -369,15 +385,19 @@ export function ReviewEditor({
                 run={run}
                 delivery={delivery}
                 feedback={feedback}
+                activeRowId={activeRowId}
+                readOnly={readOnly}
               />
-              <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_row", groupId: g.id })}>
-                + Add product row
-              </button>
+              {!readOnly && (
+                <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_row", groupId: g.id })}>
+                  + Add product row
+                </button>
+              )}
             </div>
           </section>
         );
       })}
-      <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_group" })}>+ Add retailer</button>
+      {!readOnly && <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_group" })}>+ Add retailer</button>}
     </div>
   );
 }

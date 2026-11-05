@@ -7,15 +7,38 @@ const Body = z
     text: z.string().trim().min(1).max(500).optional(),
     transcriptionId: z.string().min(1).max(80).optional(),
     requestId: z.string().min(8).max(80).optional(),
-    context: z.object({ focusedRowId: z.string().min(1).max(80).optional() }).strict().optional(),
+    context: z
+      .object({
+        focusedRowId: z.string().min(1).max(80).optional(),
+        // What the previous command was about (D-079): names as the server returned them; resolved again here.
+        carry: z
+          .object({
+            action: z.enum(["update", "add", "remove", "move"]).optional(),
+            retailer: z.string().max(120).optional(),
+            product: z.string().max(120).optional(),
+            field: z.enum(["quantity", "selling_rate", "unit"]).optional(),
+            value: z.string().max(20).optional(),
+            unit: z.string().max(30).optional(),
+            toRetailer: z.string().max(120).optional(),
+          })
+          .strict()
+          .optional(),
+        // A number the employee chose on screen from the ones offered (D-079).
+        chosenValue: z.string().regex(/^\d+(?:\.\d+)?$/).max(20).optional(),
+      })
+      .strict()
+      .optional(),
+    // Voice-first screen (D-079): a complete, unambiguous, clearly heard change is applied without a second confirmation.
+    directApply: z.boolean().optional(),
   })
   .strict()
   .refine((b) => Boolean(b.text) !== Boolean(b.transcriptionId), { message: "Send exactly one of text or transcriptionId." });
 
 /**
- * Interpret a typed or transcribed instruction (never applies anything).
- * data.status: "proposal_created" | "clarification_required" | "unsupported" | "answer" | "approval_requested".
- * `context.focusedRowId` is the line selected on screen, used for "this product".
+ * Interpret a typed or transcribed instruction. Applies nothing, except with `directApply` (voice-first screen, D-079):
+ * a quantity/rate/unit change, an addition or an undo whose every part is clear is applied and audited at once.
+ * data.status: "proposal_created" | "applied" | "ask" | "clarification_required" | "unsupported" | "answer" | "approval_requested".
+ * `context.focusedRowId` is the line selected on screen, used for "this product"; `context.carry` the previous command.
  */
 export async function POST(request: Request, { params }: Params<"id">) {
   const { id } = await params;

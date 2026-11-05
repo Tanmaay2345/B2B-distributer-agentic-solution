@@ -48,7 +48,8 @@ export interface Recorder {
   stop(): Promise<Uint8Array>;
   cancel(): void;
 }
-export type StartRecording = (onAutoStop: () => void) => Promise<Recorder>;
+/** `onLevel` (optional) receives the input loudness (RMS, 0–1) about ten times a second while recording, for a live meter. */
+export type StartRecording = (onAutoStop: () => void, onLevel?: (level: number) => void) => Promise<Recorder>;
 
 /** Plain-language reason a microphone could not be opened (browser error names per the Media Capture spec). */
 export function microphoneMessage(error: unknown): string {
@@ -124,7 +125,7 @@ export function recordingProblem(samples: Float32Array, sampleRate: number): str
 }
 
 /** Records raw microphone samples with Web Audio (browsers' WebM is not accepted by Gnani). */
-export const startMicRecording: StartRecording = async (onAutoStop) => {
+export const startMicRecording: StartRecording = async (onAutoStop, onLevel) => {
   // Development only (removed from production builds): a test can set window.__testRecording to a WAV made with
   // textAsWav, so the offline mock speech provider is driven through the real Speak button (D-075).
   if (process.env.NODE_ENV !== "production") {
@@ -161,7 +162,11 @@ export const startMicRecording: StartRecording = async (onAutoStop) => {
   // ScriptProcessor is deprecated but needs no separate worklet file; fine for short commands.
   const node = ctx.createScriptProcessor(4096, 1, 1);
   const chunks: Float32Array[] = [];
-  node.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  node.onaudioprocess = (e) => {
+    const block = new Float32Array(e.inputBuffer.getChannelData(0));
+    chunks.push(block);
+    if (onLevel) onLevel(Math.sqrt(block.reduce((n, v) => n + v * v, 0) / block.length));
+  };
   source.connect(node);
   node.connect(ctx.destination);
   const started = Date.now();

@@ -82,8 +82,9 @@ describe("interpreter: Hinglish / Punjabi / English voice-agent commands", () =>
   });
 
   it("a missing number or product is asked for, never guessed", async () => {
-    expect(await read("Raju General Store mein Colgate ki quantity kar do")).toMatchObject({ kind: "unsupported" });
-    expect(await read("Raju General Store mein quantity 30 kar do")).toMatchObject({ kind: "unsupported", reason: expect.stringMatching(/^Which product\?/) });
+    // D-079: asked as one specific question (the number, or which product), never guessed.
+    expect(await read("Raju General Store mein Colgate ki quantity kar do")).toMatchObject({ kind: "ask", missing: "value" });
+    expect(await read("Raju General Store mein quantity 30 kar do")).toMatchObject({ kind: "ask", missing: "product", reason: expect.stringMatching(/^Which product/) });
   });
 });
 
@@ -277,7 +278,8 @@ describe("regressions from the live tests (2026-11-04)", () => {
   });
 
   it('"at" is not read as a number outside the number slot', async () => {
-    expect(await read("Annapurna Stores mein Good Day at kar do")).toMatchObject({ kind: "unsupported" });
+    // Not read as 8 without a field word before it: the number is asked for instead (D-079).
+    expect(await read("Annapurna Stores mein Good Day at kar do")).toMatchObject({ kind: "ask", missing: "value" });
   });
 
   it("voice undo after a removal puts the exact line back (same id, fields and place), after confirmation", async () => {

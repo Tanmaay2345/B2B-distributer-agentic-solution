@@ -95,13 +95,13 @@ describe("spoken command outcomes", () => {
     expect(audit.find((e) => e.action === "set_row_field")?.actor.via).toBe("voice");
   });
 
-  it("incomplete: missing quantity, product or unit is refused with the missing part named; nothing changes", async () => {
+  it("incomplete: the missing quantity, product or unit is asked for, one part at a time (D-079); nothing changes", async () => {
     const { a, id } = await setup();
     const before = await snapshot(a, id);
-    expect(await say(a, id, "Raju General Store ke liye Dettol quantity kar do")).toMatchObject({ status: "unsupported" });
-    expect(await say(a, id, "Raju General Store ke liye quantity thirty kar do")).toMatchObject({ status: "unsupported", reason: expect.stringMatching(/^Which product\?/) });
-    expect(await say(a, id, "Raju General Store lai Vim Bar de 30 add kar do")).toMatchObject({ status: "unsupported", reason: expect.stringMatching(/No unit was heard/) });
-    expect(await say(a, id, "Raju General Store lai Vim Bar de boxes add kar do")).toMatchObject({ status: "unsupported", reason: expect.stringMatching(/No quantity was heard/) });
+    expect(await say(a, id, "Raju General Store ke liye Dettol quantity kar do")).toMatchObject({ status: "ask", missing: "value" });
+    expect(await say(a, id, "Raju General Store ke liye quantity thirty kar do")).toMatchObject({ status: "ask", missing: "product" });
+    expect(await say(a, id, "Raju General Store lai Vim Bar de 30 add kar do")).toMatchObject({ status: "ask", missing: "unit", carry: { product: "Vim Bar", value: "30" } });
+    expect(await say(a, id, "Raju General Store lai Vim Bar de boxes add kar do")).toMatchObject({ status: "ask", missing: "value" });
     expect(await snapshot(a, id)).toEqual(before);
   });
 

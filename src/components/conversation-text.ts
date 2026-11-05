@@ -306,8 +306,8 @@ export const SAY = {
     nothingMissing: "Sab theek hai — koi zaroori detail missing nahi hai.",
     foundMissing: (n: number) =>
       n === 1
-        ? "Mujhe 1 missing detail mili hai. Chaliye ise theek karte hain — us par tap kijiye, woh table mein dikh jayegi; phir value boliye ya type kijiye."
-        : `Mujhe ${n} missing details mili hain. Chaliye inhe theek karte hain — kisi par tap kijiye, woh table mein dikh jayegi; phir value boliye ya type kijiye.`,
+        ? "Mujhe 1 missing detail mili hai. Chaliye ise theek karte hain — us par tap kijiye, woh table mein dikh jayegi; phir mic dabakar value boliye."
+        : `Mujhe ${n} missing details mili hain. Chaliye inhe theek karte hain — kisi par tap kijiye, woh table mein dikh jayegi; phir mic dabakar value boliye.`,
     placed: (counts: string, loose: number) =>
       `Saare products pehle se apne-apne retailer ki alag table mein hain${counts ? `: ${counts}` : ""}. Maine kuch add ya merge nahi kiya — alag retailers ke products kabhi mix nahi hote.` +
       (loose ? ` ${loose} ${loose === 1 ? "product kisi retailer se linked nahi hai" : "products kisi retailer se linked nahi hain"}; bataiye kis retailer mein daalna hai, jaise "Kurkure ko Laxmi Provision mein move kar do".` : ""),
@@ -330,24 +330,31 @@ export const SAY = {
     micFailed: (e: string) => `Microphone shuru nahi ho paaya: ${e}`,
     droppedQuestion: "Theek hai, woh command chhod di. Kuch bhi change nahi hua.",
     chooseHint: "Abhi kuch bhi change nahi hua. Ek option chuniye — phir change aapke confirm ke liye dikhega.",
-    heardNothing: "(kuch sunai nahi diya)",
-    notUnderstoodShort: "(samajh nahi aaya)",
-    you: { spoken: "Aapne kaha", typed: "Aapne type kiya" },
+    heardNothing: "Kuch sunai nahi diya. Mic dabakar phir se boliye.",
+    youSaid: "Aapne kaha",
     noneOfThese: "Inmein se koi nahi",
-    hint: "Har change pehle aapko dikhaya jaata hai aur aapke confirm karne par hi save hota hai. Orders kabhi apne aap approve nahi hote.",
-    placeholder: "jaise: Raju General Store mein Colgate ki quantity 30 kar do",
-    confirmFirstPlaceholder: "Pehle upar wala change confirm ya cancel kijiye",
-    send: "Bhejiye",
+    hint: "Saaf command turant save hoti hai aur Undo se wapas ho sakti hai. Line hatana ya move karna, aur shaq wala number, pehle aapse poocha jaata hai. Orders kabhi apne aap approve nahi hote.",
+    tapToSpeak: "Mic dabaiye aur boliye",
     speak: "Boliye",
     stop: "Rokiye aur bhejiye",
     discard: "Hataiye",
-    aloud: "Jawab bol kar sunaiye",
+    retry: "Phir se koshish kijiye",
+    stopSpeaking: "Bolna band kijiye",
+    mute: "Awaaz band kijiye",
+    unmute: "Awaaz chalu kijiye",
+    confirmFirst: "Pehle yeh change confirm ya cancel kijiye — phir agli command boliye.",
+    sayLike: "Aise boliye:",
+    voiceOff: "Is installation par awaaz se command band hai. Retailers page par tables khud edit kijiye.",
+    micHelp: "Browser ke address bar mein microphone allow kijiye, phir dobara koshish kijiye.",
+    steps: { heard: "Suna", understood: "Samjha", found: "Table mein mila", confirm: "Aapke confirm ka intezaar", saved: "Save ho gaya" },
+    undo: "Undo kijiye",
+    orSay: "Ya mic dabakar boliye",
   },
   english: {
     declined: "Okay, I left it as it was. Nothing was changed.",
     checkingMissing: "I'm checking whether any product information is missing.",
     nothingMissing: "Nothing required is missing.",
-    foundMissing: (n: number) => `I found ${n} missing detail${n === 1 ? "" : "s"}. Let's resolve ${n === 1 ? "it" : "them"} — tap one to see it in the table, then tell me the value or type it in.`,
+    foundMissing: (n: number) => `I found ${n} missing detail${n === 1 ? "" : "s"}. Let's resolve ${n === 1 ? "it" : "them"} — tap one to see it in the table, then tap the microphone and tell me the value.`,
     placed: (counts: string, loose: number) =>
       `Every product is already in its own retailer's table${counts ? `: ${counts}` : ""}. I didn't add or merge anything — products of different retailers are never combined.` +
       (loose ? ` ${loose} product${loose === 1 ? " isn't" : "s aren't"} linked to a retailer; tell me which retailer, e.g. "move Kurkure to Laxmi Provision".` : ""),
@@ -368,18 +375,25 @@ export const SAY = {
     micFailed: (e: string) => e,
     droppedQuestion: "Okay, I've dropped that. Nothing was changed.",
     chooseHint: "Nothing has changed. Choosing one prepares the change for your confirmation.",
-    heardNothing: "(nothing was heard)",
-    notUnderstoodShort: "(not understood)",
-    you: { spoken: "You said", typed: "You typed" },
+    heardNothing: "Nothing was heard. Tap the microphone and say it again.",
+    youSaid: "You said",
     noneOfThese: "None of these",
-    hint: "Every change is shown to you first and saved only when you confirm it. I never approve orders.",
-    placeholder: "e.g. change Colgate quantity to 30 for Raju General Store",
-    confirmFirstPlaceholder: "Confirm or cancel the change above first",
-    send: "Send",
+    hint: "A clear command is saved at once and can be undone. Removing or moving a line, or a number that may be misheard, is asked first. I never approve orders.",
+    tapToSpeak: "Tap the microphone and speak",
     speak: "Speak",
     stop: "Stop and send",
     discard: "Discard",
-    aloud: "Read replies aloud",
+    retry: "Try again",
+    stopSpeaking: "Stop speaking",
+    mute: "Mute replies",
+    unmute: "Speak replies",
+    confirmFirst: "Confirm or cancel this change first, then say the next command.",
+    sayLike: "Try saying:",
+    voiceOff: "Voice commands are turned off on this installation. Edit the tables yourself on the Retailers page.",
+    micHelp: "Allow the microphone for this site in the browser's address bar, then try again.",
+    steps: { heard: "Heard", understood: "Understood", found: "Found in the table", confirm: "Waiting for your confirmation", saved: "Saved" },
+    undo: "Undo",
+    orSay: "Or tap the microphone and say it",
   },
 } as const;
 
@@ -400,30 +414,108 @@ export const WORKING_ON: Record<Lang, (retailer: string) => string> = {
   english: (retailer) => `The assistant is working on ${retailer}`,
 };
 
-/** Status line words per phase. */
-export const PHASE_WORDS: Record<Lang, Record<"idle" | "listening" | "transcribing" | "thinking" | "confirming" | "applying" | "speaking", string>> = {
+/**
+ * Said while a clear command is applied at once (D-079): "Theek hai — Raju General Store mein Colgate 100g ki quantity
+ * 24 se 32 kar rahe hain…". From the same words as the confirmation line, as a progressive.
+ */
+export function startingText(proposal: Proposal, review: ReviewState | null, lang: Lang = "hinglish"): string {
+  const w = workingOn(proposal, review, lang);
+  if (lang === "english") return `Okay — ${w.replace(/^I'm /, "I'm ")}`;
+  return `Theek hai — ${w.replace(/^Main /, "").replace(/ karne ke liye taiyaar hoon\.$/, " kar rahe hain…").replace(/ laane ke liye taiyaar hoon\.$/, " laa rahe hain…")}`;
+}
+
+/** Said when a change was applied at once (D-079): "Ho gaya! Maine … kar di hai. Change save ho gaya hai." */
+export function appliedText(proposal: Proposal, review: ReviewState | null, lang: Lang = "hinglish"): string {
+  return `${lang === "english" ? "Done!" : "Ho gaya!"} ${doneText(proposal, review, lang)}`;
+}
+
+/** The conversation's subject as the server returned it (names as stored). */
+export interface CarryNames {
+  retailer?: string;
+  product?: string;
+  field?: string;
+  value?: string;
+}
+
+/**
+ * One specific question about the missing or unclear part of a change (D-079), in Hinglish; English uses the server's
+ * own question. `options` are the numbers offered when the number itself is in doubt.
+ */
+export function askText(missing: string, message: string, carry: CarryNames, options: string[] | undefined, lang: Lang = "hinglish"): string {
+  if (lang === "english") return message;
+  const what = carry.field === "selling_rate" ? "rate" : "quantity";
+  switch (missing) {
+    case "value":
+      return `${carry.product ?? "Is product"} ki ${what} kitni karni hai? Bas number boliye.`;
+    case "product":
+      return `${carry.retailer ? `${carry.retailer} mein ` : ""}kaunsa product? Product ka naam boliye.`;
+    case "retailer": {
+      const elsewhere = message.match(/^(.+) is not on (.+)'s table(?: \(it is on (.+)\))?/);
+      if (elsewhere) return `${elsewhere[1]} ${elsewhere[2]} ki table mein nahi hai${elsewhere[3] ? ` — ${elsewhere[3]} mein hai` : ""}. Kaunsa retailer? Naam boliye.`;
+      return "Kaunsa retailer? Retailer ka naam boliye.";
+    }
+    case "unit":
+      return `${carry.value ?? ""} kya — box, packet ya piece? Boliye.`.trim();
+    case "to_retailer":
+      return `${carry.product ?? "Yeh product"} kis retailer mein bhejna hai? Naam boliye.`;
+    case "which_number":
+      return /^Did you mean/.test(message) && options?.length
+        ? `Maine ${options[0]} suna — ${options.join(" ya ")}? Sahi number chuniye ya dobara boliye.`
+        : `Kaunsa number — ${(options ?? []).join(" ya ")}? Sahi number chuniye ya dobara boliye.`;
+    default:
+      return message;
+  }
+}
+
+/** The voice screen's states (D-078). */
+export type VoiceState = "ready" | "listening" | "transcribing" | "thinking" | "confirming" | "choosing" | "asking" | "applying" | "done" | "info" | "notice" | "error";
+
+/** The state title on the voice screen, per language. */
+export const PHASE_WORDS: Record<Lang, Record<VoiceState | "speaking", string>> = {
   hinglish: {
-    idle: "Taiyaar — type kijiye ya mic dabaiye",
+    ready: "Taiyaar — mic dabaiye aur boliye",
     listening: "Boliye, hum sun rahe hain…",
-    transcribing: "Aapki baat likh rahe hain…",
+    transcribing: "Aapki baat sun li — likh rahe hain…",
     thinking: "Samajh rahe hain…",
     confirming: "Aapke confirm ka intezaar hai",
+    choosing: "Kaunsa? Ek chuniye",
+    asking: "Ek baat bataiye",
     applying: "Change save kar rahe hain…",
+    done: "Ho gaya!",
+    info: "Yeh rahi jaankari",
+    notice: "Kuch bhi change nahi hua",
+    error: "Kuch gadbad ho gayi",
     speaking: "Jawab bol rahe hain…",
   },
   english: {
-    idle: "Ready — type or tap the microphone",
+    ready: "Ready — tap the microphone and speak",
     listening: "Listening…",
-    transcribing: "Writing down what you said…",
+    transcribing: "Got it — writing down what you said…",
     thinking: "Working out what you asked…",
-    confirming: "Waiting for your decision",
+    confirming: "Waiting for your confirmation",
+    choosing: "Which one? Choose one",
+    asking: "One question",
     applying: "Saving the change…",
+    done: "Done!",
+    info: "Here is what I found",
+    notice: "Nothing was changed",
+    error: "Something went wrong",
     speaking: "Speaking…",
   },
 };
 
-/** One-tap suggestions, sent like typed text (each is a phrasing the interpreter understands). */
-export const SUGGESTIONS: Record<Lang, readonly string[]> = {
-  hinglish: ["Kya missing hai?", "Saare products retailer tables mein daal do", "Saara data dikhao", "Pichla change undo kar do"],
-  english: ["Show missing information", "Show all the data", "Undo the last change"],
+/** Example commands shown (not sent) on the ready screen: phrasings the interpreter understands. */
+export const EXAMPLES: Record<Lang, readonly string[]> = {
+  hinglish: ["Raju General Store mein Colgate ki quantity 30 kar do", "Annapurna Stores mein Maggi ke 5 packet add kar do", "Good Day ko New Bharat Kirana mein move kar do", "Pichla change undo kar do", "Kya missing hai?"],
+  english: ["Change Colgate quantity to 30 for Raju General Store", "Remove Dettol from Raju General Store", "Undo the last change", "Show missing information"],
 };
+
+/** Retailer › product › field of a proposal, for the "working on" breadcrumb; only the parts that are known. */
+export function focusLabel(proposal: Proposal, review: ReviewState | null, lang: Lang = "hinglish"): string[] {
+  const back = restoredRow(proposal);
+  if (back) return [retailerName(review, back.groupId), back.name].filter((x): x is string => Boolean(x));
+  const { a, change, product, retailer, f } = describe(proposal, review);
+  if (a.action === "add_order_line") return [storedRetailer(review, a.retailer), a.product_name].filter((x): x is string => typeof x === "string" && x.length > 0);
+  const fieldWord = change?.target.field && a.action !== "move_order_line" && a.action !== "remove_order_line" ? (lang === "english" ? f.en : f.of.replace(/^(ki|ka) /, "")) : null;
+  return [retailer, product, fieldWord].filter((x): x is string => Boolean(x));
+}

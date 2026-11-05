@@ -3,6 +3,7 @@ import { normaliseUnit } from "@/domain/fields";
 import { WAV_SAMPLE_RATE, describeWav, wavData, wavFromPcm16 } from "@/lib/wav";
 import { FOCUSED_LINE, SpeechError, type CommandInterpreter, type InterpretContext, type Interpretation, type SpeechInput, type SpeechResult, type SpeechToText, type TextToSpeech } from "./ports";
 import { fromCodeMixed } from "./codemix";
+import { understandCommand, type Understood } from "./understand";
 
 /**
  * Offline voice components for development and tests (no network, no cost).
@@ -128,6 +129,18 @@ export function readNumber(words: string[]): { value: string; used: number } | n
   return any ? { value: sign + String(total + current), used: i } : null;
 }
 
+/**
+ * Gnani sometimes joins a Hindi/Punjabi case word to a name ("attadi" for "atta di", "colgateki"). Split it off only
+ * when what is left is exactly a word of a retailer or product name on this document (D-079); nothing else changes.
+ */
+export function splitJoinedCaseWords(text: string, context: Pick<InterpretContext, "retailers" | "products">): string {
+  const known = new Set([...(context.retailers ?? []), ...(context.products ?? []).map((p) => p.name)].flatMap((n) => n.toLowerCase().split(/[^\p{L}\p{N}]+/u)).filter((w) => w.length >= 3));
+  return text.replace(/\p{L}+/gu, (w) => {
+    const m = w.toLowerCase().match(/^(\p{L}{3,}?)(di|da|de|ki|ka|ke|ko|nu|ne)$/u);
+    return m && !known.has(w.toLowerCase()) && known.has(m[1]) ? `${w.slice(0, m[1].length)} ${w.slice(m[1].length)}` : w;
+  });
+}
+
 const strip = (s: string) => s.trim().replace(/^(?:the|a|an)\s+/i, "").replace(/[.?!,]+$/, "").trim();
 /** "this product", "that line", "it" … → the line the employee has selected. */
 const DEICTIC = /^(?:(?:this|that|the selected|the current|selected|current)(?:\s+(?:product|line|item|row))?|it)$/i;
@@ -249,7 +262,7 @@ export class RuleBasedInterpreter implements CommandInterpreter {
 
   /** `codeMixed` is set when re-reading a code-mixed command's English form (no second rewrite). */
   async interpret(text: string, context: InterpretContext, codeMixed = false): Promise<Interpretation> {
-    const t = normaliseSpokenNumbers(text)
+    const t = splitJoinedCaseWords(normaliseSpokenNumbers(text), context)
       .trim()
       .replace(/\s+/g, " ")
       .replace(/^(?:please|ok(?:ay)?|hey)[, ]+/i, "")
@@ -328,6 +341,11 @@ export class RuleBasedInterpreter implements CommandInterpreter {
       return { kind: "query", query: "needs_review" };
     }
 
+    // Change commands said naturally, in any order and language (D-079), are understood from their parts. The exact
+    // rules below go first (they keep their notes on misheard numbers, delivery clauses and misheard names); whatever
+    // they cannot read is understood from its parts instead of being refused — or asked about, one part at a time.
+    const understood = codeMixed ? null : understandCommand(t, context);
+
     if ((m = t.match(/^(?:change|set|update|make)\s+(.+)$/i))) {
       const slots = parseUpdate(m[1], context);
       if (slots && "reason" in slots) return { kind: "unsupported", reason: slots.reason };
@@ -358,7 +376,7 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     // Code-mixed Hindi/Punjabi/English (D-050): only after the English rules found nothing.
     if (!codeMixed) {
       const mixed = fromCodeMixed(t, (spoken) => looksLikeRetailer(spoken, context));
-      if (mixed && "reason" in mixed) return { kind: "unsupported", reason: mixed.reason };
+      if (mixed && "reason" in mixed) return understood ? this.fromUnderstood(understood) : { kind: "unsupported", reason: mixed.reason };
       if (mixed?.action) return this.ok(mixed.action, [mixed.understood, ...mixed.notes]);
       if (mixed?.english) {
         const r = await this.interpret(mixed.english, context, true);
@@ -366,10 +384,17 @@ export class RuleBasedInterpreter implements CommandInterpreter {
           const alternatives = [...(mixed.alternatives ?? []), ...(r.alternatives ?? [])];
           return { kind: "action", action: r.action, notes: [mixed.understood, ...mixed.notes, ...(r.notes ?? [])], ...(alternatives.length ? { alternatives } : {}) };
         }
-        return r;
+        return r.kind === "unsupported" && understood ? this.fromUnderstood(understood) : r;
       }
     }
+    if (understood) return this.fromUnderstood(understood);
     return { kind: "unsupported", reason: "I could not understand that as an order change. Try e.g. \"Change Colgate quantity to 30 for Raju General Store\"." };
+  }
+
+  private fromUnderstood(u: Understood): Interpretation {
+    if (u.kind === "ask") return u;
+    const r = this.ok(u.action, u.notes, u.alternatives);
+    return r.kind === "action" ? { ...r, certain: u.certain, carry: u.carry } : r;
   }
 
   private ok(candidate: Record<string, unknown>, notes: string[] = [], alternatives: string[] = []): Interpretation {

@@ -18,6 +18,7 @@ import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@
 import { suggestByVariant } from "@/domain/spoken-variants";
 import { NOT_SAVED } from "./voice/codemix";
 import { doubtQuestion, mergeAlternatives, soundAlikeNumbers } from "./voice/number-doubt";
+import type { Carry, Missing } from "./voice/understand";
 import type { ProposedAction } from "@/domain/orders";
 import { summariseRetailers, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
@@ -40,6 +41,7 @@ import {
   wavDurationSeconds,
   type CommandInterpreter,
   type CommandQuery,
+  type Interpretation,
   type NavigationTarget,
   type SpeechLanguage,
   type SpeechToText,
@@ -153,7 +155,14 @@ export interface BatchView {
 
 /** Machine-readable result of previewing or interpreting a change or command. */
 export type ActionOutcome =
-  | { status: "proposal_created"; proposal: Proposal; replayed?: boolean }
+  | { status: "proposal_created"; proposal: Proposal; replayed?: boolean; carry?: Carry }
+  /** Applied at once (voice-first, D-079): every part was clear. Audited like a confirmed proposal; undo works the same. */
+  | { status: "applied"; proposal: Proposal; view: BatchView; transcript: string | null; replayed?: boolean; carry?: Carry }
+  /**
+   * One part of a change is missing or unclear (D-079): the question is about exactly that part. `options` are the
+   * numbers to choose from when the number itself is in doubt; `carry` is sent back with the answer.
+   */
+  | { status: "ask"; missing: Missing; message: string; options?: string[]; carry: Carry; transcript: string | null }
   | {
       status: "clarification_required";
       slot: "retailer" | "product" | "to_retailer";
@@ -169,6 +178,8 @@ export type ActionOutcome =
       /** Answer with POST …/clarifications/:id/resolve { candidateId }. Null when there is nothing to choose from (not found). */
       clarificationId: string | null;
       expiresAt: string | null;
+      /** What the command was about, sent back with a spoken answer (D-079). */
+      carry?: Carry;
     }
   | { status: "unsupported"; reason: string; transcript: string | null }
   /** Read-only answer to a question ("what needs review?"); nothing was changed. */
@@ -236,8 +247,13 @@ export interface CommandInput {
   text?: string;
   transcriptionId?: string;
   requestId?: string;
-  /** The line the employee has selected ("this product"); validated against the batch. */
-  context?: { focusedRowId?: string };
+  /**
+   * The line the employee has selected ("this product"); validated against the batch. `carry`: what the previous
+   * command was about (names, resolved again); `chosenValue`: a number the employee picked from the ones offered.
+   */
+  context?: { focusedRowId?: string; carry?: Carry; chosenValue?: string };
+  /** Voice-first screen (D-079): apply a complete, unambiguous, clearly heard change without asking again. */
+  directApply?: boolean;
 }
 
 /** Corrections a user can undo by voice, by the audit action that recorded them. */
@@ -294,6 +310,59 @@ function valueCheckOf(batch: Batch, ops: { op: string }[], via: ChangeVia, doubt
   return { field: op.field, value: op.value, before: current?.value === null || current?.value === undefined ? null : String(current.value), mustRetype };
 }
 const orgOf = (b: { orgId?: string }) => b.orgId ?? LEGACY_ORG_ID;
+
+/** The number a spoken update or addition would set, if any. */
+function spokenValue(action: Action): string | null {
+  if (action.action === "update_order_line" && (action.field === "quantity" || action.field === "selling_rate") && action.new_value !== null) return String(action.new_value);
+  if (action.action === "add_order_line") return String(action.quantity);
+  return null;
+}
+
+/** The conversation's subject from an older rule's action (names as said; the server resolves them again). */
+function carryOf(action: DataAction): Carry {
+  const name = (r: unknown) => (typeof r === "string" ? r : undefined);
+  switch (action.action) {
+    case "update_order_line":
+      return { action: "update", product: name(action.product), retailer: name(action.retailer), field: action.field === "selling_rate" ? "selling_rate" : action.field === "unit" ? "unit" : "quantity" };
+    case "add_order_line":
+      return { action: "add", product: action.product_name, retailer: name(action.retailer) };
+    case "remove_order_line":
+      return { action: "remove", product: name(action.product), retailer: name(action.retailer) };
+    case "move_order_line":
+      return { action: "move", product: name(action.product), retailer: name(action.retailer), toRetailer: name(action.to_retailer) };
+    default:
+      return {};
+  }
+}
+
+/** The line and retailer a proposal actually targets, with their stored names, for the next command's context. */
+function carryFromProposal(proposal: Proposal, review: NonNullable<Batch["review"]>): Carry | undefined {
+  const op = proposal.ops[0] as { op: string; rowId?: string; groupId?: string; field?: string; values?: { productName: string } } | undefined;
+  if (!op) return undefined;
+  const row = op.rowId ? review.rows.find((r) => r.id === op.rowId) : undefined;
+  const groupId = row?.groupId ?? op.groupId;
+  const retailer = review.groups.find((g) => g.id === groupId)?.retailerName.value ?? undefined;
+  const product = row?.productName.value ?? op.values?.productName ?? undefined;
+  const kind = proposal.action.action;
+  const action = kind === "update_order_line" ? "update" : kind === "add_order_line" ? "add" : kind === "remove_order_line" ? "remove" : kind === "move_order_line" ? "move" : undefined;
+  const field = op.field === "rate" ? "selling_rate" : op.field === "unit" ? "unit" : op.field === "quantity" ? "quantity" : undefined;
+  return { ...(action ? { action } : {}), ...(retailer ? { retailer } : {}), ...(product ? { product } : {}), ...(field ? { field } : {}) };
+}
+
+/** A number picked on screen, completing the previous command (D-079). */
+function fromChosenValue(value: string, carry: Carry): Interpretation {
+  if (carry.action === "add" && carry.retailer && carry.product && carry.unit) {
+    return { kind: "action", action: { action: "add_order_line", retailer: carry.retailer, product_name: carry.product, quantity: value, unit: carry.unit }, certain: true, carry };
+  }
+  if (!carry.product) return { kind: "unsupported", reason: "Which product? Say the whole change again." };
+  return {
+    kind: "action",
+    action: { action: "update_order_line", product: carry.product, field: carry.field ?? "quantity", new_value: value, new_status: "present", ...(carry.retailer ? { retailer: carry.retailer } : {}) },
+    certain: true,
+    carry: { ...carry, value },
+  };
+}
+
 
 /**
  * Application service: the only code that changes stored data. Every public
@@ -369,7 +438,7 @@ export class BatchService {
       confirmProposal: (batchId: string, proposalId: string, opts: { confirmedValue?: string } = {}) => this.confirmProposal(actor, batchId, proposalId, opts),
       correctProposal: (batchId: string, proposalId: string, value: string) => this.correctProposal(actor, batchId, proposalId, value),
       rejectProposal: (batchId: string, proposalId: string) => this.rejectProposal(actor, batchId, proposalId),
-      resolveClarification: (batchId: string, clarificationId: string, candidateId: string) => this.resolveClarification(actor, batchId, clarificationId, candidateId),
+      resolveClarification: (batchId: string, clarificationId: string, candidateId: string, opts?: { prefill?: boolean }) => this.resolveClarification(actor, batchId, clarificationId, candidateId, opts),
       cancelClarification: (batchId: string, clarificationId: string) => this.cancelClarification(actor, batchId, clarificationId),
       openProposals: (batchId: string) => this.openProposals(actor, batchId),
       proposeRevert: (batchId: string, eventId: string) => this.previewAction(actor, batchId, { action: "revert_change", audit_event_id: eventId }, "manual", {}),
@@ -625,7 +694,7 @@ export class BatchService {
     batchId: string,
     rawAction: unknown,
     via: ChangeVia,
-    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; alternatives?: string[]; corrected?: boolean; batch?: Batch },
+    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; alternatives?: string[]; corrected?: boolean; prefill?: boolean; batch?: Batch },
   ): Promise<ActionOutcome> {
     const parsed = ActionSchema.safeParse(rawAction);
     if (!parsed.success) {
@@ -682,10 +751,11 @@ export class BatchService {
       await this.deps.repo.saveClarification(clarification, undefined, [this.clarificationEvent(batch, actor.userId, clarification, "clarification_requested")]);
       return { ...base, clarificationId: clarification.id, expiresAt: clarification.expiresAt };
     }
-    // A number the employee typed as a correction is theirs: it is not asked for again.
-    const valueCheck = extra.corrected ? valueCheckOf(batch, plan.ops, "text_command", false) : valueCheckOf(batch, plan.ops, via, Boolean(extra.notes?.length));
+    // A number the employee typed as a correction is theirs, and on the voice-first screen a number already checked for
+    // doubt is shown filled in (D-079): neither is asked for again.
+    const valueCheck = extra.corrected || extra.prefill ? valueCheckOf(batch, plan.ops, "text_command", false) : valueCheckOf(batch, plan.ops, via, Boolean(extra.notes?.length));
     // A spoken number that sounds like another ("34" / "30 for", "fourteen" / "forty") names both (D-068).
-    if (valueCheck && via === "voice" && !extra.corrected) {
+    if (valueCheck && via === "voice" && !extra.corrected && !extra.prefill) {
       const alternatives = mergeAlternatives(valueCheck.value, extra.alternatives, soundAlikeNumbers(valueCheck.value));
       if (alternatives.length) valueCheck.alternatives = alternatives;
     }
@@ -841,7 +911,7 @@ export class BatchService {
    * question expired, was cancelled or answered differently, or the document changed.
    * A retried identical answer returns the same result without creating anything new.
    */
-  async resolveClarification(actor: Actor, batchId: string, clarificationId: string, candidateId: string): Promise<ActionOutcome> {
+  async resolveClarification(actor: Actor, batchId: string, clarificationId: string, candidateId: string, opts: { prefill?: boolean } = {}): Promise<ActionOutcome> {
     const batch = await this.requireBatch(actor, batchId);
     const c = await this.requireClarification(actor, batchId, clarificationId);
     if (c.status === "resolved") return this.replayClarification(c, candidateId);
@@ -873,7 +943,8 @@ export class BatchService {
     const carried = c.message.split("\n").filter((l) => l.startsWith(NOT_SAVED));
     const all = [...(suggested ? [`You chose "${chosen.label}" for the heard "${c.query}". Check the number before applying.`] : []), ...carried];
     const notes = all.length ? all : undefined;
-    const outcome = await this.previewAction(actor, batchId, withChosenTarget(c.action, c.slot, candidateId), c.via, { transcript: c.transcript, transcriptionId: c.transcriptionId, notes, batch });
+    // Voice-first (D-079): the number already heard is shown filled in — except after a misheard-name suggestion (D-051).
+    const outcome = await this.previewAction(actor, batchId, withChosenTarget(c.action, c.slot, candidateId), c.via, { transcript: c.transcript, transcriptionId: c.transcriptionId, notes, prefill: opts.prefill && !suggested, batch });
     const resolution = {
       candidateId,
       proposalId: outcome.status === "proposal_created" ? outcome.proposal.id : null,
@@ -1146,6 +1217,7 @@ export class BatchService {
         return { status: "info", message: info[batch.status] ?? "This document has already been read.", transcript: text };
       }
       case "action":
+      case "ask":
       case "undo":
       case "approve":
         return batch
@@ -1163,11 +1235,19 @@ export class BatchService {
 
     const batch = await this.requireBatch(actor, batchId);
     // A retried command returns the proposal it already produced (no second interpretation).
-    const fp = fingerprint({ text: input.transcriptionId ? null : text, transcriptionId, focusedRowId: input.context?.focusedRowId ?? null });
+    const fp = fingerprint({
+      text: input.transcriptionId ? null : text,
+      transcriptionId,
+      focusedRowId: input.context?.focusedRowId ?? null,
+      ...(input.context?.carry ? { carry: input.context.carry } : {}),
+      ...(input.context?.chosenValue ? { chosenValue: input.context.chosenValue } : {}),
+    });
     if (input.requestId) {
       const existing = await this.deps.repo.findProposalByRequestId(batchId, input.requestId);
       if (existing) {
         if (existing.createdBy !== actor.userId || existing.requestFingerprint !== fp) throw this.keyReused();
+        // A retried direct change returns what it did; it is never applied twice.
+        if (existing.status === "applied") return { status: "applied", proposal: existing, view: await this.viewOf(batch), transcript: existing.transcript, replayed: true };
         return { status: "proposal_created", proposal: existing, replayed: true };
       }
     }
@@ -1175,19 +1255,31 @@ export class BatchService {
       throw new ServiceError("INVALID_STATE", `Changes are only possible while the document is in review (it is "${batch.status}").`);
     }
     const review = batch.review;
+    const focusedRow = review.rows.find((r) => r.id === input.context?.focusedRowId);
+    const carry = input.context?.carry;
     const context = {
       retailers: review.groups.map((g) => g.retailerName.value ?? g.retailerName.raw ?? "").filter(Boolean),
       products: review.rows.map((r) => ({
         name: r.productName.value ?? r.productName.raw ?? "",
         retailer: review.groups.find((g) => g.id === r.groupId)?.retailerName.value ?? null,
+        quantity: r.quantity.value === null ? null : String(r.quantity.value),
+        unit: r.unit.value === null ? null : String(r.unit.value),
       })),
+      // "Is retailer": the selected line's retailer, else the one the conversation was about (only if it is on this document).
+      focusedRetailer:
+        (focusedRow ? review.groups.find((g) => g.id === focusedRow.groupId)?.retailerName.value : null) ??
+        (carry?.retailer && review.groups.some((g) => g.retailerName.value === carry.retailer) ? carry.retailer : null),
+      focusedProduct: Boolean(focusedRow),
+      ...(carry ? { carry } : {}),
     };
     if (!this.limiter.take(`interpret:${actor.orgId}:${actor.userId}`)) {
       throw new ServiceError("RATE_LIMITED", "Too many commands. Wait a minute and try again.");
     }
     let interpretation;
     try {
-      interpretation = await interpreter.interpret(text, context);
+      // A number chosen on screen completes the previous command; it is what the employee picked, not a recognition.
+      const chosen = input.context?.chosenValue;
+      interpretation = chosen && carry ? fromChosenValue(chosen, carry) : await interpreter.interpret(text, context);
     } catch (error) {
       if (error instanceof InterpreterError) throw new ServiceError("INTERPRETER_FAILED", error.message);
       console.error("interpreter error", error instanceof Error ? error.message : "unknown");
@@ -1199,6 +1291,9 @@ export class BatchService {
       case "unsupported":
         await reject("unsupported", interpretation.reason);
         return { status: "unsupported", reason: interpretation.reason, transcript: text };
+      case "ask":
+        await reject("needs_info", interpretation.reason);
+        return { status: "ask", missing: interpretation.missing, message: interpretation.reason, ...(interpretation.options ? { options: interpretation.options } : {}), carry: interpretation.carry, transcript: text };
       case "query":
         return { ...this.answer(review, interpretation.query), transcript: text };
       case "navigate":
@@ -1232,7 +1327,10 @@ export class BatchService {
         let action: Action;
         let notes: string[] = [];
         let alternatives: string[] | undefined;
+        let certain = false;
+        let nextCarry: Carry | undefined;
         if (interpretation.kind === "undo") {
+          certain = true; // undo names its own target; it is applied like any change and can itself be undone
           const undo = await this.planUndo(actor, batch);
           if ("reason" in undo) {
             await reject("undo_not_possible", undo.reason);
@@ -1243,6 +1341,10 @@ export class BatchService {
           action = interpretation.action;
           notes = interpretation.notes ?? [];
           alternatives = interpretation.alternatives;
+          nextCarry = interpretation.carry ?? carryOf(interpretation.action);
+          // Older rules say nothing about certainty: only a number read without doubt counts (D-079).
+          certain = interpretation.certain ?? (!alternatives?.length && notes.every((n) => /^Understood from|was read as/.test(n)));
+          if (input.context?.chosenValue) certain = true;
           if ("product" in action && typeof action.product === "object" && action.product.id === FOCUSED_LINE.id) {
             const focused = input.context?.focusedRowId;
             if (!focused || !review.rows.some((r) => r.id === focused)) {
@@ -1254,15 +1356,44 @@ export class BatchService {
             action = { ...action, product: { id: focused } };
           }
         }
+        // Voice-first (D-079): a number that may have been misheard is asked about with the choices, never applied.
+        if (input.directApply && !input.context?.chosenValue && interpretation.kind === "action") {
+          const value = spokenValue(action);
+          // The structure-free reader already judged the number by how it was said ("tees" is clear, "30" may be 13);
+          // the older rules did not, so every 13–19 / 30–90 they read is treated as a sound-alike (D-068).
+          const judged = interpretation.certain !== undefined || notes.some((n) => /^"[^"]+" was read as \d/.test(n));
+          const options = value ? mergeAlternatives(value, alternatives, judged ? [] : soundAlikeNumbers(value)) : [];
+          if (value && options.length) {
+            const message = `Did you mean ${[value, ...options].join(" or ")}? Choose the number, or say it again.`;
+            await reject("needs_info", message);
+            return { status: "ask", missing: "which_number", message, options: [value, ...options], carry: { ...(nextCarry ?? {}), value: undefined }, transcript: text };
+          }
+        }
         let outcome: ActionOutcome;
         try {
-          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes, alternatives, batch });
+          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes, alternatives, prefill: input.directApply, batch });
         } catch (error) {
           if (error instanceof ServiceError && (error.code === "VALIDATION_FAILED" || error.code === "REVERT_NOT_POSSIBLE")) await reject("invalid", error.message);
           throw error;
         }
-        if (outcome.status === "clarification_required") await reject("clarification_required", outcome.message);
-        return outcome;
+        if (outcome.status === "clarification_required") {
+          await reject("clarification_required", outcome.message);
+          return nextCarry ? { ...outcome, carry: nextCarry } : outcome;
+        }
+        if (outcome.status !== "proposal_created") return outcome;
+        const resolvedCarry = carryFromProposal(outcome.proposal, review) ?? nextCarry;
+        // Applied at once only when the whole command was clear: a value change, an addition or an undo. Removing or
+        // moving a line still asks once (one tap); nothing is ever approved or populated here.
+        const direct = input.directApply && certain && ["update_order_line", "add_order_line", "revert_change"].includes(outcome.proposal.action.action);
+        if (!direct || outcome.proposal.status !== "pending") return { ...outcome, ...(resolvedCarry ? { carry: resolvedCarry } : {}) };
+        try {
+          const decision = await this.confirmProposal(actor, batchId, outcome.proposal.id, { confirmedValue: outcome.proposal.valueCheck?.value });
+          return { status: "applied", proposal: decision.proposal, view: decision.view, transcript: text, ...(resolvedCarry ? { carry: resolvedCarry } : {}) };
+        } catch (error) {
+          // The document changed in between: the change stays waiting for the employee, as before.
+          if (error instanceof ServiceError && (error.code === "CONFLICT" || error.code === "STALE_REVISION")) return { ...outcome, ...(resolvedCarry ? { carry: resolvedCarry } : {}) };
+          throw error;
+        }
       }
     }
   }

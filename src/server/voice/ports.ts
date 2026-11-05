@@ -1,4 +1,5 @@
 import type { DataAction } from "@/domain/actions";
+import type { Carry, Missing } from "./understand";
 
 /**
  * Voice pipeline ports (D-022). Speech recognition only produces text; command
@@ -119,7 +120,14 @@ export class SpeechError extends Error {
 /** Names the interpreter may use to recognise references (no ids are shared with it). */
 export interface InterpretContext {
   retailers: string[];
-  products: { name: string; retailer: string | null }[];
+  /** Each line's stored quantity and unit let a spoken number be checked against the line (D-079). */
+  products: { name: string; retailer: string | null; quantity?: string | null; unit?: string | null }[];
+  /** "Is retailer": the retailer the conversation is on (validated by the server), if any. */
+  focusedRetailer?: string | null;
+  /** True when a line is selected ("isko", "this product"). */
+  focusedProduct?: boolean;
+  /** What the previous command was about, so a follow-up can leave parts out (D-079). */
+  carry?: Carry;
 }
 
 /** Placeholder product ref for "this product": the service swaps in the employee's selected line (validated) or asks. */
@@ -141,7 +149,17 @@ export type CommandQuery = "needs_review" | "missing_info" | "summary" | "quanti
 export type Interpretation =
   /** `notes`: things the employee should double-check, shown with the confirmation (e.g. a possibly misheard number).
    *  `alternatives`: other numbers the spoken value may have been ("34" heard for "thirty for"), D-068. */
-  | { kind: "action"; action: DataAction; notes?: string[]; alternatives?: string[] }
+  | {
+      kind: "action";
+      action: DataAction;
+      notes?: string[];
+      alternatives?: string[];
+      /** Every part was heard clearly and fits the document: may be applied without asking again (D-079). */
+      certain?: boolean;
+      carry?: Carry;
+    }
+  /** A change command with one part missing or unclear: ask exactly that (D-079). `options`: numbers to choose from. */
+  | { kind: "ask"; missing: Missing; reason: string; carry: Carry; options?: string[] }
   | { kind: "query"; query: CommandQuery }
   | { kind: "undo" }
   | { kind: "approve" }

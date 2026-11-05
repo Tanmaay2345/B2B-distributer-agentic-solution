@@ -75,7 +75,7 @@ suite("code-mix recordings through the real routes (replayed Gnani transcripts)"
 
   it("c02 (number lost) and c04 (no product) are refused with a reason; nothing changes", async () => {
     const c02 = await run("c02");
-    expect(c02.outcome).toMatchObject({ status: "unsupported", reason: expect.stringMatching(/No quantity was heard/) });
+    expect(c02.outcome).toMatchObject({ status: "ask", missing: "value" }); // D-079: asked for, not refused
     const c04 = await run("c04");
     expect(c04.outcome).toMatchObject({ status: "unsupported", reason: expect.stringMatching(/^Which product\?/) });
     expect((await c04.stored()).orders).toEqual([]);

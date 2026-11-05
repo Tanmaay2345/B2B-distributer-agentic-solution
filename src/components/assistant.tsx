@@ -53,6 +53,31 @@ export const transcriptLabel = (spoken: boolean) => (spoken ? "Spoken — heard 
  * A proposed change waiting for the employee's decision. Nothing has been changed:
  * only "confirm" applies it, through the backend's revision and status checks.
  */
+/**
+ * Digit buttons for the exact-number check on the voice-first screen (D-078): the same check as the text box (D-033) —
+ * nothing is pre-filled for a possibly misheard number — without a keyboard. The entered number is shown in `id`.
+ */
+export function NumberPad({ id, value, disabled, lang, onChange }: { id: string; value: string; disabled: boolean; lang: "english" | "hinglish"; onChange: (value: string) => void }) {
+  const press = (key: string) => {
+    if (key === "back") return onChange(value.slice(0, -1));
+    if (key === "." && value.includes(".")) return;
+    if (value.length >= 10) return;
+    onChange(value + key);
+  };
+  return (
+    <span className="number-pad">
+      <output id={id} className="number-pad-value" aria-live="polite">{value || "–"}</output>
+      <span className="number-pad-keys" role="group" aria-label="Number buttons">
+        {["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "back"].map((k) => (
+          <button key={k} type="button" className="btn key" disabled={disabled} aria-label={k === "back" ? (lang === "hinglish" ? "Aakhri number mitaiye" : "Delete last digit") : k} onClick={() => press(k)}>
+            {k === "back" ? "⌫" : k}
+          </button>
+        ))}
+      </span>
+    </span>
+  );
+}
+
 export function ProposalCard({
   proposal,
   busy,
@@ -62,6 +87,7 @@ export function ProposalCard({
   lang = "english",
   question,
   confirmText,
+  numberPad = false,
 }: {
   proposal: Proposal;
   busy: boolean;
@@ -73,6 +99,8 @@ export function ProposalCard({
   lang?: "english" | "hinglish";
   question?: string;
   confirmText?: string;
+  /** Voice-first screen (D-078): the exact number is entered on on-screen digit buttons instead of a text box. */
+  numberPad?: boolean;
 }) {
   const hi = lang === "hinglish";
   const check = proposal.valueCheck;
@@ -112,7 +140,11 @@ export function ProposalCard({
           <label htmlFor={`value-${proposal.id}`}>
             {valueCheckLabel(check, lang)}
           </label>{" "}
-          <input id={`value-${proposal.id}`} inputMode="decimal" maxLength={20} value={value} disabled={busy} onChange={(e) => setValue(e.target.value)} />
+          {numberPad ? (
+            <NumberPad id={`value-${proposal.id}`} value={value} disabled={busy} lang={lang} onChange={setValue} />
+          ) : (
+            <input id={`value-${proposal.id}`} inputMode="decimal" maxLength={20} value={value} disabled={busy} onChange={(e) => setValue(e.target.value)} />
+          )}
           <span className="small muted">{hi ? ` pehle ${check.before ?? "khaali ya padha nahi gaya"}` : ` was ${check.before ?? "not set or unreadable"}`}</span>
         </p>
       )}
@@ -445,12 +477,15 @@ export function WaitingProposals({
   busy,
   onDecide,
   onDismissClosed,
+  numberPad = false,
 }: {
   proposals: Proposal[];
   closed: Proposal[];
   busy: boolean;
   onDecide: (proposal: Proposal, confirm: boolean, confirmedValue?: string) => void;
   onDismissClosed: () => void;
+  /** Voice-first screen (D-078): digit buttons instead of a text box for the exact-number check. */
+  numberPad?: boolean;
 }) {
   if (proposals.length === 0 && closed.length === 0) return null;
   return (
@@ -473,7 +508,7 @@ export function WaitingProposals({
           <h2 id="waiting-h">Changes waiting for your decision ({proposals.length})</h2>
           <p className="small muted">You proposed these earlier. Nothing has been applied; each one is checked again when you decide.</p>
           {proposals.map((p) => (
-            <ProposalCard key={p.id} proposal={p} busy={busy} label={`Waiting change: ${p.preview.summary}`} onDecide={(c, v) => onDecide(p, c, v)} />
+            <ProposalCard key={p.id} proposal={p} busy={busy} label={`Waiting change: ${p.preview.summary}`} numberPad={numberPad} onDecide={(c, v) => onDecide(p, c, v)} />
           ))}
         </section>
       )}

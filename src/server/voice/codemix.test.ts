@@ -35,8 +35,9 @@ describe("code-mixed commands → the interpreter's English forms", () => {
 
   it("missing parts are named, not filled in; an unmatched mixed sentence names what was and was not understood", async () => {
     expect(await interpret("Colgate quantity thirty kar do")).toMatchObject({ kind: "action", action: { action: "update_order_line", product: "colgate", new_value: "30" } }); // retailer resolved or asked by the server
-    expect(await interpret("Raju General Store ke liye quantity thirty kar do")).toMatchObject({ kind: "unsupported", reason: expect.stringMatching(/^Which product\? .* names the retailer raju general store but no product/) });
-    expect(await interpret("Raju General Store lai Colgate de thirty add kar do")).toMatchObject({ kind: "unsupported", reason: expect.stringMatching(/No unit was heard/) });
+    // D-079: a missing part is asked for (one question), not refused.
+    expect(await interpret("Raju General Store ke liye quantity thirty kar do")).toMatchObject({ kind: "ask", missing: "product", reason: expect.stringMatching(/^Which product at Raju General Store\?/) });
+    expect(await interpret("Raju General Store lai Colgate de thirty add kar do")).toMatchObject({ kind: "ask", missing: "unit", carry: { value: "30" } });
     expect(await interpret("Raju General Store ke liye Colgate ko dekh lo")).toMatchObject({ kind: "unsupported", reason: expect.stringMatching(/I understood the retailer as "raju general store" but could not understand "colgate ko dekh lo"\. Supported mixed-language commands:/) });
   });
 
@@ -46,15 +47,16 @@ describe("code-mixed commands → the interpreter's English forms", () => {
 
   it("real Gnani transcripts: a misheard product passes through unchanged (asked back by the server), never replaced", async () => {
     expect(await interpret("raju general store ke liye kalgat quantity 30 kar do")).toMatchObject({ kind: "action", action: { product: "kalgat", new_value: "30" } });
-    expect(await interpret("raju general store lee kalgat de boxes add kar do")).toMatchObject({ kind: "unsupported", reason: expect.stringMatching(/No quantity was heard for the addition \("boxes"\)/) });
+    expect(await interpret("raju general store lee kalgat de boxes add kar do")).toMatchObject({ kind: "ask", missing: "value", reason: expect.stringMatching(/How many should be added\?/) });
     expect(await interpret("sharma store mein five cartoons add karo baki kal bhejna")).toMatchObject({ kind: "unsupported", reason: expect.stringMatching(/^Which product\?/) });
   });
 
   it("numbers: Hindi and Punjabi words in the quantity slot only; 'kar do' is never read as 2; unclear numbers are refused", async () => {
     expect(await interpret("Raju General Store ke liye Colgate quantity tees kar do")).toMatchObject({ action: { new_value: "30" } });
     expect(await interpret("Raju General Store lai Colgate quantity tih karo")).toMatchObject({ action: { new_value: "30" } });
-    expect(await interpret("Raju General Store ke liye Colgate quantity kar do")).toMatchObject({ kind: "unsupported" });
-    expect(await interpret("Raju General Store ke liye Colgate quantity thirty forty kar do")).toMatchObject({ kind: "unsupported", reason: expect.stringMatching(/No clear quantity was heard \("thirty forty"\)/) });
+    // D-079: the number is asked for; two numbers are offered as a choice — never one picked.
+    expect(await interpret("Raju General Store ke liye Colgate quantity kar do")).toMatchObject({ kind: "ask", missing: "value" });
+    expect(await interpret("Raju General Store ke liye Colgate quantity thirty forty kar do")).toMatchObject({ kind: "ask", missing: "which_number", options: ["30", "40"] });
   });
 
   it("English commands are unchanged (no code-mix note); payments are still refused first", async () => {

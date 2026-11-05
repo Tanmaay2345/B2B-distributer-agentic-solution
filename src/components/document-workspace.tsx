@@ -16,6 +16,7 @@ import type { Proposal, Transcription } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
 import type { AuditEvent } from "@/domain/types";
 import type { ActionOutcome, BatchView, ProposalDecision } from "@/server/service";
+import type { Carry } from "@/server/voice/understand";
 import { DOCUMENTS_HREF, conversationHref, documentHref } from "@/components/opening";
 import { ConversationPanel } from "@/components/conversation";
 import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversation-text";
@@ -30,7 +31,7 @@ const POLL_STATUSES = new Set(["extracting"]);
  * `mode="conversation"` (D-075, /assistant/documents/:id) puts the conversational assistant beside the same tables;
  * every other part — proposals, confirmation, approval, undo, activity — is the same code.
  */
-export function DocumentWorkspace({ id, mode = "review" }: { id: string; mode?: "review" | "conversation" }) {
+export function DocumentWorkspace({ id, mode = "review", autoListen = false }: { id: string; mode?: "review" | "conversation"; autoListen?: boolean }) {
   const router = useRouter();
   const base = `/api/batches/${id}`;
   const [view, setView] = useState<BatchView | null>(null);
@@ -68,10 +69,21 @@ export function DocumentWorkspace({ id, mode = "review" }: { id: string; mode?: 
   const [focus, setFocus] = useState<FocusTarget | null>(null);
   /** Which voice reads the assistant's replies (D-076): a speech service ("gnani", "mock") or the browser's own. */
   const [speechOutput, setSpeechOutput] = useState<string>("browser");
+  /** Whether speech recognition is on here (null until known): the voice screen needs it to listen. */
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean | null>(null);
   const [convoLang, setConvoLang] = useState<Lang>("hinglish");
   useEffect(() => {
     if (mode !== "conversation") return;
-    api<{ speechOutput?: string }>("/api/voice/transcriptions").then((v) => setSpeechOutput(v.speechOutput ?? "browser"), () => setSpeechOutput("browser"));
+    api<{ speechOutput?: string; enabled?: boolean }>("/api/voice/transcriptions").then(
+      (v) => {
+        setSpeechOutput(v.speechOutput ?? "browser");
+        setVoiceEnabled(v.enabled !== false);
+      },
+      () => {
+        setSpeechOutput("browser");
+        setVoiceEnabled(true); // unknown: let the microphone try; a refusal is shown with retry
+      },
+    );
   }, [mode]);
   /** Reply text → audio from the server's speech service; null (browser voice) when it is off or fails. */
   const speakReply = async (text: string): Promise<Blob | null> => {
@@ -249,18 +261,37 @@ export function DocumentWorkspace({ id, mode = "review" }: { id: string; mode?: 
   };
 
   /** Recorded command: transcribed on the server (refused when speech is off), then interpreted like typed text. */
-  const transcribe = async (audio: Uint8Array) => {
+  /** `requestId` is reused when the same recording or transcription is retried, so the server replays it (no second charge or proposal). */
+  const transcribe = async (audio: Uint8Array, requestId = newRequestId()) => {
     const form = new FormData();
     form.append("audio", new Blob([audio as BlobPart], { type: "audio/wav" }), "command.wav");
-    form.append("requestId", newRequestId());
+    form.append("requestId", requestId);
     form.append("batchId", id);
     return (await api<{ transcription: Transcription }>("/api/voice/transcriptions", { method: "POST", body: form })).transcription;
   };
-  const interpret = (transcriptionId: string) => postJson<ActionOutcome>(`${base}/commands`, { transcriptionId, requestId: newRequestId(), context: commandContext() });
+  /** Voice-first (D-079): a clear change comes back already applied — the table and its sweep update like a confirmation. */
+  const settleApplied = (o: ActionOutcome) => {
+    if (o.status === "applied") {
+      markApplied({ status: "applied", proposal: o.proposal, view: o.view });
+      setView(o.view);
+      loadProposals();
+    }
+    return o;
+  };
+  const conversation = mode === "conversation";
+  const interpret = (transcriptionId: string, requestId = newRequestId(), extra?: { carry?: Carry }) =>
+    postJson<ActionOutcome>(`${base}/commands`, {
+      transcriptionId,
+      requestId,
+      ...(conversation ? { directApply: true } : {}),
+      ...(commandContext() || extra?.carry ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}) } } : {}),
+    }).then(settleApplied);
+  const voiceCommand = (text: string, extra?: { carry?: Carry; chosenValue?: string }) =>
+    postJson<ActionOutcome>(`${base}/commands`, { text, requestId: newRequestId(), directApply: true, context: { ...commandContext(), ...extra } }).then(settleApplied);
   const sendVoice = async (audio: Uint8Array) => interpret((await transcribe(audio)).id);
   const resolveClarification = async (clarificationId: string, candidateId: string) => {
     try {
-      return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId });
+      return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId, ...(mode === "conversation" ? { directApply: true } : {}) });
     } catch (e) {
       if (RELOAD_CODES.has((e as ApiError).code)) await load();
       throw e;
@@ -443,24 +474,28 @@ export function DocumentWorkspace({ id, mode = "review" }: { id: string; mode?: 
                 run={runOp}
                 feedback={{ ...feedback, attention: attentionCells(attention, batch.review) }}
                 activeGroupId={focus?.groupId ?? null}
+                activeRowId={focus?.rowId ?? null}
                 attentionGroupIds={new Set(attention.filter((a) => !a.rowId && a.field === "retailerName" && a.groupId).map((a) => a.groupId!))}
                 workingText={WORKING_ON[convoLang]}
+                readOnly
               />
               <p className="small muted">
-                Click a value to correct it yourself. <span className="tag manual">EDITED</span> = changed by you,{" "}
-                <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
+                Changes here are made by voice and saved only after you confirm. To correct a value by hand, <Link href={documentHref(id)}>open it in Retailers</Link>.{" "}
+                <span className="tag manual">EDITED</span> = changed by you, <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
               </p>
               {demoNotice}
             </section>
             <aside className="convo-side">
-              <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} />
+              <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} numberPad />
               <ConversationPanel
                 review={batch.review}
                 issues={issues}
-                disabled={busy}
-                send={(text, requestId) => postJson<ActionOutcome>(`${base}/commands`, { text, requestId, context: commandContext() })}
+                disabled={busy || voiceEnabled === null}
+                voiceEnabled={voiceEnabled !== false}
+                autoListen={autoListen}
                 transcribe={transcribe}
                 interpret={interpret}
+                command={voiceCommand}
                 decide={decideCommand}
                 resolveClarification={resolveClarification}
                 cancelClarification={cancelClarification}

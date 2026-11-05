@@ -69,7 +69,8 @@ describe("update commands: one slot each for product, field, value and retailer"
     ["Change the Colgate quantity for Raju General Store to 30", { product: "Colgate", retailer: "Raju General Store", new_value: "30" }],
     ["Set the quantity of Colgate for Raju General Store to 30", { product: "Colgate", retailer: "Raju General Store", new_value: "30" }],
     ["Update Colgate's quantity to 30 at Raju General Store", { product: "Colgate", retailer: "Raju General Store", new_value: "30" }],
-    ["please make the Hide and Seek qty 13 for Raju General Store", null],
+    // D-079: understood from its parts; 13 sounds like 30, so both are offered and nothing is applied as heard.
+    ["please make the Hide and Seek qty 13 for Raju General Store", { retailer: "Raju General Store", new_value: "13" }],
     ["Change Colgate quantity to thirty for Raju General Store", { new_value: "30", retailer: "Raju General Store" }],
     ["Change Colgate quantity to thirty four for Raju General Store", { new_value: "34", retailer: "Raju General Store" }],
     ["Change Colgate quantity to three hundred for Raju General Store", { new_value: "300", retailer: "Raju General Store" }],
@@ -114,11 +115,15 @@ describe("update commands: one slot each for product, field, value and retailer"
     ["Change Colgate quantity to thirty forty", /more than one number/],
     ["Change Colgate quantity for Annapurna Stores to 30 for Raju General Store", /two retailers/],
     ["Change Colgate quantity and rate to 30", /more than one field/],
-    ["Change Colgate to 30", /could not understand/],
   ])("refuses instead of guessing: %j", async (text, reason) => {
     const out = await parse(text);
     expect(out.kind).toBe("unsupported");
     if (out.kind === "unsupported") expect(out.reason).toMatch(reason);
+  });
+
+  it("D-079: a change without a field word is a quantity change, and a sound-alike number is not certain", async () => {
+    const out = await parse("Change Colgate to 30");
+    expect(out).toMatchObject({ kind: "action", action: { action: "update_order_line", field: "quantity", new_value: "30" }, alternatives: ["13"], certain: false });
   });
 
   it("keeps the number and says so when a unit is spoken after it", async () => {
