@@ -120,7 +120,10 @@ export function FieldCell({
 }
 
 /** `header` is Figma 442:2's wording as drawn (D-061); `spoken`, when set, is what screen readers announce instead. */
-const ROW_COLUMNS: { key: RowFieldKey; label: string; header: string; spoken?: string; required: boolean; num?: boolean }[] = [
+/** A line while the agent applies a read document (D-088): waiting, being applied, or applied. */
+export type AgentRowState = "pending" | "current" | "done";
+
+export const ROW_COLUMNS: { key: RowFieldKey; label: string; header: string; spoken?: string; required: boolean; num?: boolean }[] = [
   { key: "productName", label: "Product / item description", header: "Item name", required: true },
   { key: "quantity", label: "Qty", header: "Quality", spoken: "Quantity", required: true, num: true },
   { key: "unit", label: "Unit", header: "Units", required: true },
@@ -144,7 +147,7 @@ function fire(run: (op: ReviewOp) => Promise<void>, op: ReviewOp) {
   run(op).catch(() => undefined);
 }
 
-const COL_WIDTHS = [173, 144, 150, 175, 228, 185, 64];
+export const COL_WIDTHS = [173, 144, 150, 175, 228, 185, 64];
 const TABLE_WIDTH = COL_WIDTHS.reduce((a, b) => a + b, 0);
 
 /**
@@ -184,6 +187,7 @@ function RowsTable({
   activeRowId,
   readOnly = false,
   comparisons,
+  agentRows,
 }: {
   /** How each line compares with the retailer's earlier records (D-083). */
   comparisons?: Record<string, LineComparison>;
@@ -199,6 +203,7 @@ function RowsTable({
   feedback?: RowFeedback;
   activeRowId?: string | null;
   readOnly?: boolean;
+  agentRows?: ReadonlyMap<string, AgentRowState>;
 }) {
   // A waiting proposal is the current state of its cells: its outline replaces an earlier sweep there.
   const fbClass = (rowId: string, cell: FeedbackCell) =>
@@ -232,6 +237,7 @@ function RowsTable({
             <tr
               key={feedback?.applied.has(row.id) ? `${row.id}@${feedback.appliedKey}` : row.id}
               data-row-id={row.id} // which line the voice assistant's "this product" refers to
+              data-agent={agentRows?.get(row.id)}
               className={activeRowId === row.id ? "working-row" : undefined}
             >
               {ROW_COLUMNS.map((c, ci) => {
@@ -306,6 +312,7 @@ export function ReviewEditor({
   workingText = (retailer) => `The assistant is working on ${retailer}`,
   activeRowId,
   readOnly = false,
+  agentRows,
 }: {
   review: ReviewState;
   issues: Issue[];
@@ -322,6 +329,8 @@ export function ReviewEditor({
   activeRowId?: string | null;
   /** Voice-first screen (D-078): the tables only show the data; changes are made by voice, with confirmation. */
   readOnly?: boolean;
+  /** The agent's progress over the saved lines (D-088). */
+  agentRows?: ReadonlyMap<string, AgentRowState>;
 }) {
   if (readOnly) disabled = true;
   const unassigned = review.rows.filter((r) => r.groupId === null);
@@ -336,7 +345,7 @@ export function ReviewEditor({
             </span>
           </div>
           <div className="group-body">
-            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} />
+            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} agentRows={agentRows} />
           </div>
         </div>
       )}
@@ -402,6 +411,7 @@ export function ReviewEditor({
                 feedback={feedback}
                 activeRowId={activeRowId}
                 readOnly={readOnly}
+                agentRows={agentRows}
               />
               {!readOnly && (
                 <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_row", groupId: g.id })}>

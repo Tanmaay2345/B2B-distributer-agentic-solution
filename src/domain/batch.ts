@@ -44,6 +44,7 @@ export function documentSummary(b: Batch) {
   return {
     id: b.id,
     createdAt: b.createdAt,
+    updatedAt: b.updatedAt,
     status: b.status,
     originalName: b.document.originalName,
     demo: b.extraction?.demo ?? false,

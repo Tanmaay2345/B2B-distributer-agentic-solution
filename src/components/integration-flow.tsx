@@ -5,122 +5,125 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { doneMessage, integrationCounts, placedRetailers, understoodMessage, type PlacementChoice, type PlacementQuestion } from "@/domain/integration";
 import type { BatchStatus, Issue, ReviewState } from "@/domain/types";
 import { RETAILERS_HREF } from "./opening";
-import type { FeedbackCells } from "./row-feedback";
+import type { AgentRowState } from "./review";
 
 /**
- * The document being organised into the retailer tables (D-083). Reading is the only step that takes real time: its
- * progress follows the server. The later steps run on the server in one go, so here they are a short paced reveal of
- * data that is already saved; "Done" is built from that saved state and nothing is claimed before it exists.
+ * The agent working on an uploaded document, from the Figma motion "Agent editing table" (924:1740) (D-088). The server
+ * reports three things: still reading, read and saved, or failed. The states follow those and nothing else: `reading`
+ * lasts exactly as long as the server says so, `applying` shows the lines that are already saved row by row, and
+ * `finishing` ("Its Done") is reached only from saved data. A read that was already shown is never replayed.
  */
-const STAGES = [
-  { title: "Understanding", items: ["Reading the document", "Identifying the retailer", "Extracting product information"] },
-  { title: "Organising", items: ["Matching products", "Mapping quantities and units", "Validating pricing and other fields"] },
-  { title: "Updating", items: ["Adding product information", "Updating fields", "Saving"] },
-];
-/** Index, across all stages, of the item during which table rows appear. */
-const ADDING = 6;
-const LAST = 8;
-
 export interface IntegrationFlow {
-  phase: "off" | "reading" | "organising" | "done";
-  /** The item in progress, counted across all stages. */
-  step: number;
+  phase: "off" | "reading" | "applying" | "finishing" | "done";
   shownRows: number;
 }
 
 const reducedMotion = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 
-export function useIntegrationFlow({ requested, status, review, onDone, tickMs = 420, rowMs = 170 }: { requested: boolean; status: BatchStatus | undefined; review: ReviewState | null; onDone?: () => void; tickMs?: number; rowMs?: number }): IntegrationFlow {
-  const [flow, setFlow] = useState<IntegrationFlow>({ phase: requested ? "reading" : "off", step: 0, shownRows: 0 });
+/** Each finished read plays once in this tab, so a reload or a return visit shows the tables and not the animation. */
+const playedKey = (id: string, readAt: string | undefined) => `agent-applied:${id}:${readAt ?? ""}`;
+function alreadyPlayed(id: string, readAt: string | undefined): boolean {
+  try {
+    return window.sessionStorage.getItem(playedKey(id, readAt)) === "1";
+  } catch {
+    return false; // private window or blocked storage: the worst case is one replay
+  }
+}
+function markPlayed(id: string, readAt: string | undefined) {
+  try {
+    window.sessionStorage.setItem(playedKey(id, readAt), "1");
+  } catch {
+    // see alreadyPlayed
+  }
+}
+
+export function useIntegrationFlow({
+  id,
+  enabled = true,
+  requested,
+  status,
+  stuck = false,
+  review,
+  readAt,
+  onDone,
+  rowMs = 220,
+  revealCapMs = 2400,
+  holdMs = 1800,
+}: {
+  id: string;
+  /** Off on screens that keep their own layout (the conversation). */
+  enabled?: boolean;
+  /** Opened straight after an upload. */
+  requested: boolean;
+  status: BatchStatus | undefined;
+  /** The server says this reading is lost (`canRetryExtraction`), so the agent must stop looking busy. */
+  stuck?: boolean;
+  review: ReviewState | null;
+  /** When the current reading finished (`extraction.completedAt`): tells one read from a retry. */
+  readAt?: string;
+  onDone?: () => void;
+  rowMs?: number;
+  /** A long document still finishes its reveal in this time: the data is saved, nobody should wait for the animation. */
+  revealCapMs?: number;
+  holdMs?: number;
+}): IntegrationFlow {
+  const [flow, setFlow] = useState<IntegrationFlow>({ phase: enabled && requested ? "reading" : "off", shownRows: 0 });
   const total = review?.rows.length ?? 0;
   const finished = useRef(onDone);
   finished.current = onDone;
 
-  useEffect(() => {
-    if (flow.phase !== "reading" || status === undefined) return;
-    if (status === "in_review" && review?.understanding) {
-      setFlow(reducedMotion() ? { phase: "done", step: LAST, shownRows: total } : { phase: "organising", step: 1, shownRows: 0 });
-    } else if (status !== "extracting") {
-      setFlow((f) => ({ ...f, phase: "off" })); // refused, failed or an older document: the page's own state says why
-    }
-  }, [flow.phase, status, review, total]);
+  const reading = enabled && status === "extracting" && !stuck;
+  // Seen here before it was read: a fast read can finish between two status checks, so `extracting` may never be seen.
+  const [unread, setUnread] = useState(false);
+  const watching = flow.phase === "reading" || (flow.phase === "off" && unread);
+  const arrived = enabled && watching && status === "in_review" && Boolean(review?.understanding);
+  const skip = () => alreadyPlayed(id, readAt) || reducedMotion();
 
   useEffect(() => {
-    if (flow.phase !== "organising") return;
-    const revealing = flow.step === ADDING && flow.shownRows < total;
-    const t = setTimeout(
-      () => setFlow((f) => (revealing ? { ...f, shownRows: f.shownRows + 1 } : f.step >= LAST ? { ...f, phase: "done" } : { ...f, step: f.step + 1 })),
-      revealing ? rowMs : tickMs,
-    );
+    if (status !== undefined && status !== "in_review") setUnread(true);
+  }, [status]);
+
+  useEffect(() => {
+    if (status === undefined) return;
+    if (reading) setFlow((f) => (f.phase === "reading" ? f : { phase: "reading", shownRows: 0 })); // also a retry, or a return visit mid-read
+    else if (arrived) setFlow({ phase: skip() ? "done" : "applying", shownRows: skip() ? total : 0 });
+    else if (flow.phase === "reading") setFlow({ phase: "off", shownRows: 0 }); // refused, failed, stuck or an older document: the page says why
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `skip` only reads the id and readAt already listed
+  }, [reading, arrived, status, flow.phase, total, id, readAt]);
+
+  useEffect(() => {
+    if (flow.phase === "applying") markPlayed(id, readAt);
+  }, [flow.phase, id, readAt]);
+
+  useEffect(() => {
+    if (flow.phase !== "applying") return;
+    if (flow.shownRows >= total) {
+      setFlow((f) => ({ ...f, phase: "finishing" }));
+      return;
+    }
+    const t = setTimeout(() => setFlow((f) => ({ ...f, shownRows: f.shownRows + 1 })), Math.min(rowMs, revealCapMs / total));
     return () => clearTimeout(t);
-  }, [flow, total, tickMs, rowMs]);
+  }, [flow, total, rowMs, revealCapMs]);
+
+  useEffect(() => {
+    if (flow.phase !== "finishing") return;
+    const t = setTimeout(() => setFlow((f) => ({ ...f, phase: "done" })), holdMs);
+    return () => clearTimeout(t);
+  }, [flow.phase, holdMs]);
 
   useEffect(() => {
     if (flow.phase === "done") finished.current?.();
   }, [flow.phase]);
 
-  // Saved data arrived in this render: the steps start now, so the finished tables never flash before them.
-  if (flow.phase === "reading" && status === "in_review" && review?.understanding) return { phase: "organising", step: 1, shownRows: 0 };
+  // Decided in this render, so the finished tables never flash before the rows are applied, and a mid-read return never shows a stale screen.
+  if (reading) return flow.phase === "reading" ? flow : { phase: "reading", shownRows: 0 };
+  if (arrived) return skip() ? { phase: "done", shownRows: total } : { phase: "applying", shownRows: 0 };
   return flow;
 }
 
-/** The tables as far as they have been revealed; a retailer appears with its first line. */
-export function revealedReview(review: ReviewState, shown: number): ReviewState {
-  const rows = review.rows.slice(0, shown);
-  return { ...review, rows, groups: review.groups.filter((g) => rows.some((r) => r.groupId === g.id)) };
-}
-
-/** The line just added gets the same green sweep as a saved change. */
-export function revealFeedback(review: ReviewState, shown: number) {
-  const row = review.rows[shown - 1];
-  const applied: FeedbackCells = row ? new Map([[row.id, new Set(["productName", "quantity", "unit", "rate", "discountOrScheme"] as const)]]) : new Map();
-  return { pending: new Map() as FeedbackCells, applied, appliedKey: shown };
-}
-
-function itemDetail(index: number, flow: IntegrationFlow, review: ReviewState | null, issues: Issue[]): string | null {
-  if (!review || flow.step <= index) return index === ADDING && flow.step === ADDING && review ? `${flow.shownRows} of ${review.rows.length}` : null;
-  const blocking = issues.filter((i) => i.severity === "blocking").length;
-  if (index === 1) return placedRetailers(review).map((r) => r.name).join(", ") || "needs your answer";
-  if (index === 2) return `${review.rows.length} line${review.rows.length === 1 ? "" : "s"}`;
-  if (index === 5) return blocking ? `${blocking} detail${blocking === 1 ? "" : "s"} need${blocking === 1 ? "s" : ""} you` : "all clear";
-  return null;
-}
-
-export function IntegrationSteps({ flow, review, issues }: { flow: IntegrationFlow; review: ReviewState | null; issues: Issue[] }) {
-  let index = -1;
-  const current = STAGES.flatMap((s) => s.items)[flow.step];
-  return (
-    <section className="panel integration-steps" aria-label="Organising your document">
-      <p className="visually-hidden" role="status">{current}</p>
-      <ol>
-        {STAGES.map((stage, si) => {
-          const first = si * 3;
-          const state = flow.step > first + 2 ? "done" : flow.step >= first ? "active" : "waiting";
-          return (
-            <li key={stage.title} className={`stage ${state}`}>
-              <strong>Step {si + 1}: {stage.title}</strong>
-              <ul>
-                {stage.items.map((item) => {
-                  index += 1;
-                  const mark = flow.step > index ? "done" : flow.step === index ? "active" : "waiting";
-                  const detail = itemDetail(index, flow, review, issues);
-                  return (
-                    <li key={item} className={mark}>
-                      <span className="mark" aria-hidden="true">{mark === "done" ? "✓" : mark === "active" ? <span className="spinner" /> : "·"}</span>
-                      <span>
-                        {item}
-                        {detail && <span className="muted small"> — {detail}</span>}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </li>
-          );
-        })}
-      </ol>
-    </section>
-  );
+/** Each line's place in the reveal, in reading order. */
+export function agentRowStates(review: ReviewState, shown: number): ReadonlyMap<string, AgentRowState> {
+  return new Map(review.rows.map((row, i) => [row.id, i < shown ? "done" : i === shown ? "current" : "pending"]));
 }
 
 export function UnderstoodCard({ review }: { review: ReviewState }) {

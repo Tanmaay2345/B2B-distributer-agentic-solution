@@ -10,6 +10,7 @@ import { documentHref } from "./opening";
 export interface BatchSummary {
   id: string;
   createdAt: string;
+  updatedAt?: string;
   status: string;
   originalName: string;
   demo: boolean;

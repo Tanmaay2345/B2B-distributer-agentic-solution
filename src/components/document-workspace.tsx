@@ -13,7 +13,8 @@ import { StatusStepper } from "@/components/status";
 import { feedbackCells, type FeedbackCell, type FeedbackCells } from "@/components/row-feedback";
 import { RELOAD_CODES } from "@/components/workflow";
 import { navigationHref } from "@/components/workspace-command";
-import { IntegrationResult, IntegrationSteps, PlacementQuestionCard, UnderstoodCard, revealFeedback, revealedReview, useIntegrationFlow } from "@/components/integration-flow";
+import { AgentApplying, AgentReading } from "@/components/agent-table";
+import { IntegrationResult, PlacementQuestionCard, UnderstoodCard, useIntegrationFlow } from "@/components/integration-flow";
 import { nextQuestion, type PlacementChoice } from "@/domain/integration";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
@@ -126,9 +127,13 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
   /** Control that opened a confirmation, so keyboard focus can return to it afterwards. */
   const trigger = useRef<HTMLElement | null>(null);
   const flow = useIntegrationFlow({
+    id,
+    enabled: mode !== "conversation",
     requested: integrating,
     status: view?.batch.status,
+    stuck: view?.canRetryExtraction,
     review: view?.batch.review ?? null,
+    readAt: view?.batch.extraction?.completedAt ?? undefined,
     onDone: () => router.replace(documentHref(id), { scroll: false }), // a reload shows the tables, not the steps again
   });
   const dialogOpen = Boolean(pending) || askCancelUpload;
@@ -183,11 +188,23 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
     loadProposals();
     api<{ events: AuditEvent[] }>(`${base}/audit`).then((r) => setAudit(r.events), () => setAudit(null));
   }, [base, status, revision, loadProposals]);
+  /** A status check failed while reading: the read itself is on the server, so this is said calmly and checking continues. */
+  const [unreachable, setUnreachable] = useState(false);
   useEffect(() => {
     if (!status || !POLL_STATUSES.has(status)) return;
-    const t = setInterval(load, 1500);
+    const poll = async () => {
+      try {
+        setView(await api<BatchView>(base));
+        setUnreachable(false);
+      } catch (e) {
+        const err = e as ApiError;
+        if (err.code === "UNAUTHENTICATED" || err.code === "NOT_FOUND") setError({ message: err.message, code: err.code }); // checking again cannot help
+        else setUnreachable(true);
+      }
+    };
+    const t = setInterval(poll, 1500);
     return () => clearInterval(t);
-  }, [status, load]);
+  }, [status, base]);
 
   /** Message from the server when reading would use a paid external service (asked before anything is read). */
   const [paidAsk, setPaidAsk] = useState<string | null>(null);
@@ -401,6 +418,7 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
   const restored = waiting.filter((p) => p.id !== assistantProposal?.id && p.id !== pending?.id);
   const undecided = commandPending || restored.length > 0;
   const reviewing = batch.status === "in_review";
+  const agentApplying = flow.phase === "applying" || flow.phase === "finishing";
   const question = nextQuestion(batch.review);
   /** Says plainly that the values are a test answer key or sample data, not an AI reading (D-014). */
   const demoNotice = batch.extraction?.demo ? (
@@ -483,7 +501,7 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
           onCancel={() => setAskCancelUpload(false)}
         />
       )}
-      {!reviewing && docHeader(true)}
+      {!reviewing && flow.phase !== "reading" && docHeader(true)}
       {reviewing && <h1 className="visually-hidden">Review {batch.document.originalName}</h1>}
 
       {error && <ErrorNote error={error} />}
@@ -493,15 +511,14 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
       {!reviewing && demoNotice}
 
       {reviewing && batch.review && (flow.phase === "done" || placementAnswered) && <IntegrationResult review={batch.review} issues={issues} />}
-      {reviewing && flow.phase !== "organising" && question && <PlacementQuestionCard key={`${question.target}@${batch.revision}`} question={question} busy={busy} onAnswer={answerPlacement} />}
+      {reviewing && !agentApplying && question && <PlacementQuestionCard key={`${question.target}@${batch.revision}`} question={question} busy={busy} onAnswer={answerPlacement} />}
 
-      {reviewing && batch.review && flow.phase === "organising" ? (
+      {flow.phase === "reading" ? (
+        <AgentReading key={batch.updatedAt} fileName={batch.document.originalName} startedAt={batch.updatedAt} unreachable={unreachable} />
+      ) : reviewing && batch.review && agentApplying ? (
         <>
           <UnderstoodCard review={batch.review} />
-          <IntegrationSteps flow={flow} review={batch.review} issues={issues} />
-          <section aria-label="Retailer tables being filled">
-            <ReviewEditor review={revealedReview(batch.review, flow.shownRows)} issues={issues} disabled run={runOp} feedback={revealFeedback(batch.review, flow.shownRows)} readOnly />
-          </section>
+          <AgentApplying flow={flow} review={batch.review} issues={issues} needsAnswer={question !== null} />
         </>
       ) : reviewing && batch.review && proposed && mode === "conversation" ? (
         <>
@@ -639,8 +656,7 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
         <div className="workspace">
           {docViewer}
           <div>
-          {flow.phase === "reading" && !view.canRetryExtraction && <IntegrationSteps flow={flow} review={null} issues={[]} />}
-          {flow.phase !== "reading" && POLL_STATUSES.has(batch.status) && !view.canRetryExtraction && (
+          {POLL_STATUSES.has(batch.status) && !view.canRetryExtraction && (
             <div className="banner info" role="status">Reading the document… this usually takes under a minute. If the reading service is busy, this page says so and you can retry or enter the order manually.</div>
           )}
 

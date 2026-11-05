@@ -466,12 +466,6 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .tag.fresh { background: var(--ok-bg); color: var(--ok); }
 .tag.changed { background: var(--warning-bg); color: var(--warning); }
 .tag.same { background: var(--surface-muted); color: var(--text-muted); }
-.integration-steps ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
-.integration-steps .stage { opacity: 0.55; transition: opacity 200ms ease; }
-.integration-steps .stage.active, .integration-steps .stage.done { opacity: 1; }
-.integration-steps ul { list-style: none; margin: 6px 0 0; padding: 0; font-size: 14px; }
-.integration-steps ul li { display: grid; grid-template-columns: 16px 1fr; gap: 6px; align-items: baseline; padding: 2px 0; }
-.integration-steps .mark { width: 16px; display: inline-block; text-align: center; color: var(--ok); }
 .integration-done .check { color: var(--ok); font-weight: 700; }
 
 /* Immediate feedback (D-087): the press, the screen on its way, and an action still running. */
@@ -481,3 +475,67 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .page-loading { display: flex; align-items: center; gap: 8px; }
 .btn[aria-busy="true"]::after { content: ""; display: inline-block; width: 12px; height: 12px; margin-left: 8px; vertical-align: -2px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }
 @media (prefers-reduced-motion: reduce) { .btn[aria-busy="true"]::after { animation: none; } }
+
+/* The agent at work on the Retailer page [Figma "Agent editing table — Motion" 924:1740] (D-088). The stage is a real
+   table layout; everything here is decoration over states the server reported, see agent-table.tsx. */
+.agent-status { margin: 0 0 16px; color: var(--agent-green); font-size: 16px; }
+.agent-stage { --agent-green: #7a9c6e; --agent-band: linear-gradient(90deg, #9cbe99 0%, #649c36 100%); --agent-offset: 0ms; position: relative; color: inherit; }
+.agent-status { --agent-green: #5e7f53; } /* the design's #7a9c6e is 3.1:1 on white; one step darker for small text */
+.agent-stage .items { margin-bottom: 0; }
+.agent-stage tr[data-agent] td:nth-child(-n+6) { position: relative; }
+/* Column outlines, inset to the design's cell boxes; the rows' 25px gap stays inside them. */
+.agent-stage tr[data-agent] td:nth-child(-n+6)::after { content: ""; position: absolute; top: 0; bottom: 0; left: var(--agent-l, 0); right: var(--agent-r, 0); border-inline: 1px solid var(--agent-green); pointer-events: none; transition: opacity 600ms ease; }
+.agent-stage tr[data-agent]:first-child td::after { top: 22px; border-top: 1px solid var(--agent-green); }
+.agent-stage tr[data-agent]:last-child td::after { bottom: 35px; border-bottom: 1px solid var(--agent-green); }
+.agent-stage tr[data-agent] td:nth-child(2) { --agent-l: 21px; --agent-r: 40px; }
+.agent-stage tr[data-agent] td:nth-child(3) { --agent-l: 16px; --agent-r: 51px; }
+.agent-stage tr[data-agent] td:nth-child(4) { --agent-l: 5px; --agent-r: 36px; }
+.agent-stage tr[data-agent] td:nth-child(5) { --agent-l: 37px; --agent-r: 57px; }
+.agent-stage tr[data-agent] td:nth-child(6) { --agent-l: 49px; }
+/* The band behind each item name. */
+.agent-stage tr[data-agent] .item { position: relative; min-height: 35px; align-items: center; }
+.agent-stage tr[data-agent] .item > * { position: relative; z-index: 1; }
+.agent-stage tr[data-agent] .item::before { content: ""; position: absolute; left: 0; top: 7px; height: 21px; width: var(--agent-w, 60%); background: var(--agent-band); transition: width 420ms ease-in-out, height 320ms ease-in-out; }
+.agent-stage tr[data-agent]:nth-child(3n+1) { --agent-w: 78%; }
+.agent-stage tr[data-agent]:nth-child(3n+2) { --agent-w: 43%; }
+.agent-stage tr[data-agent]:nth-child(3n) { --agent-w: 92%; }
+.agent-stage tr[data-agent="current"] .item::before { width: 100%; }
+.agent-stage tr[data-agent="done"] .item::before { width: 100%; height: 1px; top: 6px; }
+/* Blur 2px [Figma]; a line sharpens when its turn comes. */
+.agent-stage tr[data-agent] :is(.cell, .agent-bar) { transition: filter 260ms ease; }
+.agent-stage tr[data-agent="pending"] :is(.cell, .tag) { filter: blur(2px); }
+.agent-bar { display: block; height: 14px; margin: 10px auto 0; border-radius: 3px; background: #8a888a; opacity: 0.32; filter: blur(2px); }
+.agent-stage tr[data-agent] .item .agent-bar { flex: none; margin: 0; }
+/* Frames 01–08: the band finds the table, spreads over the rows, then works across them for as long as reading lasts. */
+.agent-stage:not(.applying) tr[data-agent] .item::before { width: var(--b1); animation: agent-band 12s ease-in-out var(--agent-offset) infinite; }
+.agent-stage.intro tr[data-agent] .item::before { animation: agent-spread 1300ms ease-in-out both, agent-band 12s ease-in-out 1300ms infinite; }
+@keyframes agent-spread { 0%, 40% { width: 100%; opacity: 0; } 100% { width: 100%; opacity: 1; } }
+@keyframes agent-band { 0%, 26% { width: var(--b1); } 33%, 59% { width: var(--b2); } 66%, 92% { width: var(--b3); } 100% { width: var(--b1); } }
+.agent-locate { display: none; position: absolute; z-index: 2; left: 0; top: 53px; width: 173px; height: 21px; background: var(--agent-band); pointer-events: none; }
+.agent-stage.intro .agent-locate { display: block; animation: agent-locate 1300ms ease-in-out both; }
+@keyframes agent-locate { 0%, 45% { opacity: 1; } 100% { opacity: 0; } }
+/* The indicator: the design's own path over the row ends (924:5805). */
+.agent-cursor { position: absolute; z-index: 3; left: 0; top: 0; color: var(--agent-green); pointer-events: none; transition: transform 180ms ease-in-out; }
+.agent-stage:not(.applying) .agent-cursor { left: 134px; top: 76px; transition: none; animation: agent-traverse 12s ease-in-out var(--agent-offset) infinite; }
+@keyframes agent-traverse {
+  0% { transform: translate(0, 0); }
+  11.5%, 15.7% { transform: translate(37px, 49px); }
+  24.8%, 28.9% { transform: translate(32px, 115px); }
+  36.4%, 40.5% { transform: translate(16px, 406px); }
+  49.5%, 53.6% { transform: translate(-118px, 478px); }
+  62.8%, 66.9% { transform: translate(8px, 25px); }
+  74.3%, 78.5% { transform: translate(30px, 89px); }
+  86%, 92% { transform: translate(45px, 246px); }
+  100% { transform: translate(0, 0); }
+}
+/* Frames 09–15. The item column's outline goes first, as in frame 15. */
+.agent-stage.finishing tr[data-agent] td::after { opacity: 0; }
+.agent-stage.finishing tr[data-agent] td:first-child::after { transition: none; }
+.agent-stage.finishing tr[data-agent] .item::before { opacity: 0; transition: opacity 900ms ease 500ms; }
+.agent-done { position: absolute; z-index: 4; left: 161px; top: 96px; margin: 0; padding: 0 6px; background: var(--surface); color: var(--agent-green); font-size: 24px; pointer-events: none; animation: agent-done 500ms ease-out both; }
+@keyframes agent-done { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .agent-stage:not(.applying) tr[data-agent] .item::before, .agent-stage.intro tr[data-agent] .item::before, .agent-stage:not(.applying) .agent-cursor, .agent-stage.intro .agent-locate, .agent-done { animation: none; }
+  .agent-stage .agent-locate { display: none; }
+  .agent-stage tr[data-agent] .item::before, .agent-stage tr[data-agent] :is(.cell, .agent-bar), .agent-cursor { transition: none; }
+}

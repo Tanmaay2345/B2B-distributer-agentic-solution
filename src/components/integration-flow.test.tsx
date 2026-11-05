@@ -6,11 +6,12 @@ import { toReviewState, type ExtractionOutput } from "@/domain/extraction";
 import { nextQuestion, understandDocument } from "@/domain/integration";
 import type { ReviewState } from "@/domain/types";
 import { validateReview } from "@/domain/validation";
-import { IntegrationResult, IntegrationSteps, PlacementQuestionCard, UnderstoodCard, revealedReview, useIntegrationFlow } from "./integration-flow";
+import { IntegrationResult, PlacementQuestionCard, UnderstoodCard, agentRowStates, useIntegrationFlow } from "./integration-flow";
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  window.sessionStorage.clear();
 });
 
 let n = 0;
@@ -25,47 +26,105 @@ const output = (name: string, rows = 2): ExtractionOutput => ({
 });
 const review = (name = "Raju General Store", known = ["Raju General Store"]): ReviewState => understandDocument(toReviewState(output(name), () => `id-${++n}`), output(name), { knownRetailers: known, earlier: [] });
 
-describe("the steps follow the document", () => {
-  it("stays on reading while the server reads, then reveals saved lines, then is done", () => {
+const flowProps = { id: "doc-1", requested: true, rowMs: 10, revealCapMs: 10_000, holdMs: 50 };
+type Status = "extracting" | "in_review" | "extraction_failed" | "uploaded";
+const hook = (initial: { status: Status; review?: ReviewState | null; stuck?: boolean; requested?: boolean; readAt?: string }, onDone?: () => void) =>
+  renderHook((p: typeof initial) => useIntegrationFlow({ ...flowProps, onDone, review: null, ...p }), { initialProps: initial });
+
+describe("the agent follows the server", () => {
+  it("stays on reading however long the server reads, then applies saved lines, then says done", () => {
     vi.useFakeTimers();
     const r = review();
     const onDone = vi.fn();
-    const { result, rerender } = renderHook((p: { status: "extracting" | "in_review"; review: ReviewState | null }) => useIntegrationFlow({ requested: true, status: p.status, review: p.review, onDone, tickMs: 10, rowMs: 10 }), { initialProps: { status: "extracting" as "extracting" | "in_review", review: null as ReviewState | null } });
-    act(() => void vi.advanceTimersByTime(1000));
-    expect(result.current).toMatchObject({ phase: "reading", step: 0 });
-    rerender({ status: "in_review", review: r });
-    expect(result.current.phase).toBe("organising");
-    for (let i = 0; i < 6; i++) act(() => void vi.advanceTimersByTime(10));
-    expect(result.current.step).toBe(6);
-    expect(result.current.shownRows).toBeLessThan(2);
-    for (let i = 0; i < 12; i++) act(() => void vi.advanceTimersByTime(10));
+    const { result, rerender } = hook({ status: "extracting" }, onDone);
+    act(() => void vi.advanceTimersByTime(600_000));
+    expect(result.current).toMatchObject({ phase: "reading", shownRows: 0 });
+    rerender({ status: "in_review", review: r, readAt: "t1" });
+    expect(result.current).toMatchObject({ phase: "applying", shownRows: 0 });
+    act(() => void vi.advanceTimersByTime(10));
+    expect(result.current).toMatchObject({ phase: "applying", shownRows: 1 });
+    expect(onDone).not.toHaveBeenCalled();
+    for (let i = 0; i < 3; i++) act(() => void vi.advanceTimersByTime(10));
+    expect(result.current.phase).toBe("finishing");
+    expect(onDone).not.toHaveBeenCalled();
+    act(() => void vi.advanceTimersByTime(50));
     expect(result.current).toMatchObject({ phase: "done", shownRows: 2 });
     expect(onDone).toHaveBeenCalledTimes(1);
   });
 
-  it("a failed reading ends the steps: 'Done' is never shown for it", () => {
-    const { result, rerender } = renderHook((p: { status: "extracting" | "extraction_failed" }) => useIntegrationFlow({ requested: true, status: p.status, review: null }), { initialProps: { status: "extracting" as "extracting" | "extraction_failed" } });
+  it("a failed reading ends it: done is never reached", () => {
+    vi.useFakeTimers();
+    const onDone = vi.fn();
+    const { result, rerender } = hook({ status: "extracting" }, onDone);
     rerender({ status: "extraction_failed" });
     expect(result.current.phase).toBe("off");
+    act(() => void vi.advanceTimersByTime(60_000));
+    expect(result.current.phase).toBe("off");
+    expect(onDone).not.toHaveBeenCalled();
   });
 
-  it("not requested: nothing plays", () => {
-    const { result } = renderHook(() => useIntegrationFlow({ requested: false, status: "in_review", review: review() }));
+  it("a read the server gave up on stops looking busy, and a retry shows the agent again", () => {
+    const { result, rerender } = hook({ status: "extracting" });
+    rerender({ status: "extracting", stuck: true });
+    expect(result.current.phase).toBe("off");
+    rerender({ status: "extracting", stuck: false });
+    expect(result.current.phase).toBe("reading");
+  });
+
+  it("retrying after a failure shows the agent again, and the new result is applied", () => {
+    const { result, rerender } = hook({ status: "extraction_failed", requested: false });
+    expect(result.current.phase).toBe("off");
+    rerender({ status: "extracting", requested: false });
+    expect(result.current.phase).toBe("reading");
+    rerender({ status: "in_review", review: review(), readAt: "retry", requested: false });
+    expect(result.current.phase).toBe("applying");
+  });
+
+  it("a retry that finishes between two status checks is still applied", () => {
+    const { result, rerender } = hook({ status: "extraction_failed", requested: false });
+    rerender({ status: "in_review", review: review(), readAt: "instant", requested: false });
+    expect(result.current.phase).toBe("applying");
+  });
+
+  it("returning to a document mid-read shows the agent even without the upload link", () => {
+    expect(hook({ status: "extracting", requested: false }).result.current.phase).toBe("reading");
+  });
+
+  it("a reload after the lines were applied shows the tables, not the animation", () => {
+    vi.useFakeTimers();
+    const r = review();
+    const first = hook({ status: "extracting" });
+    first.rerender({ status: "in_review", review: r, readAt: "once" });
+    expect(first.result.current.phase).toBe("applying");
+    act(() => void vi.advanceTimersByTime(1));
+    first.unmount();
+    expect(hook({ status: "in_review", review: r, readAt: "once" }).result.current.phase).toBe("done");
+    const other = hook({ status: "in_review", review: r, readAt: "a later read" });
+    expect(other.result.current.phase).toBe("applying");
+  });
+
+  it("works when the browser refuses storage", () => {
+    const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked"); });
+    const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+    expect(hook({ status: "in_review", review: review(), readAt: "x" }).result.current.phase).toBe("applying");
+    get.mockRestore();
+    set.mockRestore();
+  });
+
+  it("not requested and not being read: nothing plays", () => {
+    expect(hook({ status: "in_review", review: review(), requested: false }).result.current.phase).toBe("off");
+  });
+
+  it("stays off where the screen keeps its own layout", () => {
+    const { result } = renderHook(() => useIntegrationFlow({ ...flowProps, enabled: false, status: "extracting", review: null }));
     expect(result.current.phase).toBe("off");
   });
 
-  it("shows retailers only as their lines appear", () => {
+  it("marks each line's place in the reveal", () => {
     const r = review();
-    expect(revealedReview(r, 0)).toMatchObject({ rows: [], groups: [] });
-    expect(revealedReview(r, 1).rows).toHaveLength(1);
-    expect(revealedReview(r, 1).groups).toHaveLength(1);
-  });
-
-  it("names the three steps and what was found, without technical logs", () => {
-    const r = review();
-    render(<IntegrationSteps flow={{ phase: "organising", step: 4, shownRows: 0 }} review={r} issues={[]} />);
-    for (const t of ["Step 1: Understanding", "Step 2: Organising", "Step 3: Updating", "Mapping quantities and units"]) expect(screen.getAllByText(t).length).toBeGreaterThan(0);
-    expect(screen.getByText(/Raju General Store/)).toBeTruthy();
+    const states = agentRowStates(r, 1);
+    expect(r.rows.map((x) => states.get(x.id))).toEqual(["done", "current"]);
+    expect(r.rows.map((x) => agentRowStates(r, 2).get(x.id))).toEqual(["done", "done"]);
   });
 });
 

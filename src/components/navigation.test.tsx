@@ -12,7 +12,8 @@ import { DocumentList, reviewStatus } from "./status";
  * list shows status and review status, and the activity says how each change arrived.
  */
 let pathname = "/";
-vi.mock("next/navigation", async (real) => ({ ...(await real<typeof import("next/navigation")>()), usePathname: () => pathname }));
+const routerReplace = vi.fn();
+vi.mock("next/navigation", async (real) => ({ ...(await real<typeof import("next/navigation")>()), usePathname: () => pathname, useRouter: () => ({ replace: routerReplace, push: vi.fn() }) }));
 afterEach(cleanup);
 
 describe("sidebar", () => {
@@ -162,6 +163,14 @@ describe("Retailers page (D-074)", () => {
     expect((await screen.findByTestId("workspace")).textContent).toBe("new");
     expect(screen.getByRole("link", { name: "Open another document (1 more)" }).getAttribute("href")).toBe("/documents");
     expect(screen.queryByRole("list", { name: "Kirana stores" })).toBeNull();
+  });
+
+  it("a document being read: goes back to the agent at work (D-088)", async () => {
+    routerReplace.mockClear();
+    const now = new Date().toISOString();
+    await renderWith([batch("old", "in_review", "2026-11-01T10:00:00Z"), { ...batch("live", "extracting", now), updatedAt: now }]);
+    await vi.waitFor(() => expect(routerReplace).toHaveBeenCalledWith("/retailers/documents/live?integrate=1"));
+    expect(screen.queryByTestId("workspace")).toBeNull();
   });
 
   it("nothing uploaded: says so and links to Upload Doc", async () => {

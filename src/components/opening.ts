@@ -1,4 +1,4 @@
-export { latestRetailerDocument } from "@/domain/opening";
+export { documentBeingRead, latestRetailerDocument } from "@/domain/opening";
 export type { ListedDocument } from "@/domain/opening";
 import type { ListedDocument } from "@/domain/opening";
 

@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { STATUS_LABEL, api, type ApiError } from "@/components/api";
 import { ErrorNote } from "@/components/assistant";
 import { DocumentWorkspace } from "@/components/document-workspace";
-import { DOCUMENTS_HREF, UPLOAD_HREF, documentHref } from "@/components/opening";
+import { DOCUMENTS_HREF, UPLOAD_HREF, documentBeingRead, documentHref, integrateHref } from "@/components/opening";
 import { PageLoading } from "@/components/page-loading";
 import type { BatchSummary } from "@/components/status";
 import type { WorkspaceData } from "@/server/service";
@@ -34,6 +35,13 @@ export default function RetailersPage() {
     load();
   }, [load]);
 
+  // The agent is reading a document: Retailers is where that is shown, so coming back here returns to it (D-088).
+  const router = useRouter();
+  const reading = data ? documentBeingRead(data.batches, Date.now()) : null;
+  useEffect(() => {
+    if (reading) router.replace(integrateHref(reading));
+  }, [reading, router]);
+
   if (error) {
     return (
       <section aria-label="Retailers">
@@ -42,7 +50,7 @@ export default function RetailersPage() {
       </section>
     );
   }
-  if (data === null) return <PageLoading label="Opening retailers…" />;
+  if (data === null || reading) return <PageLoading label="Opening retailers…" />;
 
   const { batches, workspace } = data;
   if (workspace) {
