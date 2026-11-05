@@ -135,11 +135,13 @@ describe("extraction failures", () => {
 
   it("does not resurrect a batch cancelled while extraction was running", async () => {
     let release!: () => void;
+    let entered!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    const s = make({ provider: "x", model: null, demo: false, extract: async () => { await gate; return structuredClone(CLEAN); } });
+    const extracting = new Promise<void>((r) => (entered = r)); // cancel only once extraction has really started
+    const s = make({ provider: "x", model: null, demo: false, extract: async () => { entered(); await gate; return structuredClone(CLEAN); } });
     const { id } = await s.upload({ bytes: png(5), originalName: "a.png" });
     const running = s.runExtraction(id);
-    await new Promise((r) => setTimeout(r, 20));
+    await extracting;
     await s.cancel(id);
     release();
     expect((await running).status).toBe("cancelled");

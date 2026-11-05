@@ -16,9 +16,10 @@ import type { Proposal, Transcription } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
 import type { AuditEvent } from "@/domain/types";
 import type { ActionOutcome, BatchView, ProposalDecision } from "@/server/service";
+import type { ReplyLanguage } from "@/server/voice/language";
 import type { Carry } from "@/server/voice/understand";
 import { DOCUMENTS_HREF, conversationHref, documentHref } from "@/components/opening";
-import { ConversationPanel } from "@/components/conversation";
+import { ConversationPanel, type HeardLanguage, type LanguageExtra } from "@/components/conversation";
 import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversation-text";
 import { fieldAnchor } from "@/components/review";
 
@@ -85,10 +86,10 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
       },
     );
   }, [mode]);
-  /** Reply text → audio from the server's speech service; null (browser voice) when it is off or fails. */
-  const speakReply = async (text: string): Promise<Blob | null> => {
-    const r = await fetch("/api/voice/speech", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
-    return r.ok ? r.blob() : null;
+  /** Reply text, in its language → audio from the server's speech service; null (browser voice) when it is off or fails. */
+  const speakReply = async (text: string, language?: ReplyLanguage) => {
+    const r = await fetch("/api/voice/speech", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, ...(language ? { language } : {}) }) });
+    return r.ok ? { audio: await r.blob(), fallback: r.headers.get("X-Speech-Fallback") === "1" } : null;
   };
   const [attention, setAttention] = useState<FocusTarget[]>([]);
   useEffect(() => {
@@ -241,8 +242,8 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
    * applied with the exact number the employee checked (D-033): a different number first
    * becomes a corrected proposal (validated on the server), which is confirmed with it.
    */
-  const settle = async (proposal: Proposal, confirmChange: boolean, confirmedValue?: string) => {
-    if (!confirmChange) return postJson<ProposalDecision>(`${base}/proposals/${proposal.id}/reject`, {});
+  const settle = async (proposal: Proposal, confirmChange: boolean, confirmedValue?: string, language?: LanguageExtra) => {
+    if (!confirmChange) return postJson<ProposalDecision>(`${base}/proposals/${proposal.id}/reject`, { ...language });
     let target = proposal;
     const check = proposal.valueCheck;
     if (check && confirmedValue !== undefined && Number(confirmedValue) !== Number(check.value)) {
@@ -250,7 +251,7 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
       if (corrected.status !== "proposal_created") throw new ApiError("VALIDATION_FAILED", "The correction could not be prepared. Nothing was changed.");
       target = corrected.proposal; // the old proposal is superseded on the server
     }
-    return postJson<ProposalDecision>(`${base}/proposals/${target.id}/confirm`, target.valueCheck ? { confirmedValue } : {});
+    return postJson<ProposalDecision>(`${base}/proposals/${target.id}/confirm`, { ...(target.valueCheck ? { confirmedValue } : {}), ...language });
   };
 
   /** Commands refer to the selected line as "this product" (validated on the server). */
@@ -269,8 +270,8 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
     form.append("batchId", id);
     // The words of earlier parts of the same spoken command: the answer says whether all of it is complete (D-081).
     if (prefix) form.append("prefix", prefix);
-    const r = await api<{ transcription: Transcription; complete?: boolean }>("/api/voice/transcriptions", { method: "POST", body: form });
-    return { ...r.transcription, complete: r.complete ?? null };
+    const r = await api<{ transcription: Transcription; complete?: boolean; language?: HeardLanguage }>("/api/voice/transcriptions", { method: "POST", body: form });
+    return { ...r.transcription, complete: r.complete ?? null, heardLanguage: r.language };
   };
   /** Voice-first (D-079): a clear change comes back already applied — the table and its sweep update like a confirmation. */
   const settleApplied = (o: ActionOutcome) => {
@@ -282,20 +283,25 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
     return o;
   };
   const conversation = mode === "conversation";
-  const interpret = (transcriptionId: string | string[], requestId = newRequestId(), extra?: { carry?: Carry }) =>
+  const interpret = (transcriptionId: string | string[], requestId = newRequestId(), extra?: { carry?: Carry } & LanguageExtra) =>
     postJson<ActionOutcome>(`${base}/commands`, {
       // A command spoken with pauses arrives in parts (D-081): all of them, read as one sentence.
       ...(Array.isArray(transcriptionId) ? { transcriptionIds: transcriptionId } : { transcriptionId }),
       requestId,
       ...(conversation ? { directApply: true } : {}),
-      ...(commandContext() || extra?.carry ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}) } } : {}),
+      ...(extra?.replyLanguage ? { replyLanguage: extra.replyLanguage } : {}),
+      ...(commandContext() || extra?.carry || extra?.lastLanguage
+        ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}), ...(extra?.lastLanguage ? { lastLanguage: extra.lastLanguage } : {}) } }
+        : {}),
     }).then(settleApplied);
-  const voiceCommand = (text: string, extra?: { carry?: Carry; chosenValue?: string }) =>
-    postJson<ActionOutcome>(`${base}/commands`, { text, requestId: newRequestId(), directApply: true, context: { ...commandContext(), ...extra } }).then(settleApplied);
+  const voiceCommand = (text: string, extra?: { carry?: Carry; chosenValue?: string } & LanguageExtra) => {
+    const { replyLanguage, ...context } = extra ?? {};
+    return postJson<ActionOutcome>(`${base}/commands`, { text, requestId: newRequestId(), directApply: true, ...(replyLanguage ? { replyLanguage } : {}), context: { ...commandContext(), ...context } }).then(settleApplied);
+  };
   const sendVoice = async (audio: Uint8Array) => interpret((await transcribe(audio)).id);
-  const resolveClarification = async (clarificationId: string, candidateId: string) => {
+  const resolveClarification = async (clarificationId: string, candidateId: string, language?: LanguageExtra) => {
     try {
-      return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId, ...(mode === "conversation" ? { directApply: true } : {}) });
+      return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId, ...(mode === "conversation" ? { directApply: true } : {}), ...language });
     } catch (e) {
       if (RELOAD_CODES.has((e as ApiError).code)) await load();
       throw e;
@@ -342,12 +348,13 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
   };
 
   /** Typed-command proposals: confirm/reject on the server; reload when the page may be out of date. */
-  const decideCommand = async (proposal: Proposal, confirmChange: boolean, confirmedValue?: string) => {
+  const decideCommand = async (proposal: Proposal, confirmChange: boolean, confirmedValue?: string, language?: LanguageExtra) => {
     try {
-      const decision = await settle(proposal, confirmChange, confirmedValue);
+      const decision = await settle(proposal, confirmChange, confirmedValue, language);
       markApplied(decision, proposal);
       setView(decision.view);
-      return decision.proposal; // the corrected proposal when the number was changed
+      // The corrected proposal when the number was changed, with the reply in the command's language (D-082).
+      return decision.reply ? { ...decision.proposal, reply: decision.reply } : decision.proposal;
     } catch (e) {
       if ((e as ApiError).code === "PROPOSAL_CLOSED" || (e as ApiError).code === "STALE_PROPOSAL") forgetWaiting(proposal.id);
       if (RELOAD_CODES.has((e as ApiError).code)) await load();

@@ -2,7 +2,8 @@ import { z } from "zod";
 import { handle } from "@/server/http";
 import { scoped, type Params } from "@/server/route";
 
-const Body = z.object({ confirmedValue: z.string().trim().min(1).max(20).optional() }).strict();
+// lastLanguage / replyLanguage: the reply is said in the command's language (D-082); they never change what is applied.
+const Body = z.object({ confirmedValue: z.string().trim().min(1).max(20).optional(), lastLanguage: z.enum(["en", "hi", "hinglish", "pa", "pa-en"]).optional(), replyLanguage: z.enum(["en", "hi", "hinglish", "pa", "pa-en"]).optional() }).strict();
 
 /**
  * Apply a pending proposal exactly once (retries return the same result).

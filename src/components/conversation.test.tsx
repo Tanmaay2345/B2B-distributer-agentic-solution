@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { Issue, ReviewState } from "@/domain/types";
 import type { ActionOutcome } from "@/server/service";
+import type { ReplyLanguage } from "@/server/voice/language";
+import { ApiError } from "./api";
 import { ConversationPanel } from "./conversation";
 import { confirmLabel, confirmQuestion, doneText, focusLabel, greeting, proposalFocus, workingOn } from "./conversation-text";
 
@@ -990,3 +992,114 @@ describe("undo after removal wording (D-077)", () => {
     expect(doneText(restore, review)).toBe("Maine Dettol Soap 75g ki line Raju General Store mein wapas laa di hai. Change save ho gaya hai.");
     expect(proposalFocus(restore, review)).toEqual({ groupId: "g2" });
   });});
+
+describe("language of the conversation (D-082)", () => {
+  const reply = (language: ReplyLanguage, text: string, working?: string) => ({ text, language, speech: { language: "pa-IN", voice: "Mehuli" }, ...(working ? { working } : {}) });
+  const appliedIn = (language: ReplyLanguage, text: string, working?: string): Outcome => ({ status: "applied", proposal: colgate30({ status: "applied", valueCheck: null } as Partial<Proposal>), view: {} as never, transcript: "x", reply: reply(language, text, working) });
+  const listenButton = () => screen.getByRole("button", { name: /^(Speak|Boliye)$/ });
+  const speakHinglish = () => speakCommand("Rokiye aur bhejiye");
+  const speakPlayer = () => {
+    vi.stubGlobal("Audio", class { onended: (() => void) | null = null; onerror: (() => void) | null = null; play() { setTimeout(() => this.onended?.(), 0); return Promise.resolve(); } pause() {} });
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:reply", revokeObjectURL: () => {} }));
+  };
+  const blob = () => new Blob([new Uint8Array([1])], { type: "audio/mpeg" });
+
+  it("shows the server's words, while saving and when done, and speaks them in their language", async () => {
+    speakPlayer();
+    const speak = vi.fn(async (_text: string, _language?: ReplyLanguage) => blob());
+    setup({ initialLang: undefined, speak, interpret: vi.fn(async () => appliedIn("pa", "ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।", "ਠੀਕ ਹੈ — Colgate 100g ਦੀ quantity 32 ਕਰ ਰਹੇ ਹਾਂ…")) });
+    await speakHinglish();
+    await screen.findByText("ਠੀਕ ਹੈ — Colgate 100g ਦੀ quantity 32 ਕਰ ਰਹੇ ਹਾਂ…");
+    await screen.findByText("ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।");
+    await waitFor(() => expect(speak).toHaveBeenCalledWith("ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।", "pa"));
+    expect(document.querySelector("section.vf")!.getAttribute("lang")).toBe("pa");
+    expect(title()).toMatch(/ਹੋ ਗਿਆ|ਜਵਾਬ ਬੋਲ ਰਹੇ ਹਾਂ/); // the screen follows the language it can say
+  });
+
+  it("passes the last language to the next command and follows a switch", async () => {
+    const interpret = vi.fn<(id: string | string[], r?: string, extra?: object) => Promise<Outcome>>()
+      .mockResolvedValueOnce(appliedIn("en", "Done! I've updated the quantity."))
+      .mockResolvedValueOnce(appliedIn("pa-en", "Ho gaya! Quantity 32 kar ditti hai."));
+    setup({ initialLang: undefined, interpret });
+    await speakHinglish();
+    await screen.findByText("Done! I've updated the quantity.");
+    expect(interpret.mock.calls[0][2]).toEqual({ carry: undefined });
+    await speakCommand();
+    await screen.findByText("Ho gaya! Quantity 32 kar ditti hai.");
+    expect(interpret.mock.calls[1][2]).toMatchObject({ lastLanguage: "en" });
+    expect(interpret.mock.calls[1][2]).not.toHaveProperty("replyLanguage");
+  });
+
+  it("Auto is the default; a language chosen on screen is sent with each command and remembered", async () => {
+    const interpret = vi.fn(async (_id: string | string[], _r?: string, _extra?: object): Promise<Outcome> => appliedIn("hi", "हो गया!"));
+    setup({ initialLang: undefined, interpret });
+    expect(screen.getByRole("button", { name: "Auto" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "हिंदी" }));
+    expect(screen.getByRole("button", { name: "हिंदी" }).getAttribute("aria-pressed")).toBe("true");
+    expect(localStorage.getItem("assistant-reply-language")).toBe("hi");
+    expect(title()).toBe("तैयार — mic दबाइए और बोलिए");
+    fireEvent.click(listenButton());
+    fireEvent.click((await screen.findAllByRole("button", { name: "रोकें और भेजें" }))[0]);
+    await waitFor(() => expect(interpret).toHaveBeenCalled());
+    expect(interpret.mock.calls[0][2]).toMatchObject({ replyLanguage: "hi" });
+  });
+
+  it("clarification, a question and a refusal show the server's words in the language of the command", async () => {
+    const clarification = { status: "clarification_required", clarificationId: "c1", slot: "retailer", query: "Raju", reason: "ambiguous", message: "More than one retailer matches.", candidates: [{ id: "g1", label: "Raju General Store" }], reply: reply("pa", '"Raju" ਨਾਲ ਇੱਕ ਤੋਂ ਵੱਧ retailer ਮਿਲਦੇ ਹਨ। ਤੁਹਾਡਾ ਮਤਲਬ ਕਿਹੜਾ ਸੀ?') } as unknown as Outcome;
+    const refused: Outcome = { status: "unsupported", reason: "Invoices, payments and credit are not handled here. Nothing was changed.", transcript: "x", reply: reply("pa-en", "Invoice, payment te posting ithe nahi hunde. Kuch vi change nahi hoya.") };
+    const interpret = vi.fn<() => Promise<Outcome>>().mockResolvedValueOnce(clarification).mockResolvedValueOnce(refused);
+    const p = setup({ initialLang: undefined, interpret, resolveClarification: vi.fn(async () => refused) });
+    await speakHinglish();
+    await screen.findByText('"Raju" ਨਾਲ ਇੱਕ ਤੋਂ ਵੱਧ retailer ਮਿਲਦੇ ਹਨ। ਤੁਹਾਡਾ ਮਤਲਬ ਕਿਹੜਾ ਸੀ?');
+    fireEvent.click(screen.getByRole("button", { name: "Raju General Store" }));
+    await screen.findByText("Invoice, payment te posting ithe nahi hunde. Kuch vi change nahi hoya.");
+    expect(p.resolveClarification).toHaveBeenCalledWith("c1", "g1", { lastLanguage: "pa" });
+  });
+
+  it("a confirmation is one question in the language of the command, and the decision answers in it", async () => {
+    const asked: Outcome = { status: "proposal_created", proposal: colgate30({ valueCheck: null } as Partial<Proposal>), reply: reply("hi", "क्या Colgate 100g की quantity 30 कर दें? आपके confirm करने पर ही बदलाव होगा।") };
+    const decide = vi.fn(async (proposal: Proposal) => ({ ...proposal, reply: reply("hi", "हो गया! Colgate 100g की quantity 30 कर दी है।") }));
+    setup({ initialLang: undefined, interpret: vi.fn(async () => asked), decide });
+    await speakHinglish();
+    expect(await screen.findAllByText("क्या Colgate 100g की quantity 30 कर दें? आपके confirm करने पर ही बदलाव होगा।")).toHaveLength(1);
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await screen.findByText("हो गया! Colgate 100g की quantity 30 कर दी है।");
+    expect(decide.mock.calls[0]).toEqual([expect.anything(), true, undefined, { lastLanguage: "hi" }]);
+  });
+
+  it("a tapped Undo stays in the conversation's language: the word on the button is not a language", async () => {
+    const p = setup({ initialLang: undefined, interpret: vi.fn(async () => appliedIn("pa", "ਹੋ ਗਿਆ!")) });
+    await speakHinglish();
+    fireEvent.click(await screen.findByRole("button", { name: "ਵਾਪਸ ਕਰੋ" }));
+    await waitFor(() => expect(p.command).toHaveBeenCalledWith("undo", { lastLanguage: "pa", replyLanguage: "pa" }));
+  });
+
+  it("says so when the reply was not spoken in its language's voice, and when it could not be spoken", async () => {
+    speakPlayer();
+    setup({ initialLang: undefined, speak: vi.fn(async () => ({ audio: blob(), fallback: true })), interpret: vi.fn(async () => appliedIn("pa", "ਹੋ ਗਿਆ!")) });
+    await speakHinglish();
+    await screen.findByText("ਇਹ ਜਵਾਬ ਆਮ ਆਵਾਜ਼ ਵਿੱਚ ਪੜ੍ਹਿਆ ਗਿਆ, ਇਸ ਲਈ ਪੰਜਾਬੀ ਵਰਗਾ ਨਾ ਲੱਗੇ।");
+    cleanup();
+    setup({ initialLang: undefined, speak: vi.fn(async () => null), interpret: vi.fn(async () => appliedIn("en", "Done!")) });
+    await speakHinglish();
+    await screen.findByText("This reply could not be read aloud. It is shown here as text.");
+  });
+
+  it("an error right after a Punjabi sentence is said in Punjabi, before the server has worded any reply", async () => {
+    const transcribe = vi.fn(async (): Promise<Transcription & { heardLanguage?: { language: ReplyLanguage; confidence: "high" | "medium" | "low" } }> => ({ id: "t1", transcript: "Colgate di quantity 32 kar deo", heardLanguage: { language: "pa", confidence: "high" } }) as never);
+    setup({ initialLang: undefined, transcribe, interpret: vi.fn(async () => { throw new ApiError("INTERNAL", "Something failed on the server."); }) });
+    await speakHinglish();
+    await screen.findByText("ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।");
+  });
+
+  it("a processing error is said in the conversation's language, with the server's words kept under it", async () => {
+    const interpret = vi.fn<() => Promise<Outcome>>().mockResolvedValueOnce(appliedIn("pa", "ਹੋ ਗਿਆ! Colgate 100g.")).mockRejectedValueOnce(new ApiError("SPEECH_FAILED", "The speech service is unavailable."));
+    setup({ initialLang: undefined, interpret });
+    await speakHinglish();
+    await screen.findByText("ਹੋ ਗਿਆ! Colgate 100g.");
+    fireEvent.click(listenButton());
+    fireEvent.click((await screen.findAllByRole("button", { name: "ਰੋਕੋ ਅਤੇ ਭੇਜੋ" }))[0]);
+    await screen.findByText("ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।");
+    expect(document.querySelector(".vf-detail")!.textContent).toContain("The speech service is unavailable.");
+  });
+});

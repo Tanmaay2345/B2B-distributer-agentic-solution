@@ -27,11 +27,15 @@ const Body = z
           .optional(),
         // A number the employee chose on screen from the ones offered (D-079).
         chosenValue: z.string().regex(/^\d+(?:\.\d+)?$/).max(20).optional(),
+        // The previous reply's language, kept when this command gives no language signal (D-082).
+        lastLanguage: z.enum(["en", "hi", "hinglish", "pa", "pa-en"]).optional(),
       })
       .strict()
       .optional(),
     // Voice-first screen (D-079): a complete, unambiguous, clearly heard change is applied without a second confirmation.
     directApply: z.boolean().optional(),
+    // A reply language chosen on screen; otherwise the reply follows the language spoken (D-082).
+    replyLanguage: z.enum(["en", "hi", "hinglish", "pa", "pa-en"]).optional(),
   })
   .strict()
   .refine((b) => [b.text, b.transcriptionId, b.transcriptionIds].filter(Boolean).length === 1, { message: "Send exactly one of text, transcriptionId or transcriptionIds." });

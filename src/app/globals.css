@@ -357,7 +357,8 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .vf { display: flex; flex-direction: column; gap: 10px; background: var(--surface); border: 1px solid var(--accent); border-radius: var(--radius-card); padding: 12px 16px 14px; }
 .vf-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .vf-head h2 { margin: 0; font-size: 18px; }
-.vf-lang { margin-left: auto; display: inline-flex; gap: 4px; }
+.vf-lang { margin-left: auto; display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.vf-voice-note { margin: 0; }
 .vf-mute { padding: 2px 8px; min-height: 30px; font-size: 16px; line-height: 1; }
 .vf-title { margin: 0; text-align: center; font-size: 17px; font-weight: 600; color: var(--text); min-height: 1.4em; }
 .vf-time { font-weight: 400; font-size: 13px; color: var(--text-cell); }

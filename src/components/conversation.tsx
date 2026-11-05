@@ -4,17 +4,25 @@ import { useEffect, useRef, useState } from "react";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { Issue, ReviewState } from "@/domain/types";
 import type { ActionOutcome } from "@/server/service";
+import type { ReplyLanguage } from "@/server/voice/language";
 import type { NavigationTarget } from "@/server/voice/ports";
+import type { Reply as ServerReply } from "@/server/voice/replies";
 import type { Carry } from "@/server/voice/understand";
 import { newRequestId, type ApiError } from "./api";
 import { ProposalCard } from "./assistant";
 import {
   CONFIRM_FIRST,
   EXAMPLES,
-  PHASE_WORDS,
-  SAY,
+  BROWSER_VOICE_LANG,
+  HTML_LANG,
+  LANGUAGE_CHOICES,
+  SPEECH_NOTES,
   appliedText,
   askText,
+  errorDetailShown,
+  phaseWordsIn,
+  sayIn,
+  screenLang,
   startingText,
   confirmLabel,
   confirmQuestion,
@@ -42,8 +50,10 @@ import { RELOAD_CODES, recoveryHint } from "./workflow";
  * clearly heard change of a value, an addition or an undo is applied at once and can be undone (D-079); a missing or
  * unclear part is asked about (one question; a doubtful number as choices); removing or moving a line is confirmed with
  * one tap. Nothing is ever typed, and it never approves orders.
- * It speaks Hinglish by default, or English (D-076); the words come from conversation-text.ts and are read aloud by the
- * speech service (Gnani) or, when none is configured or it fails, by the browser's own voice.
+ * It answers in the language of the command (D-082): the server detects it and words the reply, which is shown and
+ * read aloud in that language by the speech service (Gnani) or, when none is configured or it fails, by the browser's
+ * own voice — and the screen says so. The toggle keeps Auto or fixes one language. Words the server does not give (the
+ * screen itself, recording problems) come from conversation-text.ts.
  */
 export type ConversationPhase = VoiceState;
 
@@ -61,7 +71,14 @@ interface Reply {
   detail?: string | null;
   items?: Item[];
   table?: Answer["table"];
+  /** The language it is in, when the server worded it (D-082). */
+  language?: ReplyLanguage;
 }
+/** The conversation's language, sent with each request; the server still detects each command afresh (D-082). */
+export type LanguageExtra = { lastLanguage?: ReplyLanguage; replyLanguage?: ReplyLanguage };
+type LanguageChoice = "auto" | ReplyLanguage;
+/** The language of the words just transcribed: a problem before the server's reply is still said in it. */
+export type HeardLanguage = { language: ReplyLanguage; confidence: "high" | "medium" | "low" };
 
 /** An outcome still waiting for the employee: a change to confirm, or a question with choices. */
 type Waiting = Extract<ActionOutcome, { status: "proposal_created" }> | Extract<ActionOutcome, { status: "clarification_required" }>;
@@ -72,7 +89,7 @@ const TRANSIENT = new Set(["NETWORK", "SPEECH_FAILED", "RATE_LIMITED", "INTERNAL
 const WAVE_BARS = 28;
 /** The shared microphone messages offer typing instead, which this screen does not have. */
 const noTyping = (message: string) => message.replace(/,? or type the command instead/i, "").replace(/\s*Type the command instead\./i, "");
-const LANG_KEY = "assistant-language";
+const REPLY_KEY = "assistant-reply-language";
 const MUTE_KEY = "assistant-muted";
 function saved(key: string): string | null {
   try {
@@ -88,6 +105,7 @@ function save(key: string, value: string) {
     // The choice then lasts for this page only.
   }
 }
+const savedChoice = (): LanguageChoice => LANGUAGE_CHOICES.find(([v]) => v === saved(REPLY_KEY))?.[0] ?? "auto";
 
 export function ConversationPanel({
   review,
@@ -119,14 +137,14 @@ export function ConversationPanel({
   disabled: boolean;
   /** A recording → POST /api/voice/transcriptions (refused when speech is off). */
   /** `prefix`: the words of earlier parts of the same command; the answer says whether all of it is complete (D-081). */
-  transcribe: (audio: Uint8Array, requestId?: string, prefix?: string) => Promise<Transcription & { complete?: boolean | null }>;
+  transcribe: (audio: Uint8Array, requestId?: string, prefix?: string) => Promise<Transcription & { complete?: boolean | null; heardLanguage?: HeardLanguage }>;
   /** A transcription → POST /api/batches/:id/commands { transcriptionId }. */
-  interpret: (transcriptionId: string | string[], requestId?: string, extra?: { carry?: Carry }) => Promise<ActionOutcome>;
+  interpret: (transcriptionId: string | string[], requestId?: string, extra?: { carry?: Carry } & LanguageExtra) => Promise<ActionOutcome>;
   /** A command without a recording (D-079): a number chosen on screen, or "undo"; same server path, applied when clear. */
-  command?: (text: string, extra?: { carry?: Carry; chosenValue?: string }) => Promise<ActionOutcome>;
-  /** Confirms or rejects on the server; resolves with the proposal actually applied (a corrected number). */
-  decide: (proposal: Proposal, confirm: boolean, confirmedValue?: string) => Promise<Proposal | void>;
-  resolveClarification: (clarificationId: string, candidateId: string) => Promise<ActionOutcome>;
+  command?: (text: string, extra?: { carry?: Carry; chosenValue?: string } & LanguageExtra) => Promise<ActionOutcome>;
+  /** Confirms or rejects on the server; resolves with the proposal actually applied (a corrected number) and the reply. */
+  decide: (proposal: Proposal, confirm: boolean, confirmedValue?: string, language?: LanguageExtra) => Promise<(Proposal & { reply?: ServerReply }) | void>;
+  resolveClarification: (clarificationId: string, candidateId: string, language?: LanguageExtra) => Promise<ActionOutcome>;
   cancelClarification: (clarificationId: string) => Promise<unknown>;
   startRecording?: StartRecording;
   /** The retailer/line the assistant is working on (null when it has finished). */
@@ -137,10 +155,11 @@ export function ConversationPanel({
   onPendingChange?: (pending: boolean) => void;
   onProposalChange?: (proposal: Proposal | null) => void;
   closedProposalIds?: string[];
-  /** Reply text → audio from the speech service (POST /api/voice/speech); null when none is configured. */
-  speak?: (text: string) => Promise<Blob | null>;
+  /** Reply text, in its language → audio from the speech service (POST /api/voice/speech); `fallback`: not that language's voice. */
+  speak?: (text: string, language?: ReplyLanguage) => Promise<Blob | { audio: Blob; fallback?: boolean } | null>;
   /** The browser's own voice (speechSynthesis), used when the service is off or fails. */
   browserVoice?: boolean;
+  /** The screen's language until the first reply, when nothing is fixed with the toggle. */
   initialLang?: Lang;
   /** Tells the page the conversation's language, so the tables' notes match it. */
   onLangChange?: (lang: Lang) => void;
@@ -151,9 +170,19 @@ export function ConversationPanel({
   /** End-of-speech thresholds (D-080); the defaults keep natural pauses of 2–5 s open. */
   endpoint?: Partial<EndpointConfig>;
 }) {
-  const [lang, setLangState] = useState<Lang>(() => initialLang ?? (saved(LANG_KEY) === "english" ? "english" : "hinglish"));
+  /** Auto follows each command's language; otherwise every reply is in the language chosen here. */
+  const [choice, setChoiceState] = useState<LanguageChoice>(savedChoice);
+  const choiceRef = useRef(choice);
+  choiceRef.current = choice;
+  /** The language of the latest reply: what a command with no language signal ("Colgate 32") keeps. */
+  const [lastReply, setLastReply] = useState<ReplyLanguage | null>(null);
+  const lastLanguage = useRef<ReplyLanguage | null>(null);
+  const replyLang: ReplyLanguage = choice !== "auto" ? choice : (lastReply ?? (initialLang === "english" ? "en" : "hinglish"));
+  const lang: Lang = screenLang(replyLang);
   useEffect(() => onLangChange?.(lang), [lang, onLangChange]);
-  const say_ = SAY[lang];
+  const say_ = sayIn(replyLang);
+  /** Why the reply was not spoken in its language's voice, if it was not. */
+  const [voiceNote, setVoiceNote] = useState<string | null>(null);
   /** The greeting describes the document as it was read; it follows the language toggle. */
   const opening = useRef({ review, issues });
   const [phase, setPhase] = useState<VoiceState>("ready");
@@ -201,9 +230,22 @@ export function ConversationPanel({
   const speechGen = useRef(0);
   const player = useRef<{ audio: HTMLAudioElement | null; done: () => void } | null>(null);
 
-  const setLang = (l: Lang) => {
-    setLangState(l);
-    save(LANG_KEY, l);
+  const setChoice = (c: LanguageChoice) => {
+    setChoiceState(c);
+    save(REPLY_KEY, c);
+  };
+  const noteLanguage = (l: ReplyLanguage) => {
+    lastLanguage.current = l;
+    setLastReply(l);
+  };
+  /** Words with a clear language are the conversation's language from now on, unless one is fixed with the toggle. */
+  const noteHeard = (heard?: HeardLanguage) => {
+    if (heard && heard.confidence !== "low" && choiceRef.current === "auto") noteLanguage(heard.language);
+  };
+  const languageExtra = (): LanguageExtra | undefined => {
+    const chosen = choiceRef.current === "auto" ? undefined : choiceRef.current;
+    const last = lastLanguage.current ?? undefined;
+    return chosen || last ? { ...(last ? { lastLanguage: last } : {}), ...(chosen ? { replyLanguage: chosen } : {}) } : undefined;
   };
 
   function stopSpeaking() {
@@ -237,16 +279,20 @@ export function ConversationPanel({
     return () => clearTimeout(t);
   }, [phase, speaking]);
 
-  /** Reads one reply aloud: the speech service first, the browser's voice if it is off or fails. */
-  function readAloud(words: string) {
+  /** Reads one reply aloud in its language: the speech service first, the browser's voice if it is off or fails. */
+  function readAloud(words: string, language?: ReplyLanguage) {
     if (mutedRef.current || !words) return;
     const gen = speechGen.current;
     speechQueue.current = speechQueue.current.then(async () => {
       if (gen !== speechGen.current) return;
       setSpeaking(true);
       try {
-        const audio = speak ? await speak(words).catch(() => null) : null;
+        const answer = speak ? await (language ? speak(words, language) : speak(words)).catch(() => null) : null;
         if (gen !== speechGen.current) return;
+        const audio = answer instanceof Blob ? answer : (answer?.audio ?? null);
+        const notes = SPEECH_NOTES[language ?? replyLang];
+        if (answer && !(answer instanceof Blob) && answer.fallback) setVoiceNote(notes.fallback);
+        else if (!audio && speak) setVoiceNote(browserVoice ? notes.browser : notes.textOnly);
         if (audio) {
           const url = URL.createObjectURL(audio);
           await new Promise<void>((done) => {
@@ -259,7 +305,7 @@ export function ConversationPanel({
         } else if (browserVoice) {
           await new Promise<void>((done) => {
             const u = new SpeechSynthesisUtterance(words);
-            u.lang = lang === "hinglish" ? "hi-IN" : "en-IN";
+            u.lang = BROWSER_VOICE_LANG[language ?? replyLang];
             player.current = { audio: null, done };
             u.onend = u.onerror = () => done();
             window.speechSynthesis.speak(u);
@@ -276,7 +322,9 @@ export function ConversationPanel({
 
   const tell = (r: Reply) => {
     setReply(r);
-    readAloud(r.text);
+    setVoiceNote(null);
+    const chosen = choiceRef.current === "auto" ? undefined : choiceRef.current;
+    readAloud(r.text, r.language ?? chosen ?? lastLanguage.current ?? undefined);
   };
 
   const setWaiting = (w: Waiting | null) => {
@@ -291,6 +339,12 @@ export function ConversationPanel({
     onAttention([]);
     setAsked(null);
     const r = reviewRef.current;
+    // The server's reply, in the language of this command (D-082); the words below are for a server without one.
+    const server = o.reply;
+    if (server) noteLanguage(server.language);
+    const language = server?.language;
+    const lang = screenLang(language ?? replyLang);
+    const say_ = sayIn(language ?? replyLang);
     if ("carry" in o && o.carry) carry.current = o.carry;
     switch (o.status) {
       case "applied": {
@@ -300,18 +354,18 @@ export function ConversationPanel({
         setCurrent(o.proposal);
         setDirect(true);
         setLastApplied(o.proposal);
-        setReply({ text: startingText(o.proposal, r, lang), tone: "working" });
+        setReply({ text: server?.working ?? startingText(o.proposal, r, lang), tone: "working" });
         setPhase("applying");
         if (doneTimer.current) clearTimeout(doneTimer.current);
         doneTimer.current = setTimeout(() => {
-          tell({ text: appliedText(o.proposal, r, lang), tone: "ok" });
+          tell({ text: server?.text ?? appliedText(o.proposal, r, lang), tone: "ok", language });
           setPhase("done");
         }, 700);
         return;
       }
       case "ask": {
         setAsked({ options: o.options, carry: o.carry });
-        tell({ text: askText(o.missing, o.message, o.carry, o.options, lang), tone: "warn" });
+        tell({ text: server?.text ?? askText(o.missing, o.message, o.carry, o.options, lang), tone: "warn", language });
         setPhase("asking");
         return;
       }
@@ -320,7 +374,7 @@ export function ConversationPanel({
         currentReview.current = r;
         setCurrent(o.proposal);
         setDirect(false);
-        tell({ text: `${workingOn(o.proposal, r, lang)} ${CONFIRM_FIRST[lang]}`, tone: "working" });
+        tell({ text: server?.text ?? `${workingOn(o.proposal, r, lang)} ${CONFIRM_FIRST[lang]}`, tone: "working", language });
         setWaiting(o);
         setPhase("confirming");
         return;
@@ -335,7 +389,7 @@ export function ConversationPanel({
               ? say_.ambiguous(o.query, what)
               : say_.notFound(o.query, whatOne)
             : `${o.understood ? `I understood: ${o.understood}. ` : ""}${o.message}${choose ? " Which one did you mean?" : " Please say it again with the exact name."}`;
-        tell({ text: words, tone: "warn", detail: lang === "hinglish" ? o.message : null });
+        tell({ text: server?.text ?? words, tone: "warn", detail: lang === "hinglish" ? o.message : null, language });
         if (choose) {
           setWaiting(o);
           setPhase("choosing");
@@ -358,16 +412,16 @@ export function ConversationPanel({
         else if (o.query === "quantities_by_retailer") text = say_.byRetailer;
         else if (o.query === "needs_review") text = say_.needsReview(items.length);
         onAttention(items.flatMap((i) => (i.target ? [i.target] : [])));
-        tell({ text, items, table: o.table, tone: items.length > 0 ? "warn" : o.query === "populate" ? "ok" : undefined });
+        tell({ text: server?.text ?? text, items, table: o.table, tone: items.length > 0 ? "warn" : o.query === "populate" ? "ok" : undefined, language });
         setPhase("info");
         return;
       }
       case "approval_requested":
-        tell({ text: lang === "hinglish" ? say_.approval : `${o.message} ${say_.approval}`, tone: "warn", detail: lang === "hinglish" ? o.message : null });
+        tell({ text: server?.text ?? (lang === "hinglish" ? say_.approval : `${o.message} ${say_.approval}`), tone: "warn", detail: lang === "hinglish" ? o.message : null, language });
         setPhase("notice");
         return;
       case "navigate":
-        tell({ text: say_.navigate });
+        tell({ text: server?.text ?? say_.navigate, language });
         setPhase("ready");
         onNavigate(o.to, o.retailer);
         return;
@@ -377,16 +431,22 @@ export function ConversationPanel({
         return;
       case "unsupported": {
         const { text, detail } = refusal(o.reason, lang);
-        tell({ text, tone: "warn", detail });
+        tell({ text: server?.text ?? text, tone: "warn", detail, language });
         setPhase("notice");
       }
     }
   }
 
+  /** A failure in the conversation's language; the server's exact words stay as a detail where it is translated. */
+  const errorReply = (err: ApiError): Reply => {
+    const l = choiceRef.current !== "auto" ? choiceRef.current : (lastLanguage.current ?? replyLang); // this render may predate the words just heard
+    return { text: sayIn(l).error(errorText(err)), tone: "error", detail: errorDetailShown(l) ? errorText(err) : null };
+  };
+
   /** An error is said and shown; Retry sends the same recording or command again when that can help. */
   function failed(e: unknown, again: () => void) {
     const err = e as ApiError;
-    tell({ text: say_.error(errorText(err)), tone: "error" });
+    tell(errorReply(err));
     setRetry(() => (TRANSIENT.has(err.code) ? again : () => void startListening()));
     setPhase("error");
   }
@@ -399,6 +459,7 @@ export function ConversationPanel({
     setRetry(null);
     setHeard(null);
     setReply(null);
+    setVoiceNote(null);
     setLevels([]);
     setListen(null);
     setChecking(null);
@@ -467,7 +528,7 @@ export function ConversationPanel({
         return false; // too short to be words: nothing sent, listening goes on
       }
       const prefix = pieces.current.map((x) => x.text).join(" ");
-      let t: Transcription & { complete?: boolean | null };
+      let t: Transcription & { complete?: boolean | null; heardLanguage?: HeardLanguage };
       try {
         t = await transcribe(audio, newRequestId(), prefix || undefined);
       } catch (e) {
@@ -479,6 +540,7 @@ export function ConversationPanel({
       if (gen !== listenGen.current) return false; // that recording was discarded
       const words = t.transcript?.trim();
       if (words) pieces.current.push({ id: t.id, text: words });
+      noteHeard(t.heardLanguage);
       setHeard(pieces.current.map((x) => x.text).join(" ") || null);
       if (recorder.current !== rec) return false; // stopped meanwhile: the stop sends what is left, with this part
       // Complete, and the person has not started speaking again: done listening.
@@ -572,7 +634,7 @@ export function ConversationPanel({
   /** The last part of a command. The same requestId on a retry: the server replays the first answer instead of transcribing again. */
   async function sendRecording(audio: Uint8Array, requestId: string) {
     setPhase("transcribing");
-    let transcription: Transcription;
+    let transcription: Transcription & { heardLanguage?: HeardLanguage };
     try {
       transcription = await transcribe(audio, requestId, pieces.current.map((x) => x.text).join(" ") || undefined);
     } catch (e) {
@@ -581,6 +643,7 @@ export function ConversationPanel({
     }
     const words = transcription.transcript?.trim();
     if (words) pieces.current.push({ id: transcription.id, text: words });
+    noteHeard(transcription.heardLanguage);
     await understandAll();
   }
 
@@ -601,7 +664,7 @@ export function ConversationPanel({
   async function understand(transcriptionId: string | string[], requestId: string) {
     setPhase("thinking");
     try {
-      respond(await interpret(transcriptionId, requestId, { carry: carry.current }));
+      respond(await interpret(transcriptionId, requestId, { carry: carry.current, ...languageExtra() }));
     } catch (e) {
       failed(e, () => void understand(transcriptionId, requestId));
     }
@@ -612,21 +675,25 @@ export function ConversationPanel({
     setPhase("applying");
     const before = reviewRef.current; // names a removed or moved line after the change
     try {
-      const applied = (await decide(proposal, confirm, confirmedValue)) ?? proposal;
+      const language = languageExtra();
+      const decided = await (language ? decide(proposal, confirm, confirmedValue, language) : decide(proposal, confirm, confirmedValue));
+      const applied = decided ?? proposal;
+      const server = decided?.reply;
+      if (server) noteLanguage(server.language);
       setWaiting(null);
       if (confirm) {
         setCurrent(applied);
-        tell({ text: doneText(applied, before, lang), tone: "ok" });
+        tell({ text: server?.text ?? doneText(applied, before, lang), tone: "ok", language: server?.language });
         setPhase("done");
       } else {
         onFocus(null);
         setCurrent(null);
-        tell({ text: say_.declined });
+        tell({ text: server?.text ?? say_.declined, language: server?.language });
         setPhase("notice");
       }
     } catch (e) {
       const err = e as ApiError;
-      tell({ text: say_.error(errorText(err)), tone: "error" });
+      tell(errorReply(err));
       if (RELOAD_CODES.has(err.code)) {
         setWaiting(null);
         onFocus(null);
@@ -643,8 +710,11 @@ export function ConversationPanel({
     setAsked(null);
     setRetry(null);
     setPhase("thinking");
+    // A tapped button says nothing about language: the reply stays in the conversation's.
+    const language = languageExtra();
+    const stay = language ? { ...language, replyLanguage: language.replyLanguage ?? language.lastLanguage } : undefined;
     try {
-      respond(await command(text, extra));
+      respond(await command(text, extra || stay ? { ...extra, ...stay } : undefined));
     } catch (e) {
       failed(e, () => void sendCommand(text, extra));
     }
@@ -654,7 +724,8 @@ export function ConversationPanel({
     setWaiting(null);
     setPhase("thinking");
     try {
-      respond(await resolveClarification(clarificationId, candidateId));
+      const language = languageExtra();
+      respond(await (language ? resolveClarification(clarificationId, candidateId, language) : resolveClarification(clarificationId, candidateId)));
     } catch (e) {
       failed(e, () => void startListening());
     }
@@ -695,7 +766,7 @@ export function ConversationPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoListen, disabled, voiceEnabled]);
 
-  const words = PHASE_WORDS[lang];
+  const words = phaseWordsIn(replyLang);
   const listening = phase === "listening";
   const processing = phase === "transcribing" || phase === "thinking" || phase === "applying";
   const decisionOpen = phase === "confirming" || phase === "choosing";
@@ -726,12 +797,13 @@ export function ConversationPanel({
     </li>
   );
   return (
-    <section className={`vf vf-${phase}${speaking ? " is-speaking" : ""}`} aria-labelledby="voice-h" lang={lang === "hinglish" ? "hi-Latn" : "en"}>
+    <section className={`vf vf-${phase}${speaking ? " is-speaking" : ""}`} aria-labelledby="voice-h" lang={HTML_LANG[replyLang]}>
       <header className="vf-head">
         <h2 id="voice-h">Voice Assistant</h2>
         <span className="vf-lang" role="group" aria-label="Language">
-          <button type="button" className={`chip${lang === "hinglish" ? " on" : ""}`} aria-pressed={lang === "hinglish"} onClick={() => setLang("hinglish")}>Hinglish</button>
-          <button type="button" className={`chip${lang === "english" ? " on" : ""}`} aria-pressed={lang === "english"} onClick={() => setLang("english")}>English</button>
+          {LANGUAGE_CHOICES.map(([value, label]) => (
+            <button key={value} type="button" className={`chip${choice === value ? " on" : ""}`} aria-pressed={choice === value} onClick={() => setChoice(value)}>{label}</button>
+          ))}
         </span>
         {canSpeak && (
           <button
@@ -833,7 +905,7 @@ export function ConversationPanel({
         </ol>
       )}
 
-      {reply && (
+      {reply && !(waiting?.status === "proposal_created" && waiting.reply) && (
         <div className={`vf-reply${reply.tone ? ` ${reply.tone}` : ""}`}>
           <p>{reply.text}</p>
           {reply.detail && <p className="vf-detail" lang="en">{reply.detail}</p>}
@@ -867,6 +939,8 @@ export function ConversationPanel({
         </div>
       )}
 
+      {voiceNote && <p className="small muted vf-voice-note">{voiceNote}</p>}
+
       {!reply && phase === "ready" && voiceEnabled && (
         <div className="vf-intro">
           <p>{greeting(opening.current.review, opening.current.issues, lang)}</p>
@@ -888,7 +962,7 @@ export function ConversationPanel({
             label={`Confirm: ${waiting.proposal.preview.summary}`}
             showTranscript={false}
             lang={lang}
-            question={confirmQuestion(waiting.proposal, review, lang)}
+            question={waiting.reply?.text ?? confirmQuestion(waiting.proposal, review, lang)}
             confirmText={confirmLabel(waiting.proposal, lang)}
             numberPad
             onDecide={(c, v) => void onDecide(waiting.proposal, c, v)}

@@ -1,5 +1,6 @@
 import type { PreviewChange, Proposal } from "@/domain/actions";
 import type { FieldSnapshot, Issue, ReviewState } from "@/domain/types";
+import type { ReplyLanguage } from "@/server/voice/language";
 
 /**
  * What the conversational assistant says (D-075), in natural Hinglish by default or plain English (D-076). Everything
@@ -537,3 +538,119 @@ export function focusLabel(proposal: Proposal, review: ReviewState | null, lang:
   const fieldWord = change?.target.field && a.action !== "move_order_line" && a.action !== "remove_order_line" ? (lang === "english" ? f.en : f.of.replace(/^(ki|ka) /, "")) : null;
   return [retailer, product, fieldWord].filter((x): x is string => Boolean(x));
 }
+
+/** The assistant's reply languages (D-082). The screen's own wording exists in the languages below; the rest stays Hinglish. */
+export const LANGUAGE_CHOICES: readonly (readonly ["auto" | ReplyLanguage, string])[] = [
+  ["auto", "Auto"],
+  ["en", "English"],
+  ["hi", "हिंदी"],
+  ["pa", "ਪੰਜਾਬੀ"],
+  ["hinglish", "Hinglish"],
+  ["pa-en", "Punjabi-English"],
+];
+/** Which of the two full sets of screen words a reply language uses. */
+export const screenLang = (l: ReplyLanguage): Lang => (l === "en" ? "english" : "hinglish");
+export const HTML_LANG: Record<ReplyLanguage, string> = { en: "en", hi: "hi", hinglish: "hi-Latn", pa: "pa", "pa-en": "pa-Latn" };
+export const BROWSER_VOICE_LANG: Record<ReplyLanguage, string> = { en: "en-IN", hi: "hi-IN", hinglish: "hi-IN", pa: "pa-IN", "pa-en": "pa-IN" };
+
+type Wide<T> = T extends string ? string : T extends (...args: never[]) => unknown ? T : { [K in keyof T]: Wide<T[K]> };
+export type Say = { [K in keyof typeof SAY.hinglish & keyof typeof SAY.english]: Wide<(typeof SAY.hinglish)[K]> };
+type Extra = "hi" | "pa" | "pa-en";
+
+/** What is said on the phone itself (recording and connection problems), which the server never words (D-082). */
+const SAY_MORE: Record<Extra, Partial<Say>> = {
+  hi: {
+    declined: "ठीक है, कुछ भी नहीं बदला।",
+    expired: "यह बदलाव expire हो गया या document बदल गया, इसलिए लागू नहीं किया। कुछ भी नहीं बदला।",
+    discarded: "Recording हटा दी। कुछ भी भेजा नहीं गया।",
+    droppedQuestion: "ठीक है, छोड़ दिया। कुछ भी नहीं बदला।",
+    heardNothing: "कुछ सुनाई नहीं दिया। Mic दबाकर फिर से बोलिए।",
+    heardNothingSilent: "कुछ सुनाई नहीं दिया, इसलिए कुछ भी भेजा नहीं गया। Mic दबाकर फिर से बोलिए।",
+    micInterrupted: "Microphone बीच में बंद हो गया, इसलिए recording नहीं भेजी गई। दोबारा कोशिश कीजिए।",
+    micHelp: "Browser के address bar में microphone allow कीजिए, फिर दोबारा कोशिश कीजिए।",
+    micFailed: (e) => `Microphone शुरू नहीं हो पाया: ${e}`,
+    error: () => "कुछ गड़बड़ हो गई।",
+    notRead: (name) => `"${name}" अभी read नहीं हुआ है।`,
+    tapToSpeak: "Mic दबाइए और बोलिए",
+    stop: "रोकें और भेजें",
+    discard: "हटाएँ",
+    retry: "दोबारा कोशिश करें",
+    stopSpeaking: "बोलना बंद करें",
+    speakNow: "बोलिए — आराम से।",
+    listenPaused: "हम अभी भी सुन रहे हैं…",
+    listenSpeaking: "सुन रहे हैं…",
+    goOn: "हाँ, आगे बोलिए।",
+    youSaid: "आपने कहा",
+    undo: "वापस करें",
+    noneOfThese: "इनमें से कोई नहीं",
+  },
+  pa: {
+    declined: "ਠੀਕ ਹੈ, ਕੁਝ ਵੀ ਨਹੀਂ ਬਦਲਿਆ।",
+    expired: "ਇਹ ਬਦਲਾਅ expire ਹੋ ਗਿਆ ਜਾਂ document ਬਦਲ ਗਿਆ, ਇਸ ਲਈ ਲਾਗੂ ਨਹੀਂ ਕੀਤਾ। ਕੁਝ ਵੀ ਨਹੀਂ ਬਦਲਿਆ।",
+    discarded: "Recording ਹਟਾ ਦਿੱਤੀ। ਕੁਝ ਵੀ ਭੇਜਿਆ ਨਹੀਂ ਗਿਆ।",
+    droppedQuestion: "ਠੀਕ ਹੈ, ਛੱਡ ਦਿੱਤਾ। ਕੁਝ ਵੀ ਨਹੀਂ ਬਦਲਿਆ।",
+    heardNothing: "ਕੁਝ ਸੁਣਾਈ ਨਹੀਂ ਦਿੱਤਾ। Mic ਦਬਾ ਕੇ ਦੁਬਾਰਾ ਬੋਲੋ।",
+    heardNothingSilent: "ਕੁਝ ਸੁਣਾਈ ਨਹੀਂ ਦਿੱਤਾ, ਇਸ ਲਈ ਕੁਝ ਵੀ ਭੇਜਿਆ ਨਹੀਂ ਗਿਆ। Mic ਦਬਾ ਕੇ ਦੁਬਾਰਾ ਬੋਲੋ।",
+    micInterrupted: "Microphone ਵਿੱਚੋਂ ਬੰਦ ਹੋ ਗਿਆ, ਇਸ ਲਈ recording ਨਹੀਂ ਭੇਜੀ ਗਈ। ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
+    micHelp: "Browser ਦੇ address bar ਵਿੱਚ microphone allow ਕਰੋ, ਫਿਰ ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
+    micFailed: (e) => `Microphone ਸ਼ੁਰੂ ਨਹੀਂ ਹੋ ਸਕਿਆ: ${e}`,
+    error: () => "ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।",
+    notRead: (name) => `"${name}" ਅਜੇ read ਨਹੀਂ ਹੋਇਆ।`,
+    tapToSpeak: "Mic ਦਬਾਓ ਅਤੇ ਬੋਲੋ",
+    stop: "ਰੋਕੋ ਅਤੇ ਭੇਜੋ",
+    discard: "ਹਟਾਓ",
+    retry: "ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ",
+    stopSpeaking: "ਬੋਲਣਾ ਬੰਦ ਕਰੋ",
+    speakNow: "ਬੋਲੋ — ਆਰਾਮ ਨਾਲ।",
+    listenPaused: "ਅਸੀਂ ਅਜੇ ਵੀ ਸੁਣ ਰਹੇ ਹਾਂ…",
+    listenSpeaking: "ਸੁਣ ਰਹੇ ਹਾਂ…",
+    goOn: "ਹਾਂ, ਅੱਗੇ ਬੋਲੋ।",
+    youSaid: "ਤੁਸੀਂ ਕਿਹਾ",
+    undo: "ਵਾਪਸ ਕਰੋ",
+    noneOfThese: "ਇਹਨਾਂ ਵਿੱਚੋਂ ਕੋਈ ਨਹੀਂ",
+  },
+  "pa-en": {
+    declined: "Theek hai, kuch vi change nahi hoya.",
+    expired: "Eh change expire ho gaya ja document badal gaya, is layi apply nahi kitta. Kuch vi change nahi hoya.",
+    discarded: "Recording hata ditti. Kuch vi bhejya nahi gaya.",
+    droppedQuestion: "Theek hai, chhad ditta. Kuch vi change nahi hoya.",
+    heardNothing: "Kuch sunai nahi ditta. Mic daba ke dubara bolo.",
+    heardNothingSilent: "Kuch sunai nahi ditta, is layi kuch vi bhejya nahi gaya. Mic daba ke dubara bolo.",
+    micInterrupted: "Microphone vichon band ho gaya, is layi recording nahi bheji gayi. Dubara koshish karo.",
+    micHelp: "Browser de address bar vich microphone allow karo, pher dubara koshish karo.",
+    micFailed: (e) => `Microphone shuru nahi ho sakya: ${e}`,
+    error: () => "Kuch gadbad ho gayi.",
+    notRead: (name) => `"${name}" aje read nahi hoya.`,
+    tapToSpeak: "Mic dabao te bolo",
+    stop: "Roko te bhejo",
+    discard: "Hatao",
+    retry: "Dubara koshish karo",
+    stopSpeaking: "Bolna band karo",
+    speakNow: "Bolo — aaram naal.",
+    listenPaused: "Assi aje vi sun rahe haan…",
+    listenSpeaking: "Sun rahe haan…",
+    goOn: "Haan, agge bolo.",
+    youSaid: "Tusi keha",
+    undo: "Undo karo",
+    noneOfThese: "Inna vichon koi nahi",
+  },
+};
+export const sayIn = (l: ReplyLanguage): Say => (l === "en" ? SAY.english : l === "hinglish" ? SAY.hinglish : { ...SAY.hinglish, ...SAY_MORE[l] });
+/** Error text from the server is in English: in these languages it is kept as the detail under the translated line. */
+export const errorDetailShown = (l: ReplyLanguage) => l === "hi" || l === "pa" || l === "pa-en";
+
+const PHASE_MORE: Record<Extra, Partial<Record<VoiceState | "speaking", string>>> = {
+  hi: { ready: "तैयार — mic दबाइए और बोलिए", listening: "बोलिए, हम सुन रहे हैं…", transcribing: "आपकी बात सुन ली — लिख रहे हैं…", thinking: "समझ रहे हैं…", confirming: "आपके confirm का इंतज़ार है", choosing: "कौन सा? एक चुनिए", asking: "एक बात बताइए", applying: "बदलाव save कर रहे हैं…", done: "हो गया!", info: "यह रही जानकारी", notice: "कुछ भी नहीं बदला", error: "कुछ गड़बड़ हो गई", speaking: "जवाब बोल रहे हैं…" },
+  pa: { ready: "ਤਿਆਰ — mic ਦਬਾਓ ਅਤੇ ਬੋਲੋ", listening: "ਬੋਲੋ, ਅਸੀਂ ਸੁਣ ਰਹੇ ਹਾਂ…", transcribing: "ਤੁਹਾਡੀ ਗੱਲ ਸੁਣ ਲਈ — ਲਿਖ ਰਹੇ ਹਾਂ…", thinking: "ਸਮਝ ਰਹੇ ਹਾਂ…", confirming: "ਤੁਹਾਡੇ confirm ਦੀ ਉਡੀਕ ਹੈ", choosing: "ਕਿਹੜਾ? ਇੱਕ ਚੁਣੋ", asking: "ਇੱਕ ਗੱਲ ਦੱਸੋ", applying: "ਬਦਲਾਅ save ਕਰ ਰਹੇ ਹਾਂ…", done: "ਹੋ ਗਿਆ!", info: "ਇਹ ਰਹੀ ਜਾਣਕਾਰੀ", notice: "ਕੁਝ ਵੀ ਨਹੀਂ ਬਦਲਿਆ", error: "ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ", speaking: "ਜਵਾਬ ਬੋਲ ਰਹੇ ਹਾਂ…" },
+  "pa-en": { ready: "Tayaar — mic dabao te bolo", listening: "Bolo, assi sun rahe haan…", transcribing: "Tuhadi gall sun layi — likh rahe haan…", thinking: "Samajh rahe haan…", confirming: "Tuhade confirm di udeek hai", choosing: "Kehda? Ikk chuno", asking: "Ikk gall dasso", applying: "Change save kar rahe haan…", done: "Ho gaya!", info: "Eh rahi jaankari", notice: "Kuch vi change nahi hoya", error: "Kuch gadbad ho gayi", speaking: "Jawab bol rahe haan…" },
+};
+export const phaseWordsIn = (l: ReplyLanguage): Record<VoiceState | "speaking", string> => (l === "en" ? PHASE_WORDS.english : l === "hinglish" ? PHASE_WORDS.hinglish : { ...PHASE_WORDS.hinglish, ...PHASE_MORE[l] });
+
+/** Said when the reply could not be spoken as intended: never pretend it was (D-082). */
+export const SPEECH_NOTES: Record<ReplyLanguage, { fallback: string; browser: string; textOnly: string }> = {
+  en: { fallback: "This reply was read in a general voice, so it may not sound like your language.", browser: "The speech service did not answer, so your browser's voice read this reply. It may not speak this language well.", textOnly: "This reply could not be read aloud. It is shown here as text." },
+  hi: { fallback: "यह जवाब सामान्य आवाज़ में पढ़ा गया, इसलिए हिंदी जैसा न लगे।", browser: "Speech service ने जवाब नहीं दिया, इसलिए browser की आवाज़ में पढ़ा गया। यह आवाज़ हिंदी ठीक से न बोल पाए।", textOnly: "यह जवाब बोला नहीं जा सका। यहाँ text में दिखाया गया है।" },
+  hinglish: { fallback: "Yeh jawab general awaaz mein padha gaya, isliye thoda alag lag sakta hai.", browser: "Speech service ne jawab nahi diya, isliye browser ki awaaz mein padha gaya. Yeh awaaz Hinglish theek se na bol paaye.", textOnly: "Yeh jawab bola nahi ja saka. Yahan text mein dikhaya gaya hai." },
+  pa: { fallback: "ਇਹ ਜਵਾਬ ਆਮ ਆਵਾਜ਼ ਵਿੱਚ ਪੜ੍ਹਿਆ ਗਿਆ, ਇਸ ਲਈ ਪੰਜਾਬੀ ਵਰਗਾ ਨਾ ਲੱਗੇ।", browser: "Speech service ਨੇ ਜਵਾਬ ਨਹੀਂ ਦਿੱਤਾ, ਇਸ ਲਈ browser ਦੀ ਆਵਾਜ਼ ਵਿੱਚ ਪੜ੍ਹਿਆ ਗਿਆ। ਇਹ ਆਵਾਜ਼ ਪੰਜਾਬੀ ਠੀਕ ਨਾ ਬੋਲ ਸਕੇ।", textOnly: "ਇਹ ਜਵਾਬ ਬੋਲਿਆ ਨਹੀਂ ਜਾ ਸਕਿਆ। ਇੱਥੇ text ਵਿੱਚ ਦਿਖਾਇਆ ਗਿਆ ਹੈ।" },
+  "pa-en": { fallback: "Eh jawab aam awaaz vich padhya gaya, is layi Punjabi varga na lagge.", browser: "Speech service ne jawab nahi ditta, is layi browser di awaaz vich padhya gaya. Eh awaaz Punjabi theek na bol sake.", textOnly: "Eh jawab bolya nahi ja sakya. Ithe text vich dikhaya gaya hai." },
+};

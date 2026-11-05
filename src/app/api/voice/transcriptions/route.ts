@@ -1,6 +1,7 @@
 import { assertBodySize, handle, readForm } from "@/server/http";
 import { authenticated, scoped } from "@/server/route";
 import { ServiceError } from "@/server/service";
+import { detectLanguage } from "@/server/voice/language";
 import { MAX_AUDIO_BYTES } from "@/server/voice/ports";
 
 /** Whether voice input is on for this installation and which provider transcribes it (signed-in callers only). */
@@ -33,8 +34,9 @@ export async function POST(request: Request) {
       requestId: typeof requestId === "string" && requestId ? requestId.slice(0, 80) : undefined,
       batchId: typeof batchId === "string" && batchId ? batchId.slice(0, 80) : undefined,
     });
-    if (typeof batchId !== "string" || !batchId) return { transcription };
+    if (typeof batchId !== "string" || !batchId) return { transcription, language: detectLanguage(transcription.transcript) };
     const said = [typeof prefix === "string" ? prefix.slice(0, 500) : "", transcription.transcript].join(" ").trim();
-    return { transcription, complete: await service.commandComplete(batchId.slice(0, 80), said) };
+    // The language of what was said so far (D-082): an error before the command is interpreted is still explained in it.
+    return { transcription, complete: await service.commandComplete(batchId.slice(0, 80), said), language: detectLanguage(said) };
   });
 }

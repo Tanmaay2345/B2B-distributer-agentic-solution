@@ -218,7 +218,7 @@ describe("Gnani Timbre text-to-speech (documented REST contract)", () => {
   it("sends the reply text as Hinglish (hi-en) with a documented model, voice and audio format; returns the audio", async () => {
     const fetchFn = fakeFetch(new Response(new Uint8Array([0x49, 0x44, 0x33, 1]), { status: 200, headers: { "content-type": "audio/mpeg" } }));
     const out = await new GnaniTextToSpeech({ apiKey: "fake", fetchFn: fetchFn as unknown as typeof fetch }).synthesize({ text: "Maine document read kar liya hai." });
-    expect(out).toEqual({ audio: new Uint8Array([0x49, 0x44, 0x33, 1]), mimeType: "audio/mpeg" });
+    expect(out).toEqual({ audio: new Uint8Array([0x49, 0x44, 0x33, 1]), mimeType: "audio/mpeg", spokenAs: { language: "hi-en", voice: "Nalini" }, fallback: false });
     const [url, init] = fetchFn.mock.calls[0];
     expect(url).toBe(GNANI_TTS_URL);
     expect((init!.headers as Record<string, string>)["X-API-Key-ID"]).toBe("fake");

@@ -4,6 +4,7 @@ import { WAV_SAMPLE_RATE, describeWav, wavData, wavFromPcm16 } from "@/lib/wav";
 import { FOCUSED_LINE, SpeechError, type CommandInterpreter, type InterpretContext, type Interpretation, type SpeechInput, type SpeechResult, type SpeechToText, type TextToSpeech } from "./ports";
 import { fromCodeMixed } from "./codemix";
 import { understandCommand, type Understood } from "./understand";
+import { GNANI_REPLY_VOICE, type ReplyLanguage } from "./language";
 
 /**
  * Offline voice components for development and tests (no network, no cost).
@@ -26,8 +27,9 @@ export class DisabledSpeechToText implements SpeechToText {
 /** Offline stand-in for spoken replies (D-076): a short silent WAV, so the reply-audio path runs without a service. */
 export class MockTextToSpeech implements TextToSpeech {
   readonly provider = "mock";
-  async synthesize() {
-    return { audio: wavFromPcm16(new Uint8Array(WAV_SAMPLE_RATE / 5 * 2)), mimeType: "audio/wav" as const };
+  async synthesize({ language }: { text: string; language?: ReplyLanguage } = { text: "" }) {
+    const spokenAs = GNANI_REPLY_VOICE[language ?? "hinglish"];
+    return { audio: wavFromPcm16(new Uint8Array(WAV_SAMPLE_RATE / 5 * 2)), mimeType: "audio/wav" as const, spokenAs, fallback: false };
   }
 }
 

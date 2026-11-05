@@ -71,6 +71,7 @@ const DEICTIC_PRODUCT = /\b(?:isko|isse|iski|iska|usko|uski|uska|yeh|ye|this|it|
 export function words(text: string): string[] {
   return text
     .toLowerCase()
+    .replace(/[À-ɏ]/g, (c) => c.normalize("NFD").replace(/[\u0300-\u036f]/g, "")) // "battī" is "batti"
     .replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x0966))
     .replace(/[੦-੯]/g, (d) => String(d.charCodeAt(0) - 0x0a66))
     .replace(/&/g, " and ")

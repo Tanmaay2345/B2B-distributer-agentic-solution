@@ -1,4 +1,5 @@
 import type { DataAction } from "@/domain/actions";
+import type { ReplyLanguage } from "./language";
 import type { Carry, Missing } from "./understand";
 
 /**
@@ -100,7 +101,16 @@ export interface SpeechToText {
  */
 export interface TextToSpeech {
   readonly provider: string;
-  synthesize(input: { text: string }): Promise<{ audio: Uint8Array; mimeType: "audio/mpeg" | "audio/wav" }>;
+  /**
+   * `language`: the reply's language (D-082), spoken with that language's voice. The answer says which language code
+   * and voice were used, and `fallback` when the language's own voice could not be used (never pretended).
+   */
+  synthesize(input: { text: string; language?: ReplyLanguage }): Promise<{
+    audio: Uint8Array;
+    mimeType: "audio/mpeg" | "audio/wav";
+    spokenAs?: { language: string; voice: string };
+    fallback?: boolean;
+  }>;
 }
 /** Longest reply sent for speech; the assistant's replies are a sentence or two. */
 export const MAX_SPEECH_TEXT = 400;
