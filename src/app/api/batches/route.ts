@@ -1,3 +1,4 @@
+import { after } from "next/server";
 import { assertBodySize, handle, readForm } from "@/server/http";
 import { authenticated, scoped } from "@/server/route";
 import { tooLargeMessage } from "@/domain/upload";
@@ -25,9 +26,9 @@ export async function GET(request: Request) {
 }
 
 /**
- * Upload a salesperson document: authenticate, validate, store the file and record the
- * document as "uploaded". Reading is NOT started here — an upload must never trigger a
- * (possibly paid) extraction on its own; it is started separately (POST …/:id/extract).
+ * Upload a business document: authenticate, validate, store the file, and start reading it (D-083, replaces D-044): the
+ * upload is the employee's request to read it, paid reader included, so nothing else needs asking. The paid-use ceilings
+ * (D-065, D-066) still apply. When reading is refused the file stays stored and the answer says why (`readRefused`).
  */
 export async function POST(request: Request) {
   return handle(async () => {
@@ -38,6 +39,14 @@ export async function POST(request: Request) {
     if (!(file instanceof File)) throw new ServiceError("EMPTY_FILE", "Choose a file to upload.");
     if (file.size > MAX_PDF_BYTES) throw new ServiceError("FILE_TOO_LARGE", tooLargeMessage(file.size, file.type === "application/pdf" ? "PDF" : null));
     const batch = await service.upload({ bytes: new Uint8Array(await file.arrayBuffer()), originalName: file.name });
-    return { batchId: batch.id, status: batch.status };
+    try {
+      const started = await service.startReading(batch.id, { allowPaid: true });
+      after(() => started.finish().catch((err) => console.error("background extraction", err instanceof Error ? err.message : "unknown")));
+      return { batchId: batch.id, status: started.batch.status };
+    } catch (e) {
+      if (!(e instanceof ServiceError)) console.error("reading not started", e instanceof Error ? e.message : "unknown");
+      const refused = e instanceof ServiceError ? { code: e.code, message: e.message } : { code: "READ_NOT_STARTED", message: "Reading could not be started." };
+      return { batchId: batch.id, status: batch.status, readRefused: refused };
+    }
   });
 }

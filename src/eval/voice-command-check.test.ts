@@ -8,7 +8,7 @@ describe("voice command check", () => {
   it("a clear command becomes a proposal with the number to confirm; nothing is applied without it", async () => {
     const r = await runVoiceCommandCheck({ transcript: colgate });
     expect(r).toMatchObject({ outcome: "proposal_created", proposal: { valueCheck: { field: "quantity", before: "24", value: "30" } }, applied: null, ordersCreated: 0, batchStatus: "in_review" });
-    expect(r.audit).toEqual(["document_uploaded (manual)", "extraction_completed (system)", "proposal_created (voice)"]);
+    expect(r.audit).toEqual(["document_uploaded (manual)", "extraction_completed (system)", "document_understood (system)", "proposal_created (voice)"]);
   });
 
   it("confirming with the exact number applies it as a voice change, audited; still no orders", async () => {
@@ -57,7 +57,7 @@ describe("voice command check", () => {
       const r = await runVoiceCommandCheck({ transcript: misheard, correctValue: "30", confirmValue: "30" });
       expect(r.corrected).toEqual({ from: "34", to: "30" });
       expect(r.applied).toEqual({ confirmedValue: "30", status: "applied" });
-      expect(r.audit).toEqual(["document_uploaded (manual)", "extraction_completed (system)", "proposal_created (voice)", "proposal_created (voice)", "proposal_superseded (voice)", "set_row_field (voice)"]);
+      expect(r.audit).toEqual(["document_uploaded (manual)", "extraction_completed (system)", "document_understood (system)", "proposal_created (voice)", "proposal_created (voice)", "proposal_superseded (voice)", "set_row_field (voice)"]);
       expect(r.ordersCreated).toBe(0);
     });
   });

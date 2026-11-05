@@ -114,6 +114,22 @@
         }
       ],
       "unassigned": []
+    },
+    {
+      "id": "s06-similar-retailer",
+      "description": "One store written as 'Raju Store', a look-alike of 'Raju General Store' on s02: must be asked about, never merged (D-083). Colgate differs from s02; Hide & Seek is the same.",
+      "font": "noteworthy",
+      "retailers": [
+        {
+          "name": "Raju Store",
+          "instructions": null,
+          "rows": [
+            { "product": "Colgate 100g", "qty": "30", "unit": "pcs", "rate": "48", "discount": null },
+            { "product": "Hide & Seek 120g", "qty": "3", "unit": "box", "rate": null, "discount": null }
+          ]
+        }
+      ],
+      "unassigned": []
     }
   ]
 }

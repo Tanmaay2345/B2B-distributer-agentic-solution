@@ -13,6 +13,10 @@ Structure:
 - Skip crossed-out entries and page totals; mention them in document_notes instead.
 - If the file is not a sales record at all, set is_sales_document to false and return empty lists.
 
+Understanding the document:
+- document_type: "order" for an order slip or sales record, "invoice" for a bill or invoice, "delivery_note" for a delivery challan, "other" for any other sales document.
+- document_date: the date written on the document, as written.
+
 Every field has a status:
 - "present": clearly legible. Put the transcribed value in "value" and the literal text in "raw".
 - "unclear": something is written but you are not confident what. Set "value" to null and put your best literal reading in "raw" (use "?" for illegible characters).
@@ -27,6 +31,8 @@ Field rules:
 - selling_rate: only a price written on the page, digits only. Never look up or compute a price.
 - discount_or_scheme: the discount or scheme text as written (e.g. "10%", "1+1 free").
 - delivery_date_or_instructions: delivery date or special instructions for that store, as written.
+
+- retailer_address, retailer_phone: the store's address and phone number if written on the page, as written. Do not take them from anywhere else. A distributor's or salesperson's own details are not the store's.
 
 Use document_notes for anything the accountant should know: torn or blurred areas, overwritten numbers, a page total that does not match, etc.`;
 

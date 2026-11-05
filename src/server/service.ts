@@ -15,6 +15,7 @@ import {
   startManualReview,
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
+import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
 import { suggestByVariant } from "@/domain/spoken-variants";
 import { NOT_SAVED } from "./voice/codemix";
 import { doubtQuestion, mergeAlternatives, soundAlikeNumbers } from "./voice/number-doubt";
@@ -22,10 +23,10 @@ import type { Carry, Missing } from "./voice/understand";
 import { detectLanguage, type LanguageContext, type ReplyLanguage } from "./voice/language";
 import { answerText, appliedText, approvalText, askText, clarifyText, confirmText, declinedText, factsOf, navigateText, refusalText, reply as replyIn, workingText, type Reply } from "./voice/replies";
 import type { ProposedAction } from "@/domain/orders";
-import { summariseRetailers, type RetailerSummary } from "@/domain/retailers";
+import { retailerKey, summariseRetailers, unplacedGroupIds, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
 import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
-import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft, ProductRow } from "@/domain/types";
+import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft, ProductRow, ReviewState } from "@/domain/types";
 import { MAX_IMAGE_BYTES, MAX_PDF_BYTES, tooLargeMessage } from "@/domain/upload";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { ExtractionError, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor } from "./ports";
@@ -440,6 +441,7 @@ export class BatchService {
         return { batch: started, finish: () => this.finishExtraction(started) };
       },
       startManualEntry: (batchId: string) => this.startManualEntry(actor, batchId),
+      answerPlacement: (batchId: string, input: { target: string | null; choice: PlacementChoice; expectedRevision: number }) => this.answerPlacement(actor, batchId, input),
       edit: (batchId: string, op: ReviewOp, expectedRevision: number, requestId?: string) => this.edit(actor, batchId, op, expectedRevision, requestId),
       submitEdit: (batchId: string, op: ReviewOp, expectedRevision: number, requestId?: string) => this.submitEdit(actor, batchId, op, expectedRevision, requestId),
       cancel: async (batchId: string) => (await this.cancel(actor, batchId)).batch,
@@ -544,10 +546,14 @@ export class BatchService {
     let outcome: (b: Batch) => Batch;
     let record: ExtractionRecord | undefined;
     let failure: string | null = null;
+    let understood: ReviewState | null = null;
     try {
+      // Loaded before reading, so a failure here never wastes a paid reading.
+      const context = await this.integrationContextFor(started);
       const bytes = await this.deps.storage.get(started.document.storageKey);
       const output = await extractor.extract({ bytes, mimeType: started.document.mimeType });
-      const review = toReviewState(output, this.newId);
+      const review = understandDocument(toReviewState(output, this.newId), output, context);
+      understood = review;
       record = {
         id: this.newId(),
         batchId,
@@ -570,13 +576,89 @@ export class BatchService {
       return await this.mutate(null, batchId, outcome, system, {
         extraction: record,
         extraEvents: (b) =>
-          failure === null ? [] : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure}`, { after: { provider: extractor.provider, error: failure } })],
+          failure === null
+            ? understood ? [this.understoodEvent(b, system, understood)] : []
+            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure}`, { after: { provider: extractor.provider, error: failure } })],
       });
     } catch (error) {
       // Batch was cancelled while extracting: discard the result rather than resurrecting it.
       if (error instanceof ServiceError && error.code === "INVALID_STATE") return (await this.deps.repo.getBatch(batchId))!;
       throw error;
     }
+  }
+
+  /** What every other document of this organisation holds, for placing a new one (D-083). */
+  private async integrationContextFor(batch: Batch): Promise<IntegrationContext> {
+    const orgId = orgOf(batch);
+    const batches = await this.deps.repo.listBatches(orgId);
+    return integrationContext(await this.orgOrders({ orgId }, batches), batches, batch.id);
+  }
+
+  /** The audit record of what was understood and where each retailer was placed. */
+  private understoodEvent(batch: Batch, who: { userId: string; via: ChangeVia }, review: ReviewState): AuditEvent {
+    const u = review.understanding!;
+    const name = (groupId: string) => review.groups.find((g) => g.id === groupId)?.retailerName;
+    const kinds = Object.values(u.comparisons).map((c) => c.kind);
+    return this.event(batch, who, "document_understood", `Understood the document: ${u.placements.length} retailer section(s), ${review.rows.length} line(s)`, {
+      after: {
+        documentType: u.documentType,
+        documentDate: u.documentDate,
+        retailers: u.placements.map((p) => ({ groupId: p.groupId, read: name(p.groupId)?.value ?? name(p.groupId)?.raw ?? null, decision: p.decision, reason: p.reason, candidates: p.candidates })),
+        lines: { total: review.rows.length, new: kinds.filter((k) => k === "new").length, changed: kinds.filter((k) => k === "differs").length, same: kinds.filter((k) => k === "same").length, similar: kinds.filter((k) => k === "similar").length, unassigned: review.rows.filter((r) => r.groupId === null).length },
+        duplicateOf: u.duplicateOf,
+      },
+    });
+  }
+
+  /**
+   * The employee answers the question about where part of a document belongs (D-083). `target` is a retailer section,
+   * or null for lines tied to no retailer. The answer is the person's decision, so moved lines need no second
+   * confirmation; nothing is approved. Answering twice changes nothing, so a retried click is harmless.
+   */
+  async answerPlacement(actor: Actor, batchId: string, input: { target: string | null; choice: PlacementChoice; expectedRevision: number }): Promise<BatchView> {
+    const batch = await this.requireBatch(actor, batchId);
+    const review = batch.review;
+    if (batch.status !== "in_review" || !review?.understanding) throw new ServiceError("INVALID_STATE", "This document has no retailer question to answer.");
+    const u = review.understanding;
+    const { target, choice } = input;
+    const placement = target === null ? null : u.placements.find((p) => p.groupId === target);
+    if (target !== null && !placement) throw new ServiceError("NOT_FOUND", "This retailer is not on the document.");
+    const open = target === null ? review.rows.some((r) => r.groupId === null) : unplacedGroupIds(review).has(target);
+    if (!open) return this.viewOf(batch);
+    if (input.expectedRevision !== batch.revision) throw new ServiceError("STALE_REVISION", "This document changed since you loaded it. Reload to see the latest values.");
+
+    const known = choice.kind === "known" ? [...u.knownRetailers, ...(placement?.candidates ?? [])].find((k) => k === choice.name) : undefined;
+    if (choice.kind === "known" && !known) throw new ServiceError("VALIDATION_FAILED", "Choose one of the stores offered.");
+    const name = known ?? (choice.kind === "new" ? choice.name?.trim().slice(0, 200) : undefined);
+    const keepsName = target !== null && choice.kind === "new" && !name && placement?.reason === "similar";
+    if (!name && !keepsName && choice.kind !== "document") throw new ServiceError("VALIDATION_FAILED", "Enter the store's name.");
+    if (choice.kind === "document" && (target !== null || !review.groups.some((g) => g.id === choice.groupId))) throw new ServiceError("VALIDATION_FAILED", "Choose one of the stores offered.");
+
+    const context = await this.integrationContextFor(batch);
+    const answer = (b: Batch): Batch => {
+      let next = b;
+      const apply = (op: AnyOp) => (next = applyEdit(next, op, next.revision, this.now(), this.newId));
+      const naming = (groupId: string, value: string): AnyOp => ({ op: "set_group_field", groupId, field: "retailerName", status: "present", value });
+      let groupId: string;
+      if (target !== null) {
+        groupId = target;
+        apply(keepsName ? { op: "confirm_retailer", groupId } : naming(groupId, name!));
+      } else if (choice.kind === "document") {
+        groupId = choice.groupId;
+      } else {
+        const same = next.review!.groups.find((g) => g.retailerName.value && retailerKey(g.retailerName.value) === retailerKey(name!));
+        if (!same) apply({ op: "add_group" });
+        groupId = same?.id ?? next.review!.groups.at(-1)!.id;
+        if (!same) apply(naming(groupId, name!));
+      }
+      if (target === null) for (const row of next.review!.rows.filter((r) => r.groupId === null)) apply({ op: "move_row", rowId: row.id, toGroupId: groupId });
+      return { ...next, review: compareAfterAnswer(next.review!, groupId, context) };
+    };
+    const who = { userId: actor.userId, via: "manual" as const };
+    const next = await this.mutate(actor, batchId, answer, who, {
+      extraEvents: (b) => [this.event(b, who, "retailer_question_answered", "Answered which store this belongs to", { target: target === null ? null : { kind: "group", id: target }, after: { choice, retailer: name ?? null } })],
+    });
+    return this.viewOf(next);
   }
 
   async extraction(actor: Actor, batchId: string): Promise<ExtractionRecord | null> {
@@ -1835,7 +1917,7 @@ export class BatchService {
     return summariseRetailers(await this.orgOrders(actor, batches), batches);
   }
 
-  private async orgOrders(actor: Actor, batches: Batch[]): Promise<OrderDraft[]> {
+  private async orgOrders(actor: Pick<Actor, "orgId">, batches: Batch[]): Promise<OrderDraft[]> {
     const ids = batches.flatMap((b) => (b.status === "populated" && b.population ? b.population.orderIds : []));
     if (ids.length === 0) return [];
     const orders = (await this.deps.repo.getOrders(ids)).filter((o) => orgOf(o) === actor.orgId); // defence in depth

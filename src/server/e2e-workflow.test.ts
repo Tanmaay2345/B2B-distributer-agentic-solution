@@ -93,15 +93,14 @@ describe("end to end: upload → read → review → voice → approval → draf
     const approve = await import("@/app/api/batches/[id]/confirm/route");
     const audit = await import("@/app/api/batches/[id]/audit/route");
 
-    // 1. Upload a synthetic slip: stored, not read.
+    // 1. Upload a synthetic slip: stored, and reading starts by itself (D-083).
     const form = new FormData();
     form.append("file", new Blob([PNG], { type: "image/png" }), "slip.png");
     const up = await json(await batches.POST(new Request("http://localhost/api/batches", { method: "POST", headers, body: form })));
-    expect(up).toMatchObject({ status: 200, data: { status: "uploaded" } });
+    expect(up).toMatchObject({ status: 200, data: { status: "extracting" } });
     const id = up.data.batchId as string;
-    expect(extract).not.toHaveBeenCalled();
 
-    // 2. Explicitly request reading (the spoken "read this document" only offers it).
+    // 2. A second request while it is being read starts nothing.
     const say = async (text: string, extra: Record<string, unknown> = {}) => {
       const audio = new FormData();
       audio.append("audio", new Blob([textAsWav(text) as BlobPart], { type: "audio/wav" }), "c.wav");
@@ -110,9 +109,6 @@ describe("end to end: upload → read → review → voice → approval → draf
       expect(t.status).toBe(200);
       return json(await commands.POST(jsonPost({ transcriptionId: t.data.transcription.id, context: { batchId: id }, ...extra })));
     };
-    expect((await say("read this document")).data).toMatchObject({ status: "read_offered", batchId: id });
-    expect(extract).not.toHaveBeenCalled();
-    expect((await json(await extractRoute.POST(jsonPost({}), params({ id })))).data).toMatchObject({ started: true, batch: { status: "extracting" } });
     expect((await json(await extractRoute.POST(jsonPost({}), params({ id })))).data).toMatchObject({ started: false }); // duplicate: no second read
     while (background.length) await background.shift()!();
     expect(extract).toHaveBeenCalledTimes(1);

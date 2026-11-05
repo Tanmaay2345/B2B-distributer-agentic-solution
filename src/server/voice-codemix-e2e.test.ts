@@ -14,6 +14,11 @@ import { RuleBasedInterpreter } from "./voice/offline";
  * /api/voice/transcriptions; the speech provider replays the transcript Gnani returned for exactly that
  * file (no new request). Skipped where the git-ignored recordings / real run are not present.
  */
+const background: (() => unknown)[] = [];
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: (fn: () => unknown) => void background.push(fn),
+}));
 const stored = storedCodemixTranscripts(process.cwd(), "en-IN");
 const suite = describe.skipIf(!stored || Object.keys(stored.byId).length < 4);
 const headers = { "x-dev-user-id": "codemix-e2e", "x-dev-org-id": "codemix-e2e-org" };
@@ -44,7 +49,7 @@ async function run(id: string) {
   const form = new FormData();
   form.append("file", new Blob([new Uint8Array(await readFile(path.join(SYNTHETIC_DIR, "images", "s02-three-stores.png")))], { type: "image/png" }), "s02.png");
   const batchId = (await json(await (await import("@/app/api/batches/route")).POST(new Request("http://localhost/api/batches", { method: "POST", headers, body: form })))).data.batchId as string;
-  await service.runExtraction(batchId);
+  while (background.length) await background.shift()!();
   const audio = new FormData();
   audio.append("audio", new Blob([stored!.byId[id].audio as BlobPart], { type: "audio/wav" }), `${id}.wav`);
   audio.append("batchId", batchId);

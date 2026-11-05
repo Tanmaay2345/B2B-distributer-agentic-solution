@@ -19,6 +19,12 @@ import type { ExtractorInput } from "./ports";
 import { BatchService, PROPOSAL_TTL_MS } from "./service";
 import { RuleBasedInterpreter } from "./voice/offline";
 
+const background: (() => unknown)[] = [];
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: (fn: () => unknown) => void background.push(fn),
+}));
+
 /**
  * Bypass tests: the real Next.js route handlers are called directly with raw
  * requests (no UI), so every rule checked here is enforced by the backend itself.
@@ -378,8 +384,8 @@ describe("repeated cancellation through the route (Phase 2 guarantee, D-027/P-02
   });
 });
 
-describe("upload stores the document and does not start reading it (v2.3)", () => {
-  it("POST /api/batches answers 'uploaded', and the document stays unread: the reader is never called", async () => {
+describe("upload stores the document and starts reading it (D-083)", () => {
+  it("POST /api/batches answers 'extracting' and the reader runs once, in the background", async () => {
     const fixture = new FixtureExtractor(SLIP);
     const extract = vi.fn(async (_input: ExtractorInput) => fixture.extract());
     core = new BatchService({
@@ -395,16 +401,17 @@ describe("upload stores the document and does not start reading it (v2.3)", () =
     const res = await batchesRoute.POST(new Request("http://localhost/api/batches", { method: "POST", body: form, headers: { "x-dev-user-id": ANITA.userId, "x-dev-org-id": ANITA.orgId } }));
     const json = await res.json();
     expect(res.status).toBe(200);
-    expect(json.data.status).toBe("uploaded");
-    await new Promise((r) => setTimeout(r, 30)); // a background read, if one were started, would run now
+    expect(json.data.status).toBe("extracting");
+    expect(extract).not.toHaveBeenCalled(); // not before the answer
+    while (background.length) await background.shift()!();
+    expect(extract).toHaveBeenCalledTimes(1);
     const after = await view(json.data.batchId);
-    expect(after.data.batch.status).toBe("uploaded");
-    expect(after.data.batch.extraction).toBeNull();
-    expect(extract).not.toHaveBeenCalled();
-    expect((await core.forActor(ANITA).audit(json.data.batchId)).map((e) => e.action)).toEqual(["document_uploaded"]);
+    expect(after.data.batch.status).toBe("in_review");
+    expect(after.data.orders).toEqual([]);
+    expect((await core.forActor(ANITA).audit(json.data.batchId)).map((e) => e.action)).toEqual(expect.arrayContaining(["document_uploaded", "document_understood"]));
     // Listed for its organisation with its real status, not for another one.
     const listed = await call(batchesRoute.GET as Handler, {});
-    expect(listed.data.batches).toEqual([expect.objectContaining({ id: json.data.batchId, status: "uploaded", originalName: "slip.png" })]);
+    expect(listed.data.batches).toEqual([expect.objectContaining({ id: json.data.batchId, status: "in_review", originalName: "slip.png" })]);
     expect((await call(batchesRoute.GET as Handler, {}, undefined, BHARAT)).data.batches).toEqual([]);
   });
 });

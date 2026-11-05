@@ -5,13 +5,15 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, STATUS_LABEL, api, newRequestId, postJson } from "@/components/api";
 import { ActivityPanel } from "@/components/activity";
-import { CommandAssistant, ErrorNote, WaitingProposals } from "@/components/assistant";
+import { ErrorNote, WaitingProposals } from "@/components/assistant";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { AgentPanel, IssuesPanel, OrderForms, ReviewEditor } from "@/components/review";
 import { StatusStepper } from "@/components/status";
 import { feedbackCells, type FeedbackCell, type FeedbackCells } from "@/components/row-feedback";
 import { RELOAD_CODES } from "@/components/workflow";
-import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
+import { navigationHref } from "@/components/workspace-command";
+import { IntegrationResult, IntegrationSteps, PlacementQuestionCard, UnderstoodCard, revealFeedback, revealedReview, useIntegrationFlow } from "@/components/integration-flow";
+import { nextQuestion, type PlacementChoice } from "@/domain/integration";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
 import type { AuditEvent } from "@/domain/types";
@@ -31,8 +33,9 @@ const POLL_STATUSES = new Set(["extracting"]);
  * Shown by Retailers for the latest document, and at /retailers/documents/:id for any document opened from Documents.
  * `mode="conversation"` (D-075, /assistant/documents/:id) puts the conversational assistant beside the same tables;
  * every other part — proposals, confirmation, approval, undo, activity — is the same code.
+ * `integrating` (D-083, right after an upload) shows the document being understood and organised into these tables.
  */
-export function DocumentWorkspace({ id, mode = "review", autoListen = false }: { id: string; mode?: "review" | "conversation"; autoListen?: boolean }) {
+export function DocumentWorkspace({ id, mode = "review", autoListen = false, integrating = false }: { id: string; mode?: "review" | "conversation"; autoListen?: boolean; integrating?: boolean }) {
   const router = useRouter();
   const base = `/api/batches/${id}`;
   const [view, setView] = useState<BatchView | null>(null);
@@ -118,17 +121,12 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
   const editKeys = useRef(new Map<string, string>());
   /** Control that opened a confirmation, so keyboard focus can return to it afterwards. */
   const trigger = useRef<HTMLElement | null>(null);
-  /** Opened from the Voice Assistant page (?assistant=1, D-062): bring the assistant into view once, ready to type or speak. */
-  const assistantShown = useRef(false);
-  const reviewingNow = view?.batch.status === "in_review";
-  useEffect(() => {
-    if (assistantShown.current || !reviewingNow) return;
-    if (new URLSearchParams(window.location.search).get("assistant") !== "1") return;
-    assistantShown.current = true;
-    const panel = document.querySelector<HTMLElement>('section[aria-labelledby="command-h"]');
-    panel?.scrollIntoView({ block: "start" });
-    panel?.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
-  }, [reviewingNow]);
+  const flow = useIntegrationFlow({
+    requested: integrating,
+    status: view?.batch.status,
+    review: view?.batch.review ?? null,
+    onDone: () => router.replace(documentHref(id), { scroll: false }), // a reload shows the tables, not the steps again
+  });
   const dialogOpen = Boolean(pending) || askCancelUpload;
   useEffect(() => {
     if (dialogOpen || busy || !trigger.current) return;
@@ -298,7 +296,6 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
     const { replyLanguage, ...context } = extra ?? {};
     return postJson<ActionOutcome>(`${base}/commands`, { text, requestId: newRequestId(), directApply: true, ...(replyLanguage ? { replyLanguage } : {}), context: { ...commandContext(), ...context } }).then(settleApplied);
   };
-  const sendVoice = async (audio: Uint8Array) => interpret((await transcribe(audio)).id);
   const resolveClarification = async (clarificationId: string, candidateId: string, language?: LanguageExtra) => {
     try {
       return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId, ...(mode === "conversation" ? { directApply: true } : {}), ...language });
@@ -308,6 +305,15 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
     }
   };
   const cancelClarification = (clarificationId: string) => postJson(`${base}/clarifications/${clarificationId}/cancel`, {});
+
+  /** The employee's answer to where part of the document belongs (D-083). */
+  const [placementAnswered, setPlacementAnswered] = useState(false);
+  const answerPlacement = (target: string | null, choice: PlacementChoice) =>
+    act(async () => {
+      const next = await postJson<BatchView>(`${base}/placement`, { target, choice, expectedRevision: view!.batch.revision });
+      setPlacementAnswered(true); // the completion state then says what the answer settled
+      return next;
+    });
 
   /** Applies (confirm) or discards (cancel) the pending proposal on the server. */
   const decide = (confirmChange: boolean) => {
@@ -374,6 +380,7 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
   const restored = waiting.filter((p) => p.id !== assistantProposal?.id && p.id !== pending?.id);
   const undecided = commandPending || restored.length > 0;
   const reviewing = batch.status === "in_review";
+  const question = nextQuestion(batch.review);
   /** Says plainly that the values are a test answer key or sample data, not an AI reading (D-014). */
   const demoNotice = batch.extraction?.demo ? (
     <div className="banner warning" role="note">
@@ -464,7 +471,18 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
       )}
       {!reviewing && demoNotice}
 
-      {reviewing && batch.review && proposed && mode === "conversation" ? (
+      {reviewing && batch.review && (flow.phase === "done" || placementAnswered) && <IntegrationResult review={batch.review} issues={issues} />}
+      {reviewing && flow.phase !== "organising" && question && <PlacementQuestionCard key={`${question.target}@${batch.revision}`} question={question} busy={busy} onAnswer={answerPlacement} />}
+
+      {reviewing && batch.review && flow.phase === "organising" ? (
+        <>
+          <UnderstoodCard review={batch.review} />
+          <IntegrationSteps flow={flow} review={batch.review} issues={issues} />
+          <section aria-label="Retailer tables being filled">
+            <ReviewEditor review={revealedReview(batch.review, flow.shownRows)} issues={issues} disabled run={runOp} feedback={revealFeedback(batch.review, flow.shownRows)} readOnly />
+          </section>
+        </>
+      ) : reviewing && batch.review && proposed && mode === "conversation" ? (
         <>
           <div className="convo-top">
             <p className="small">
@@ -581,27 +599,9 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
             }}
           />
           <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} />
-          <section className="panel" aria-labelledby="command-h">
-            <h2 id="command-h">Ask the assistant to change something</h2>
-            <p className="small">
-              <Link href={conversationHref(id)}>Talk it through with the assistant →</Link> (the same tables, with the conversation beside them)
-            </p>
-            <CommandAssistant
-              disabled={busy}
-              send={(text, requestId) => postJson<ActionOutcome>(`${base}/commands`, { text, requestId, context: commandContext() })}
-              sendVoice={sendVoice}
-              onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
-              decide={decideCommand}
-              resolveClarification={resolveClarification}
-              cancelClarification={cancelClarification}
-              closedProposalIds={closedProposals.map((p) => p.id)}
-              onPendingChange={setCommandPending}
-              onProposalChange={(p) => {
-                setAssistantProposal(p);
-                loadProposals();
-              }}
-            />
-          </section>
+          <p className="small">
+            <Link href={conversationHref(id)}>Talk it through with the Voice Assistant →</Link> (the same tables, with the assistant beside them)
+          </p>
           <IssuesPanel issues={issues} />
           {batch.review.documentNotes.length > 0 && (
             <div className="banner info">
@@ -618,7 +618,8 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
         <div className="workspace">
           {docViewer}
           <div>
-          {POLL_STATUSES.has(batch.status) && !view.canRetryExtraction && (
+          {flow.phase === "reading" && !view.canRetryExtraction && <IntegrationSteps flow={flow} review={null} issues={[]} />}
+          {flow.phase !== "reading" && POLL_STATUSES.has(batch.status) && !view.canRetryExtraction && (
             <div className="banner info" role="status">Reading the document… this usually takes under a minute. If the reading service is busy, this page says so and you can retry or enter the order manually.</div>
           )}
 
@@ -660,9 +661,6 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false }: {
           )}
 
           {batch.status === "cancelled" && <div className="banner warning">This upload was cancelled. Nothing was populated.</div>}
-
-          {/* The assistant (typed or spoken, D-046). "Read this document" is only offered; the button below it reads. */}
-          <WorkspaceCommand batchId={id} onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))} onRead={() => readDocument()} />
 
           {batch.status === "populated" && (
             <>

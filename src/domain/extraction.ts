@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { numberField, textField, unitField } from "./fields";
-import { PRESENCE_STATES, type ProductRow, type RetailerGroup, type ReviewState } from "./types";
+import { DOCUMENT_TYPES, PRESENCE_STATES, type ProductRow, type RetailerGroup, type ReviewState } from "./types";
 
 /**
  * Structured output every extractor must return. Values are strings exactly as
@@ -24,12 +24,18 @@ export const ExtractedRowSchema = z.object({
 export const ExtractedGroupSchema = z.object({
   retailer_name: ExtractedFieldSchema,
   delivery_date_or_instructions: ExtractedFieldSchema,
+  /** Store details as written (D-083). Optional: readings stored before D-083 do not have them. */
+  retailer_address: ExtractedFieldSchema.optional(),
+  retailer_phone: ExtractedFieldSchema.optional(),
   rows: z.array(ExtractedRowSchema),
 });
 
 export const ExtractionOutputSchema = z.object({
   /** False when the image is not a sales record at all (e.g. a selfie). */
   is_sales_document: z.boolean(),
+  /** What kind of document this is, and its date as written (D-083). Optional for readings stored earlier. */
+  document_type: z.enum(DOCUMENT_TYPES).optional(),
+  document_date: ExtractedFieldSchema.optional(),
   retailer_groups: z.array(ExtractedGroupSchema),
   /** Rows whose retailer cannot be determined from the document. */
   unassigned_rows: z.array(ExtractedRowSchema),
@@ -51,6 +57,13 @@ export interface ExtractionRecord {
   demo: boolean;
   createdAt: string;
   output: ExtractionOutput;
+}
+
+/** Only clearly legible details are kept; nothing is completed or looked up. */
+function storeDetails(g: z.infer<typeof ExtractedGroupSchema>): { details?: { address: string | null; phone: string | null } } {
+  const legible = (f: z.infer<typeof ExtractedFieldSchema> | undefined) => (f?.status === "present" ? f.value?.trim() || null : null);
+  const details = { address: legible(g.retailer_address), phone: legible(g.retailer_phone) };
+  return details.address || details.phone ? { details } : {};
 }
 
 /** Converts validated extractor output into review state with fresh IDs. */
@@ -90,6 +103,7 @@ export function toReviewState(output: ExtractionOutput, newId: () => string): Re
         g.delivery_date_or_instructions.raw,
         "extracted",
       ),
+      ...storeDetails(g),
     });
     for (const r of g.rows) rows.push(toRow(r, id));
   }

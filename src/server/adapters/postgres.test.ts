@@ -178,7 +178,7 @@ suite("PostgreSQL persistence (Supabase schema)", () => {
     // An invalid value (check constraint) → the write fails loudly, again with nothing stored.
     await expect(db.repo.saveBatch(next, stored, { events: [{ ...existing, id: randomUUID(), actor: { userId: "x", via: "telepathy" as never } }] })).rejects.toThrow();
     expect((await db.repo.getBatch(batch.id))!.revision).toBe(stored.revision);
-    expect(await db.repo.listAuditEvents({ batchId: batch.id })).toHaveLength(2); // upload + extraction only
+    expect(await db.repo.listAuditEvents({ batchId: batch.id })).toHaveLength(3); // upload + extraction + what was understood
 
     expect(await db.repo.saveBatch(next, { ...stored, revision: stored.revision - 1 })).toBe(false);
     expect(await db.repo.saveBatch(next, stored)).toBe(true);

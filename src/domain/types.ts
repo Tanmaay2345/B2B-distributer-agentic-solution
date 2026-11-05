@@ -31,6 +31,8 @@ export interface RetailerGroup {
   id: string;
   retailerName: Field<string>; // field 1
   deliveryOrInstructions: Field<string>; // field 7
+  /** Store details exactly as written on this document, only when clearly legible (D-083). */
+  details?: { address: string | null; phone: string | null };
 }
 
 export interface ProductRow {
@@ -53,6 +55,44 @@ export interface ReviewState {
   rows: ProductRow[];
   /** Free-text observations from extraction (e.g. "page 2 is torn"). */
   documentNotes: string[];
+  /** What was understood when the document was read (D-083). Absent on manual entry and on documents read earlier. */
+  understanding?: DocumentUnderstanding;
+}
+
+/** Kinds of business document the reader tells apart (D-083). */
+export const DOCUMENT_TYPES = ["order", "invoice", "delivery_note", "other"] as const;
+export type DocumentType = (typeof DOCUMENT_TYPES)[number];
+
+/**
+ * Where one retailer section of a document belongs (D-083). `known` and `new` come from a clearly legible name;
+ * `needs_choice` is never assigned until a person answers, and blocks approval until then.
+ */
+export interface RetailerPlacement {
+  groupId: string;
+  decision: "known" | "new" | "needs_choice";
+  reason: "similar" | "unclear" | "missing" | null;
+  /** Retailers on record whose names look like this one. */
+  candidates: string[];
+  answered: boolean;
+}
+
+/** How a line compares with this retailer's earlier records. The earlier records themselves are never changed. */
+export type LineComparison =
+  | { kind: "new" }
+  | { kind: "same"; documentName: string }
+  | { kind: "differs"; documentName: string; quantity: { before: number | null; after: number | null } | null; rate: { before: number | null; after: number | null } | null }
+  | { kind: "similar"; name: string };
+
+export interface DocumentUnderstanding {
+  documentType: DocumentType | null;
+  documentDate: string | null;
+  placements: RetailerPlacement[];
+  /** By row id. A line a person later changed has no entry: the comparison no longer describes it. */
+  comparisons: Record<string, LineComparison>;
+  /** The retailers on record when the document was read: the choices offered when a name cannot be read. */
+  knownRetailers: string[];
+  /** An earlier document with exactly the same retailers and lines (a new photo of the same paper). */
+  duplicateOf: { batchId: string; documentName: string } | null;
 }
 
 export type IssueSeverity = "blocking" | "warning";
@@ -86,7 +126,10 @@ export type IssueCode =
   | "RATE_NOT_POSITIVE"
   | "QUANTITY_TOO_LARGE"
   | "RATE_TOO_LARGE"
-  | "DUPLICATE_PRODUCT_ROW";
+  | "DUPLICATE_PRODUCT_ROW"
+  | "RETAILER_NOT_CONFIRMED"
+  | "SIMILAR_PRODUCT"
+  | "POSSIBLE_DUPLICATE_DOCUMENT";
 
 export type BatchStatus =
   | "uploaded"

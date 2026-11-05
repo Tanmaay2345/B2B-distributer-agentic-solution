@@ -4,17 +4,14 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { ApiError, api, postForm, postJson } from "@/components/api";
 import { SignInPrompt } from "@/components/assistant";
-import { UPLOAD_HREF, conversationHref, openingDocument, documentHref, type ListedDocument } from "@/components/opening";
+import { UPLOAD_HREF, integrateHref, openingDocument, documentHref, type ListedDocument } from "@/components/opening";
 import { UploadPanel, type DocumentStatus, type UploadDeps } from "@/components/upload";
-import { WorkspaceCommand, navigationHref } from "@/components/workspace-command";
 
 /** Upload Doc [Figma 442:2 shell]. The tracked document id stays in ?doc= so a reload keeps showing its status. */
 function UploadPage() {
   const router = useRouter();
   const params = useSearchParams();
   const doc = params.get("doc");
-  /** Bumped when the assistant's "read this document" offer is accepted; the upload card then reads. */
-  const [readRequest, setReadRequest] = useState(0);
   const deps = useMemo<UploadDeps>(
     () => ({
       upload: (file, onProgress) => {
@@ -29,22 +26,13 @@ function UploadPage() {
     [],
   );
   return (
-    <>
-      <UploadPanel
-        deps={deps}
-        initialBatchId={doc}
-        readRequest={readRequest}
-        onUploaded={(id) => router.replace(id ? `/?doc=${encodeURIComponent(id)}` : UPLOAD_HREF, { scroll: false })}
-        onReadDone={(id) => router.push(conversationHref(id))}
-      />
-      {/* The assistant (typed or spoken, D-046). "Read this document" refers to the document shown above. */}
-      <WorkspaceCommand
-        key={doc ?? "none"}
-        batchId={doc ?? undefined}
-        onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
-        onRead={() => setReadRequest((n) => n + 1)}
-      />
-    </>
+    <UploadPanel
+      deps={deps}
+      initialBatchId={doc}
+      onUploaded={(id) => router.replace(id ? `/?doc=${encodeURIComponent(id)}` : UPLOAD_HREF, { scroll: false })}
+      onReadingStarted={(id) => router.push(integrateHref(id))}
+      onReadDone={(id) => router.push(integrateHref(id))}
+    />
   );
 }
 

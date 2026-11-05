@@ -165,15 +165,39 @@ describe("upload screen", () => {
     expect(deps.status).toHaveBeenCalledWith("b1");
   });
 
-  it("links to the existing document when the backend reports a duplicate, and offers no retry", async () => {
+  it("a duplicate file follows the existing document: nothing is read or added again, and no retry is offered", async () => {
     const deps = fakeDeps();
     deps.upload.mockRejectedValueOnce(new ApiError("DUPLICATE_DOCUMENT", "This exact document has already been uploaded.", { batchId: "old-1" }));
+    deps.status.mockResolvedValue(doc("in_review"));
     const { input, user } = setup(deps);
     await user.upload(input, file("slip.jpg", "image/jpeg"));
     await user.click(screen.getByRole("button", { name: "Upload" }));
-    expect((await screen.findByRole("link", { name: "Open the existing upload in Retailers" })).getAttribute("href")).toBe("/retailers/documents/old-1");
+    expect(await screen.findByText("This document is already here.")).toBeTruthy();
+    expect((await screen.findByRole("link", { name: "Open in Retailers" })).getAttribute("href")).toBe("/retailers/documents/old-1");
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Choose another file" })).toBeTruthy();
+    expect(deps.read).not.toHaveBeenCalled();
+  });
+
+  it("moves on as soon as the server has started reading the upload (D-083)", async () => {
+    const deps = fakeDeps();
+    deps.upload.mockResolvedValueOnce({ batchId: "b9", status: "extracting" });
+    const onReadingStarted = vi.fn();
+    const { input, user } = setup(deps, { onReadingStarted });
+    await user.upload(input, file("slip.jpg", "image/jpeg"));
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    await waitFor(() => expect(onReadingStarted).toHaveBeenCalledWith("b9"));
+    expect(deps.read).not.toHaveBeenCalled(); // no click, and no second read
+  });
+
+  it("when reading is refused the file stays stored and the reason is shown with manual entry", async () => {
+    const deps = fakeDeps();
+    deps.upload.mockResolvedValueOnce({ batchId: "b9", status: "uploaded", readRefused: { code: "FEATURE_DISABLED", message: "Automatic reading is not available here." } });
+    deps.status.mockResolvedValue(doc("uploaded"));
+    const { input, user } = setup(deps);
+    await user.upload(input, file("slip.jpg", "image/jpeg"));
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Automatic reading is not available here.");
+    expect(screen.getByRole("button", { name: "Enter manually instead" })).toBeTruthy();
   });
 
   it("shows the backend's refusal of a file whose bytes are not a supported type", async () => {

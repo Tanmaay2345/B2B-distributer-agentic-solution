@@ -51,12 +51,15 @@ export default function RetailerPage({ params }: { params: Promise<{ key: string
           </h1>
           <h2 className="section-title">Store details</h2>
           <dl className="retailer-details" aria-label="Store details">
-            {RETAILER_DETAILS_NOT_RECORDED.map((label) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd className="muted">Not recorded</dd>
-              </div>
-            ))}
+            {RETAILER_DETAILS_NOT_RECORDED.map((label) => {
+              const written = label === "Contact" ? retailer.details.phone : label === "Address" ? retailer.details.address : null;
+              return (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  {written ? <dd>{written}</dd> : <dd className="muted">Not recorded</dd>}
+                </div>
+              );
+            })}
             <div>
               <dt>Diamond party code</dt>
               <dd className="muted">Not recorded</dd>
@@ -73,8 +76,8 @@ export default function RetailerPage({ params }: { params: Promise<{ key: string
             </div>
           </dl>
           <p className="small muted">
-            Category, contact and address are not stored for any store yet (no retailer master data), so nothing is assumed here; the rest comes
-            from this store&apos;s own documents and orders.
+            Contact and address appear only when written on one of this store&apos;s documents; nothing is assumed. The rest comes from its own
+            documents and orders.
           </p>
 
           <h2 className="section-title">Products ordered ({retailer.products.length})</h2>

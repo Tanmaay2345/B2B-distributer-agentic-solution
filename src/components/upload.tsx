@@ -13,7 +13,7 @@ import { conversationHref, documentHref } from "./opening";
 
 /** What the upload screen needs from the backend (the page passes the real API calls). */
 export interface UploadDeps {
-  /** POST /api/batches (multipart "file"); `onProgress` gets 0–1 of the file sent. */
+  /** POST /api/batches (multipart "file"), which also starts reading (D-083); `onProgress` gets 0–1 of the file sent. */
   upload(file: File, onProgress?: (fraction: number) => void): Promise<unknown>;
   /** GET /api/batches/:id — the document's real processing state. */
   status(batchId: string): Promise<DocumentStatus>;
@@ -47,9 +47,9 @@ type State =
   | { step: "selected"; file: File }
   | { step: "uploading"; file: File; progress: number | null }
   | { step: "upload_failed"; file: File; error: Failure }
-  | { step: "tracking"; batchId: string; doc: DocumentStatus | null; pollError: Failure | null; recovered?: boolean };
+  | { step: "tracking"; batchId: string; doc: DocumentStatus | null; pollError: Failure | null; recovered?: "lost_answer" | "duplicate"; refused?: { code?: string; message: string } };
 
-/** Being read right now. "uploaded" is NOT processing: an upload does not start reading (DESIGN.md §E.24). */
+/** Being read right now. A document stays "uploaded" only when reading was refused or it predates D-083. */
 const PROCESSING = new Set<BatchStatus>(["extracting"]);
 
 /**
@@ -63,18 +63,18 @@ export function UploadPanel({
   initialBatchId = null,
   onUploaded,
   pollMs = 1500,
-  readRequest = 0,
   onReadDone,
+  onReadingStarted,
 }: {
   deps: UploadDeps;
-  /** Reading finished while this card watched it (→ in review): the page moves on to the conversation (D-075). */
+  /** Reading finished while this card watched it (→ in review): the page moves on to the retailer tables (D-083). */
   onReadDone?: (batchId: string) => void;
   /** Continue tracking a document after a reload (the page keeps its id in the URL). */
   initialBatchId?: string | null;
   onUploaded?: (batchId: string | null) => void;
   pollMs?: number;
-  /** Increases when the assistant's "read this document" offer was accepted: the card reads (same checks as its button). */
-  readRequest?: number;
+  /** The server started reading the upload (D-083): the page moves to where the document is shown being organised. */
+  onReadingStarted?: (batchId: string) => void;
 }) {
   const [state, setState] = useState<State>(initialBatchId ? { step: "tracking", batchId: initialBatchId, doc: null, pollError: null } : { step: "empty" });
   const [over, setOver] = useState(false);
@@ -105,20 +105,21 @@ export function UploadPanel({
     try {
       const data = (await deps.upload(file, (f) =>
         setState((s) => (s.step === "uploading" && s.file === file ? { ...s, progress: f } : s)),
-      )) as { batchId?: unknown } | null;
+      )) as { batchId?: unknown; status?: unknown; readRefused?: { code?: string; message: string } } | null;
       if (!data || typeof data.batchId !== "string" || !data.batchId) {
         // The server answered, but not with a document id: the file may or may not have been stored.
         setState({ step: "upload_failed", file, error: { code: "MALFORMED", message: "The server's reply could not be understood. The file may already be saved — check Documents before uploading it again." } });
         return;
       }
-      setState({ step: "tracking", batchId: data.batchId, doc: null, pollError: null });
-      onUploaded?.(data.batchId);
+      setState({ step: "tracking", batchId: data.batchId, doc: null, pollError: null, refused: data.readRefused });
+      if (data.status === "extracting" && onReadingStarted) onReadingStarted(data.batchId);
+      else onUploaded?.(data.batchId);
     } catch (e) {
       const err = e as ApiError;
       const existing = err.details?.batchId as string | undefined;
-      if (retryOfUnconfirmed && err.code === "DUPLICATE_DOCUMENT" && existing) {
-        // Same file already stored — most likely by the attempt whose answer was lost. Follow it instead of failing.
-        setState({ step: "tracking", batchId: existing, doc: null, pollError: null, recovered: true });
+      if (err.code === "DUPLICATE_DOCUMENT" && existing) {
+        // Same file already stored: follow that document instead of failing. Nothing is read or added a second time.
+        setState({ step: "tracking", batchId: existing, doc: null, pollError: null, recovered: retryOfUnconfirmed ? "lost_answer" : "duplicate" });
         onUploaded?.(existing);
         return;
       }
@@ -214,7 +215,7 @@ export function UploadPanel({
             Choose file
           </button>
           <p id="upload-rules" className="small muted" style={{ margin: 0 }}>
-            JPEG, PNG or WEBP photo, or PDF scan, up to 4 MB · one file per salesperson-day · nothing is sent to Diamond
+            JPEG, PNG or WEBP photo, or PDF scan, up to 4 MB · one file per salesperson-day · uploading sends it to the reading service, which organises it for you · nothing is approved or sent to Diamond
           </p>
         </div>
       )}
@@ -272,7 +273,7 @@ export function UploadPanel({
         </div>
       )}
 
-      {state.step === "tracking" && <Tracking state={state} acting={acting} deps={deps} act={act} refresh={refresh} reset={reset} readRequest={readRequest} />}
+      {state.step === "tracking" && <Tracking state={state} acting={acting} deps={deps} act={act} refresh={refresh} reset={reset} />}
     </section>
   );
 }
@@ -284,9 +285,7 @@ function Tracking({
   act,
   refresh,
   reset,
-  readRequest,
 }: {
-  readRequest: number;
   state: Extract<State, { step: "tracking" }>;
   acting: boolean;
   deps: UploadDeps;
@@ -302,7 +301,7 @@ function Tracking({
    * Why reading was refused (e.g. paid reading is off in the demo workspace, D-064). Kept here, not in the poll
    * error, because the status refresh that follows every action clears that one and the refusal was never seen.
    */
-  const [readRefused, setReadRefused] = useState<{ code?: string; message: string } | null>(null);
+  const [readRefused, setReadRefused] = useState<{ code?: string; message: string } | null>(state.refused ?? null);
   /** Start reading (D-045). Only on this explicit action; the server claims the document before answering. */
   const read = (allowPaid = false) =>
     act(async () => {
@@ -324,14 +323,6 @@ function Tracking({
         throw err;
       }
     });
-  // The assistant's offer was accepted: read exactly as the button does (a paid reader still asks first).
-  const handled = useRef(readRequest);
-  useEffect(() => {
-    if (readRequest === handled.current) return;
-    handled.current = readRequest;
-    void read();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [readRequest]);
   const manual = doc?.batch.edits.some((e) => e.action === "manual_entry_started") ?? false;
   const stuck = status === "extracting" && doc?.canRetryExtraction;
   const tone = status === "extraction_failed" || status === "cancelled" || stuck ? " error" : status === "in_review" || status === "populated" ? "" : " neutral";
@@ -345,7 +336,12 @@ function Tracking({
         </div>
       )}
       {status && <StatusStepper status={status} manual={manual} />}
-      {recovered && (
+      {recovered === "duplicate" && (
+        <p style={{ margin: 0 }}>
+          <strong>This document is already here.</strong> The same file was uploaded before, so it was not read or added again.
+        </p>
+      )}
+      {recovered === "lost_answer" && (
         <p className="small muted" style={{ margin: 0 }}>
           The server already had this exact file (the earlier attempt probably reached it before the connection dropped), so this is that stored copy — nothing was uploaded twice.
         </p>
@@ -363,8 +359,8 @@ function Tracking({
       )}
       {status === "uploaded" && (
         <p style={{ margin: 0 }}>
-          <strong>Upload successful.</strong> The document is stored. It has not been read yet — nothing was sent to a reading service.
-          <span className="hint">Choose “Read document” to read it now. Nothing is approved and no order is created by reading.</span>
+          <strong>Upload successful.</strong> The document is stored. It has not been read yet.
+          <span className="hint">Nothing is approved and no order is created by reading.</span>
         </p>
       )}
       {paidAsk && (
@@ -417,12 +413,12 @@ function Tracking({
           </button>
         )}
         {status === "in_review" && (
-          <Link className="btn primary" href={conversationHref(batchId)}>
+          <Link className="btn" href={conversationHref(batchId)}>
             Talk to the assistant
           </Link>
         )}
         {(status === "uploaded" || status === "in_review" || status === "populated") && (
-          <Link className={`btn${status === "populated" ? " primary" : ""}`} href={documentHref(batchId)}>
+          <Link className={`btn${status === "uploaded" ? "" : " primary"}`} href={documentHref(batchId)}>
             Open in Retailers
           </Link>
         )}

@@ -1,4 +1,4 @@
-import type { Batch, OrderDraft } from "./types";
+import type { Batch, OrderDraft, ReviewState } from "./types";
 
 /**
  * Retailers as they appear in this organisation's own records (D-062). There is no retailer
@@ -39,6 +39,8 @@ export interface RetailerSummary {
   products: RetailerProduct[];
   /** Delivery notes as written on its slips / orders, newest first, without repeats. */
   deliveryNotes: string[];
+  /** Address and phone as last written on one of its documents (D-083); null when no document gives them. */
+  details: { address: string | null; phone: string | null };
 }
 
 export interface RetailerProduct {
@@ -58,6 +60,12 @@ export function retailerKey(name: string): string {
   return name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+/** Retailer sections waiting for a person to say which store they are: they belong to no retailer yet (D-083). */
+export function unplacedGroupIds(state: ReviewState): Set<string> {
+  const pending = (state.understanding?.placements ?? []).filter((p) => p.decision === "needs_choice" && !p.answered);
+  return new Set(pending.map((p) => p.groupId).filter((id) => state.groups.some((g) => g.id === id)));
+}
+
 /** Groups approved draft orders and in-review documents by retailer name, newest activity first. */
 export function summariseRetailers(orders: OrderDraft[], batches: Batch[]): RetailerSummary[] {
   const byKey = new Map<string, RetailerSummary>();
@@ -65,7 +73,7 @@ export function summariseRetailers(orders: OrderDraft[], batches: Batch[]): Reta
     const key = retailerKey(name);
     let r = byKey.get(key);
     if (!r) {
-      r = { key, name: name.trim().replace(/\s+/g, " "), orders: [], pending: [], lastActivity: at, products: [], deliveryNotes: [] };
+      r = { key, name: name.trim().replace(/\s+/g, " "), orders: [], pending: [], lastActivity: at, products: [], deliveryNotes: [], details: { address: null, phone: null } };
       byKey.set(key, r);
     }
     if (at > r.lastActivity) {
@@ -75,6 +83,7 @@ export function summariseRetailers(orders: OrderDraft[], batches: Batch[]): Reta
     return r;
   };
 
+  const detailsAt = new Map<string, string>();
   const notes = new Map<string, { text: string; at: string }[]>();
   const note = (r: RetailerSummary, text: string | null | undefined, at: string) => {
     const t = text?.trim();
@@ -109,10 +118,15 @@ export function summariseRetailers(orders: OrderDraft[], batches: Batch[]): Reta
 
   for (const b of batches) {
     if (b.status !== "in_review" || !b.review) continue;
+    const unplaced = unplacedGroupIds(b.review);
     for (const g of b.review.groups) {
       const name = g.retailerName.value?.trim();
-      if (!name) continue; // an unnamed retailer is a review issue on the document, not a retailer
+      if (!name || unplaced.has(g.id)) continue; // an unnamed or unconfirmed retailer is a review issue on the document, not a retailer
       const r = entry(name, b.createdAt);
+      if (g.details && b.createdAt >= (detailsAt.get(r.key) ?? "")) {
+        r.details = { address: g.details.address ?? r.details.address, phone: g.details.phone ?? r.details.phone };
+        detailsAt.set(r.key, b.createdAt);
+      }
       for (const row of b.review.rows.filter((x) => x.groupId === g.id)) {
         product(r, row.productName.value, row.unit.value, row.quantity.status === "present" ? row.quantity.value : null);
       }

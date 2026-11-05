@@ -53,7 +53,10 @@ export type RestoreOp =
   /** Undo of a deleted line (D-077): puts the exact line back (same id, fields and provenance) at its place. */
   | { op: "restore_row"; row: ProductRow; index: number };
 
-export type AnyOp = ReviewOp | RestoreOp;
+/** INTERNAL (D-083): a person answered that the name as read is a store of its own. Not in ReviewOpSchema. */
+export type ConfirmRetailerOp = { op: "confirm_retailer"; groupId: string };
+
+export type AnyOp = ReviewOp | RestoreOp | ConfirmRetailerOp;
 
 /** Non-field changes (add/move/remove) described for the audit trail (P-020). */
 export interface StructuralChange {
@@ -97,6 +100,41 @@ function describeValue(status: Presence, value: string | null): string {
   return status.replace("_", " ");
 }
 
+const withPlacementAnswered = (state: ReviewState, groupId: string): ReviewState =>
+  state.understanding
+    ? { ...state, understanding: { ...state.understanding, placements: state.understanding.placements.map((p) => (p.groupId === groupId ? { ...p, answered: true } : p)) } }
+    : state;
+
+/**
+ * Keeps what was understood true after a change (D-083): naming a retailer answers its question, undoing that opens
+ * the question again, and a line a person changed or moved no longer carries its comparison with earlier records.
+ */
+export function settleUnderstanding(state: ReviewState, op: AnyOp): ReviewState {
+  const u = state.understanding;
+  if (!u) return state;
+  const forget = (rowIds: string[]): ReviewState => ({
+    ...state,
+    understanding: { ...u, comparisons: Object.fromEntries(Object.entries(u.comparisons).filter(([id]) => !rowIds.includes(id))) },
+  });
+  switch (op.op) {
+    case "set_group_field": {
+      if (op.field !== "retailerName" || op.status !== "present") return state;
+      const settled = forget(state.rows.filter((r) => r.groupId === op.groupId).map((r) => r.id));
+      return withPlacementAnswered(settled, op.groupId);
+    }
+    case "restore_field":
+      if (op.target !== "group" || op.field !== "retailerName") return state;
+      return { ...state, understanding: { ...u, placements: u.placements.map((p) => (p.groupId === op.id && p.decision === "needs_choice" ? { ...p, answered: false } : p)) } };
+    case "set_row_field":
+      return op.field === "discountOrScheme" ? state : forget([op.rowId]);
+    case "move_row":
+    case "delete_row":
+      return forget([op.rowId]);
+    default:
+      return state;
+  }
+}
+
 /** Applies one correction. Pure: returns a new state plus a summary and structured change for the audit log. */
 export function applyReviewOp(
   state: ReviewState,
@@ -104,6 +142,16 @@ export function applyReviewOp(
   newId: () => string,
 ): { state: ReviewState; summary: string; change?: EditLogEntry["change"]; structural?: StructuralChange } {
   switch (op.op) {
+    case "confirm_retailer": {
+      const group = state.groups.find((g) => g.id === op.groupId);
+      if (!group) throw new ReviewOpError("Retailer not found.");
+      const after = { retailer: group.retailerName.value, confirmedAsNewStore: true };
+      return {
+        state: withPlacementAnswered(state, group.id),
+        summary: `Confirmed "${group.retailerName.value ?? ""}" as a store of its own`,
+        structural: { kind: "group", id: group.id, before: { retailer: group.retailerName.value }, after },
+      };
+    }
     case "restore_field": {
       const holder = op.target === "row" ? state.rows.find((r) => r.id === op.id) : state.groups.find((g) => g.id === op.id);
       if (!holder) throw new ReviewOpError(op.target === "row" ? "Product row not found." : "Retailer not found.");
@@ -281,6 +329,8 @@ export function describeConfirmation(state: ReviewState, op: AnyOp): { question:
   const current = (f: Field<string | number> | undefined) => (f ? show(f.status, f.value === null ? (f.raw ? `${f.raw}` : null) : String(f.value)) : "empty");
 
   switch (op.op) {
+    case "confirm_retailer":
+      return { question: `Keep ${groupName(op.groupId)} as a store of its own?`, confirmLabel: "Confirm" };
     case "restore_row":
       return { question: `Put back the deleted line "${op.row.productName.value ?? "unnamed product"}" for ${groupName(op.row.groupId)}?`, confirmLabel: "Restore line" };
     case "delete_row":

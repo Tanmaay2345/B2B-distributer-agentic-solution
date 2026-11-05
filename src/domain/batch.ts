@@ -1,5 +1,5 @@
 import { buildOrderDrafts, buildProposedAction, type ProposedAction } from "./orders";
-import { applyReviewOp, type AnyOp } from "./review";
+import { applyReviewOp, settleUnderstanding, type AnyOp } from "./review";
 import type { Batch, BatchStatus, ExtractionMeta, Issue, OrderDraft, ReviewState, StoredDocument } from "./types";
 import { hasBlocking, validateReview } from "./validation";
 
@@ -114,7 +114,7 @@ export function applyEdit(batch: Batch, op: AnyOp, expectedRevision: number, now
   const at = now.toISOString();
   const revision = batch.revision + 1;
   const entry = { at, revision, kind: "correction" as const, action: op.op, summary, ...(change ? { change } : {}), ...(structural ? { structural } : {}) };
-  return { ...batch, review: state, revision, edits: [...batch.edits, entry], updatedAt: at };
+  return { ...batch, review: settleUnderstanding(state, op), revision, edits: [...batch.edits, entry], updatedAt: at };
 }
 
 export function reviewSummary(batch: Batch): { issues: Issue[]; proposed: ProposedAction | null } {

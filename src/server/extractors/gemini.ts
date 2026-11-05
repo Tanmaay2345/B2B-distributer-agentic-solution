@@ -5,6 +5,7 @@ import { ExtractionError, type Extractor, type ExtractorInput } from "../ports";
 import { describeGeminiError, isHardQuota, type ProviderErrorDetails } from "./gemini-errors";
 import { geminiFetch, withRequestSignal } from "./gemini-fetch";
 import { EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_PROMPT } from "./prompt";
+import { DOCUMENT_TYPES } from "@/domain/types";
 
 /**
  * Google Gemini extraction (D-019). PREPARED, NOT ACTIVE: used only when
@@ -65,19 +66,21 @@ export const GEMINI_RESPONSE_SCHEMA = {
   type: "object",
   properties: {
     is_sales_document: { type: "boolean" },
+    document_type: { type: "string", enum: [...DOCUMENT_TYPES] },
+    document_date: FIELD,
     retailer_groups: {
       type: "array",
       items: {
         type: "object",
-        properties: { retailer_name: FIELD, delivery_date_or_instructions: FIELD, rows: { type: "array", items: ROW } },
-        required: ["retailer_name", "delivery_date_or_instructions", "rows"],
+        properties: { retailer_name: FIELD, delivery_date_or_instructions: FIELD, retailer_address: FIELD, retailer_phone: FIELD, rows: { type: "array", items: ROW } },
+        required: ["retailer_name", "delivery_date_or_instructions", "retailer_address", "retailer_phone", "rows"],
         additionalProperties: false,
       },
     },
     unassigned_rows: { type: "array", items: ROW },
     document_notes: { type: "array", items: { type: "string" } },
   },
-  required: ["is_sales_document", "retailer_groups", "unassigned_rows", "document_notes"],
+  required: ["is_sales_document", "document_type", "document_date", "retailer_groups", "unassigned_rows", "document_notes"],
   additionalProperties: false,
 } as const;
 

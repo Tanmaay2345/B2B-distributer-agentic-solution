@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import type { ProposedAction } from "@/domain/orders";
 import type { ReviewOp } from "@/domain/review";
-import type { Field, FieldSnapshot, Issue, OrderDraft, Presence, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "@/domain/types";
+import type { LineComparison, Field, FieldSnapshot, Issue, OrderDraft, Presence, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "@/domain/types";
 import { formatDate } from "./api";
 import type { FeedbackCell, FeedbackCells } from "./row-feedback";
 
@@ -162,6 +162,16 @@ export interface RowFeedback {
 }
 
 /** One retailer's lines as the Figma item table [442:29 header bar, 442:38 body]. */
+/** New, changed or already on record: how this line compares with the retailer's earlier records (D-083). */
+function ComparisonTag({ comparison: c }: { comparison?: LineComparison }) {
+  if (!c) return null;
+  if (c.kind === "new") return <span className="tag fresh">NEW</span>;
+  if (c.kind === "same") return <span className="tag same" title={`Same as ${c.documentName}`}>SAME</span>;
+  if (c.kind === "similar") return <span className="tag unclear" title={`Looks like ${c.name} on this retailer's records`}>SIMILAR</span>;
+  const was = [c.quantity && `qty ${c.quantity.before}`, c.rate && `rate ${c.rate.before}`].filter(Boolean).join(", ");
+  return <span className="tag changed" title={`Earlier, on ${c.documentName}`}>WAS {was}</span>;
+}
+
 function RowsTable({
   context,
   rows,
@@ -173,7 +183,10 @@ function RowsTable({
   feedback,
   activeRowId,
   readOnly = false,
+  comparisons,
 }: {
+  /** How each line compares with the retailer's earlier records (D-083). */
+  comparisons?: Record<string, LineComparison>;
   /** Prefix that makes every control's accessible name unique on the page. */
   context: string;
   rows: ProductRow[];
@@ -240,6 +253,7 @@ function RowsTable({
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img src="/figma/dot.png" alt="" width={12} height={12} />
                         {cell}
+                        <ComparisonTag comparison={comparisons?.[row.id]} />
                       </div>
                     ) : (
                       cell
@@ -322,7 +336,7 @@ export function ReviewEditor({
             </span>
           </div>
           <div className="group-body">
-            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} />
+            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} />
           </div>
         </div>
       )}
@@ -384,6 +398,7 @@ export function ReviewEditor({
                 disabled={disabled}
                 run={run}
                 delivery={delivery}
+                comparisons={review.understanding?.comparisons}
                 feedback={feedback}
                 activeRowId={activeRowId}
                 readOnly={readOnly}

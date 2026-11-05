@@ -17,6 +17,7 @@
 import { normaliseUnit } from "@/domain/fields";
 import { findNumbers, type NumberMention } from "./numbers";
 import { FOCUSED_LINE, type InterpretContext } from "./ports";
+import { wordSimilarity, words } from "@/domain/names";
 
 export type Field = "quantity" | "selling_rate" | "unit";
 /** What the conversation was about (the last command), so a follow-up can leave parts out ("32 kar do", "is retailer"). */
@@ -67,56 +68,7 @@ const FILLER = /^(?:nahi|nahin|mat|bhejo|bhejna|wala|vala|wali|jo|hai|thoda|zara
 const DEICTIC_RETAILER = /\b(?:is|isi|iss|usi|us|this|that|same|wahi|yahi)\s+(?:retailer|dukaan|dukan|store|shop|party)\b|\b(?:isme|isi\s+mein|yahan|same\s+retailer)\b/;
 const DEICTIC_PRODUCT = /\b(?:isko|isse|iski|iska|usko|uski|uska|yeh|ye|this|it|isey|ise|is\s+product|is\s+item|is\s+line)\b/;
 
-/** Lower-case words with digits in ASCII; "&" → "and"; punctuation (Gnani's commas) removed. */
-export function words(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[À-ɏ]/g, (c) => c.normalize("NFD").replace(/[\u0300-\u036f]/g, "")) // "battī" is "batti"
-    .replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x0966))
-    .replace(/[੦-੯]/g, (d) => String(d.charCodeAt(0) - 0x0a66))
-    .replace(/&/g, " and ")
-    .replace(/(\d),(\d)/g, "$1$2")
-    .replace(/[^\p{L}\p{N}.]+/gu, " ")
-    .replace(/(?<!\d)\.|\.(?!\d)/g, " ")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-}
-
-/** Spelling-tolerant form of a word: Gnani writes the same name as "annapurna", "anapana", "annapoorna" … */
-function phonetic(w: string): string {
-  return w
-    .replace(/aa/g, "a")
-    .replace(/ee|ii/g, "i")
-    .replace(/oo|uu/g, "u")
-    .replace(/w/g, "v")
-    .replace(/ph/g, "f")
-    .replace(/sh/g, "s")
-    .replace(/([a-z])\1+/g, "$1")
-    .replace(/h(?=[^aeiou]|$)/g, "");
-}
-function levenshtein(a: string, b: string): number {
-  const d = Array.from({ length: b.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= a.length; i++) {
-    let prev = d[0];
-    d[0] = i;
-    for (let j = 1; j <= b.length; j++) {
-      const tmp = d[j];
-      d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
-      prev = tmp;
-    }
-  }
-  return d[b.length];
-}
-/** 0–1: how alike a heard word and a stored name word are. Short words must match exactly (after spelling folding). */
-export function wordSimilarity(heard: string, stored: string): number {
-  if (heard === stored) return 1;
-  const a = phonetic(heard);
-  const b = phonetic(stored);
-  if (a === b) return 0.95;
-  if (Math.min(a.length, b.length) < 4) return 0;
-  return 1 - levenshtein(a, b) / Math.max(a.length, b.length);
-}
+export { words, wordSimilarity };
 const threshold = (w: string) => (w.length >= 7 ? 0.7 : 0.78);
 
 interface Hit {

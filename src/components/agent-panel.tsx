@@ -55,15 +55,12 @@ export function AgentPanel({
   startRecording?: StartRecording;
 }) {
   const [task, setTask] = useState<AgentTaskView | null>(null);
-  const [text, setText] = useState(DEFAULT_REQUEST);
   const [answer, setAnswer] = useState("");
   const [value, setValue] = useState("");
   const [allowPaid, setAllowPaid] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   /** Documents chosen in the plan (Phase 2 selection). */
   const [chosen, setChosen] = useState<Set<string>>(new Set());
-  const [fixDoc, setFixDoc] = useState("");
-  const [fixText, setFixText] = useState("");
   const [askApprove, setAskApprove] = useState(false);
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
@@ -78,7 +75,6 @@ export function AgentPanel({
     if (t.pending?.kind === "change") setValue(t.pending.valueCheck && !t.pending.valueCheck.mustRetype ? t.pending.valueCheck.value : "");
     if (t.pending?.kind === "approval") setSelected(new Set(t.pending.documents.map((d) => d.batchId)));
     if (t.pending?.kind === "plan") setChosen(new Set(t.pending.documents.filter((d) => d.action !== "skip").map((d) => d.batchId)));
-    setFixText("");
   }, []);
 
   // Resume the latest task (e.g. after a reload or a server restart).
@@ -212,22 +208,15 @@ export function AgentPanel({
         </div>
       )}
       {terminal && (
-        <form
-          className="voice-text"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void start({ text });
-          }}
-        >
-          <label htmlFor="agent-request" className="small muted">Ask</label>
-          <input id="agent-request" value={text} maxLength={500} onChange={(e) => setText(e.target.value)} disabled={busy || listening} />
-          <button className="btn primary" type="submit" disabled={busy || listening || !text.trim()}>
-            Start
+        <div className="actions">
+          {/* One fixed task: nothing here is typed (D-083). A spoken request goes through the same start. */}
+          <button className="btn primary" type="button" disabled={busy || listening} onClick={() => void start({ text: DEFAULT_REQUEST })}>
+            Process today&apos;s documents
           </button>
           <button className="btn" type="button" onClick={() => void speak()} disabled={busy}>
             {listening ? "Stop and send" : "Speak"}
           </button>
-        </form>
+        </div>
       )}
 
       {task && (
@@ -479,32 +468,6 @@ export function AgentPanel({
             <p className="msg" role="status">
               {task.notice}
             </p>
-          )}
-
-          {(task.state === "awaiting_clarification" || task.state === "awaiting_approval") && task.documents.some((d) => d.status === "ready" || d.status === "needs_review") && (
-            <form
-              className="voice-text"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void send(`${base}/correct`, { revision: task.revision, batchId: fixDoc, text: fixText });
-              }}
-            >
-              <label htmlFor="agent-fix-doc" className="small muted">Correct</label>
-              <select id="agent-fix-doc" value={fixDoc} onChange={(e) => setFixDoc(e.target.value)} disabled={busy}>
-                <option value="">choose a document…</option>
-                {task.documents
-                  .filter((d) => d.status === "ready" || d.status === "needs_review")
-                  .map((d) => (
-                    <option key={d.batchId} value={d.batchId}>
-                      {d.name}
-                    </option>
-                  ))}
-              </select>
-              <input aria-label="Correction" value={fixText} maxLength={500} placeholder="e.g. Change Colgate quantity to 30 for Raju General Store" onChange={(e) => setFixText(e.target.value)} disabled={busy} />
-              <button className="btn" type="submit" disabled={busy || !fixDoc || !fixText.trim()}>
-                Propose correction
-              </button>
-            </form>
           )}
 
           {task.outcome?.documents && task.outcome.documents.length > 0 && (

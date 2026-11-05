@@ -461,3 +461,15 @@ table.grid td.num, table.grid th.num { text-align: right; }
   .vf-reply, .vf-halo, .vf-orb, .vf-check path, .vf-step.active .vf-step-mark, .working-note .convo-dot { animation: none !important; }
   .vf-check path { stroke-dashoffset: 0; }
 }
+
+/* Document integration (D-083) */
+.tag.fresh { background: var(--ok-bg); color: var(--ok); }
+.tag.changed { background: var(--warning-bg); color: var(--warning); }
+.tag.same { background: var(--surface-muted); color: var(--text-muted); }
+.integration-steps ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+.integration-steps .stage { opacity: 0.55; transition: opacity 200ms ease; }
+.integration-steps .stage.active, .integration-steps .stage.done { opacity: 1; }
+.integration-steps ul { list-style: none; margin: 6px 0 0; padding: 0; font-size: 14px; }
+.integration-steps ul li { display: grid; grid-template-columns: 16px 1fr; gap: 6px; align-items: baseline; padding: 2px 0; }
+.integration-steps .mark { width: 16px; display: inline-block; text-align: center; color: var(--ok); }
+.integration-done .check { color: var(--ok); font-weight: 700; }

@@ -1,4 +1,5 @@
 import { isKnownUnit } from "./fields";
+import { unplacedGroupIds } from "./retailers";
 import { MAX_QUANTITY, MAX_RATE } from "./review";
 import type { Field, Issue, ProductRow, ReviewState, RowFieldKey } from "./types";
 
@@ -39,6 +40,31 @@ export function validateReview(state: ReviewState): Issue[] {
       severity: "blocking",
       message: `${unassigned.length} product row(s) are not linked to any retailer. Assign each row to the correct Kirana store.`,
     });
+  }
+
+  // A name that only looks like a retailer on record is never assigned to it: a person says which store it is (D-083).
+  const unplaced = unplacedGroupIds(state);
+  const placements = state.understanding?.placements ?? [];
+  for (const p of placements) {
+    if (!unplaced.has(p.groupId) || p.reason !== "similar") continue;
+    const name = state.groups.find((g) => g.id === p.groupId)?.retailerName.value ?? "";
+    issues.push({
+      code: "RETAILER_NOT_CONFIRMED",
+      severity: "blocking",
+      groupId: p.groupId,
+      field: "retailerName",
+      message: `"${name}" looks like ${p.candidates.map((c) => `"${c}"`).join(" or ")}. Choose the store before approving.`,
+    });
+  }
+  const twin = state.understanding?.duplicateOf;
+  if (twin) {
+    issues.push({ code: "POSSIBLE_DUPLICATE_DOCUMENT", severity: "warning", message: `This document has the same retailers and lines as "${twin.documentName}". Check it is not the same paper before approving.` });
+  }
+  for (const [rowId, c] of Object.entries(state.understanding?.comparisons ?? {})) {
+    const row = state.rows.find((r) => r.id === rowId);
+    if (row && c.kind === "similar") {
+      issues.push({ rowId, groupId: row.groupId ?? undefined, code: "SIMILAR_PRODUCT", severity: "warning", field: "productName", message: `"${row.productName.value}" looks like "${c.name}" on this retailer's records. It was kept as written; check it is the product you mean.` });
+    }
   }
 
   const seenNames = new Map<string, string>();

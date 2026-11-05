@@ -72,9 +72,7 @@ describe("Gemini busy (503) during a reading", () => {
     form.append("file", new Blob([PNG], { type: "image/png" }), "slip.png");
     const id = (await json(await batches.POST(new Request("http://localhost/api/batches", { method: "POST", headers, body: form })))).data.batchId as string;
 
-    // Gemini is a paid provider: reading needs the explicit confirmation.
-    expect(await json(await extract.POST(post({}), params({ id })))).toMatchObject({ status: 409, code: "PAID_CONFIRMATION_REQUIRED" });
-    expect((await json(await extract.POST(post({ allowPaid: true }), params({ id })))).data).toMatchObject({ started: true });
+    // The upload itself starts reading, the paid reader included (D-083).
     while (background.length) await background.shift()!();
 
     expect(create).toHaveBeenCalledTimes(2); // first request + one bounded retry, then stop

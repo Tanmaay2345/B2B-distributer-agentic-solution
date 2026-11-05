@@ -68,6 +68,7 @@ function row(r: CaseRow) {
 export function expectedOutput(c: SyntheticCase): ExtractionOutput {
   return {
     is_sales_document: true,
+    document_type: "order",
     retailer_groups: c.retailers.map((r) => ({
       retailer_name: field(r.name),
       delivery_date_or_instructions: field(r.instructions),
