@@ -19,6 +19,8 @@ export interface FocusTarget {
   groupId: string | null;
   rowId?: string;
   field?: string;
+  /** The retailer's heading is part of the change (a move), so the screen goes there and not to the line. */
+  heading?: boolean;
 }
 
 /** Field words: English, the Hinglish possessive ("Colgate ki quantity") and the matching perfect ("kar di hai"). */
@@ -51,7 +53,7 @@ function productName(review: ReviewState | null, rowId: string): string | null {
   return review?.rows.find((r) => r.id === rowId)?.productName.value ?? null;
 }
 
-const shown = (v: FieldSnapshot | string | null): string | null => {
+export const shown = (v: FieldSnapshot | string | null): string | null => {
   if (v === null) return null;
   if (typeof v === "string") return v;
   return v.status === "present" ? v.value : null;
@@ -99,7 +101,8 @@ export function proposalFocus(proposal: Proposal, review: ReviewState | null): F
   if (!c) return { groupId: null };
   if (c.target.kind === "group") return { groupId: c.target.id, field: c.target.field };
   const row = review?.rows.find((r) => r.id === c.target.id);
-  return { groupId: row?.groupId ?? null, rowId: c.target.id, field: c.target.field ?? "productName" };
+  const focus = { groupId: row?.groupId ?? null, rowId: c.target.id, field: c.target.field ?? "productName" };
+  return c.moved?.fromGroupId ? { ...focus, heading: true } : focus;
 }
 
 /** Product and retailer of a change, read from the document (the line may not exist yet for an added product). */

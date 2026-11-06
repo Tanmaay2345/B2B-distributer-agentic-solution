@@ -69,6 +69,10 @@ describe("what the assistant says", () => {
     expect(workingOn(colgate30(), review, "english")).toBe("I'm updating Colgate 100g's quantity for Raju General Store.");
     expect(doneText(colgate30(), null, "english")).toBe("I've updated the quantity from 24 to 30. It's saved.");
     expect(proposalFocus(colgate30(), review)).toEqual({ groupId: "g2", rowId: "r2", field: "quantity" });
+    // A move goes to the retailer's heading, because that is the field it changes (D-093).
+    const base = colgate30();
+    const moved = { ...base, preview: { ...base.preview, changes: [{ target: { kind: "row", id: "r2" }, label: "", before: "a", after: "b", moved: { fromGroupId: "g2", toGroupId: "g1" } }] } } as Proposal;
+    expect(proposalFocus(moved, review)).toEqual({ groupId: "g2", rowId: "r2", field: "productName", heading: true });
   });
 
   it("names a moved or removed line from the document as it was", () => {
@@ -1129,6 +1133,31 @@ describe("the tables follow the real state (D-090)", () => {
     expect(stages(onScene)).not.toContain("done:remove");
     await act(async () => saved());
     await waitFor(() => expect(stages(onScene).at(-1)).toBe("done:remove"));
+  });
+
+  it("a failed save stops the animation; a retry can start it again", async () => {
+    const onScene = vi.fn();
+    const proposal = colgate30({ valueCheck: undefined });
+    setup({ onScene, interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal })), decide: vi.fn(async () => Promise.reject(Object.assign(new Error("No connection"), { code: "NETWORK" }))) });
+    await speakCommand();
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("confirm:update"));
+    expect((onScene.mock.lastCall![0] as VoiceScene).cells).toHaveLength(1);
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("idle"));
+    expect(stages(onScene)).not.toContain("done:update");
+    expect(document.querySelector(".vf-confirm .btn.primary")).toBeTruthy();
+  });
+
+  it("declining is never shown as the change running", async () => {
+    const onScene = vi.fn();
+    const proposal = colgate30({ valueCheck: undefined });
+    setup({ onScene, interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal })), decide: vi.fn(async () => undefined) });
+    await speakCommand();
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("confirm:update"));
+    fireEvent.click(document.querySelector(".vf-confirm .btn:not(.primary)")!);
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")!.textContent).toBe("Nothing was changed"));
+    expect(stages(onScene)).not.toContain("applying:update");
+    expect(stages(onScene).at(-1)).toBe("idle");
   });
 
   it("a failure stops the agent at once and offers recovery; nothing is claimed", async () => {

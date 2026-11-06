@@ -88,6 +88,8 @@ export interface PreviewChange {
   label: string;
   before: FieldSnapshot | string | null;
   after: FieldSnapshot | string | null;
+  /** A moved line: the retailers it leaves and joins, by id (null = unassigned). Absent on proposals stored before D-093. */
+  moved?: { fromGroupId: string | null; toGroupId: string | null };
 }
 
 export interface Proposal {
@@ -481,7 +483,7 @@ function describeChange(before: ReviewState, after: ReviewState, op: ReviewOp, c
       return { target: { kind: "group", id: op.groupId, field: op.field }, label: `${groupName(before, op.groupId)} — ${op.field}`, before: change?.before ?? null, after: change?.after ?? null };
     case "move_row": {
       const row = before.rows.find((r) => r.id === op.rowId)!;
-      return { target: { kind: "row", id: op.rowId }, label: `${rowLabel(row)} — retailer`, before: groupName(before, row.groupId), after: groupName(after, op.toGroupId) };
+      return { target: { kind: "row", id: op.rowId }, label: `${rowLabel(row)} — retailer`, before: groupName(before, row.groupId), after: groupName(after, op.toGroupId), moved: { fromGroupId: row.groupId, toGroupId: op.toGroupId } };
     }
     case "delete_row":
       return { target: { kind: "row", id: op.rowId }, label: `${rowName(before, op.rowId)} — line`, before: "present", after: "removed" };

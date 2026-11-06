@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Proposal } from "@/domain/actions";
 import type { ReviewState } from "@/domain/types";
-import { CANNOT_COMPLETE, IDLE_SCENE, agentRowsFor, taskOf, voiceLabel, voiceScene } from "./voice-scene";
+import { CANNOT_COMPLETE, IDLE_SCENE, agentCellsFor, agentRowsFor, taskOf, voiceLabel, voiceScene } from "./voice-scene";
 
 const field = (value: string | null) => ({ value, status: "present", raw: value }) as never;
 const row = (id: string, groupId: string) => ({ id, groupId, productName: field(id), quantity: field("1"), unit: field("cs"), rate: field(null), discountOrScheme: field(null) });
@@ -13,7 +13,7 @@ const remove = proposal({ action: "remove_order_line", product: "r2" } as never)
 const move = proposal({ action: "move_order_line", product: "r2", to_retailer: "Annapurna" } as never, [{ op: "move_row", rowId: "r2", toGroupId: "g2" }]);
 const undo = proposal({ action: "revert_change", audit_event_id: "a" } as never);
 const add = proposal({ action: "add_order_line", retailer: "Raju", product_name: "Lux", quantity: "1", unit: "cs" } as never);
-const scene = (phase: Parameters<typeof voiceScene>[0]["phase"], p: Proposal | null = null, found: { rowId?: string; groupId: string | null }[] | null = null) => voiceScene({ phase, proposal: p, review, found });
+const scene = (phase: Parameters<typeof voiceScene>[0]["phase"], p: Proposal | null = null, found: { rowId?: string; groupId: string | null }[] | null = null) => voiceScene({ phase, proposal: p, review, found, direct: true });
 
 describe("the task shown is the task the server named", () => {
   it("each kind of change has its own task", () => {
@@ -39,7 +39,7 @@ describe("the task shown is the task the server named", () => {
 
   it("done only from the done state", () => {
     expect(scene("applying", update).stage).toBe("applying");
-    expect(scene("done", update)).toMatchObject({ stage: "done", task: "update", rowId: "r2", field: "quantity" });
+    expect(scene("done", update)).toMatchObject({ stage: "done", task: "update", rowId: "r2", cells: [{ id: "f-r2-quantity" }] });
   });
 
   it("a failure, a refusal or a question clears everything at once", () => {
@@ -53,9 +53,10 @@ describe("what each line shows", () => {
     expect([...agentRowsFor(scene("thinking"), review).values()]).toEqual(["pending", "pending", "pending"]);
   });
 
-  it("only the line in question is marked while waiting, so the rest stay readable", () => {
-    expect([...agentRowsFor(scene("confirming", update), review)]).toEqual([["r2", "current"]]);
-    expect([...agentRowsFor(scene("applying", move), review)]).toEqual([["r2", "moving"]]);
+  it("while waiting, a change marks its cell and no line; a removal marks only its line", () => {
+    expect(agentRowsFor(scene("confirming", update), review).size).toBe(0);
+    expect([...agentCellsFor(scene("confirming", update))]).toEqual([["f-r2-quantity", { state: "proposed", transition: { before: "1", after: "2" } }]]);
+    expect([...agentRowsFor(scene("confirming", remove), review)]).toEqual([["r2", "removing"]]);
   });
 
   it("a move knows where it is going", () => {
@@ -63,10 +64,10 @@ describe("what each line shows", () => {
     expect(scene("confirming", update).toGroupId).toBeNull();
   });
 
-  it("the changed line is revealed; an undo closes instead", () => {
-    expect(agentRowsFor(scene("done", update), review).get("r2")).toBe("revealed");
-    expect(agentRowsFor(scene("done", undo), review).get("r2")).toBe("reverted");
-    expect(agentRowsFor(scene("done", update), review).get("r1")).toBe("done");
+  it("the changed cell is saved only when done; an undo closes instead", () => {
+    expect(agentCellsFor(scene("applying", update)).get("f-r2-quantity")?.state).toBe("working");
+    expect(agentCellsFor(scene("done", update)).get("f-r2-quantity")?.state).toBe("saved");
+    expect(agentCellsFor(scene("done", undo)).get("f-r2-quantity")?.state).toBe("reverted");
   });
 
   it("a filter marks what it found and dims the rest", () => {
@@ -81,7 +82,7 @@ describe("what each line shows", () => {
 
   it("a line that no longer exists is not marked", () => {
     const gone = proposal({ action: "remove_order_line", product: "x" } as never, [], "x");
-    expect([...agentRowsFor(scene("done", gone), review).values()]).toEqual(["done", "done", "done"]);
+    expect(agentRowsFor(voiceScene({ phase: "done", proposal: gone, review, found: null }), review).size).toBe(0);
   });
 });
 
@@ -107,6 +108,10 @@ describe("the words on the button", () => {
     expect(say("done", "update")).toBe("Done");
     expect(say("done", "undo")).toBe("Change undone");
     for (const phase of ["ready", "listening", "transcribing", "thinking", "confirming", "choosing", "asking", "applying", "info", "notice", "error"] as const) expect(say(phase, "update")).not.toMatch(/done/i);
+  });
+
+  it("say a decline as a decline while it is sent", () => {
+    expect(say("applying", null)).toBe("Cancelling...");
   });
 
   it("say a failure as a failure, and a decline as a decline", () => {

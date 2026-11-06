@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { createContext, useContext, useState } from "react";
 import type { ProposedAction } from "@/domain/orders";
 import type { ReviewOp } from "@/domain/review";
 import type { LineComparison, Field, FieldSnapshot, Issue, OrderDraft, Presence, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "@/domain/types";
@@ -17,6 +17,30 @@ const STATUS_OPTIONS: { value: Presence; label: string }[] = [
   { value: "missing", label: "Missing" },
   { value: "not_applicable", label: "Not applicable" },
 ];
+
+/**
+ * A single cell the agent is changing (D-093). `proposed` is waiting for a decision, `working` is being saved, and `saved` and
+ * `reverted` mean the server has answered. Keyed by the cell's own id (`fieldAnchor`), which is built from stable ids.
+ */
+export interface AgentCellMark {
+  state: "proposed" | "working" | "saved" | "reverted";
+  transition?: { before: string; after: string };
+}
+export const AgentCells = createContext<ReadonlyMap<string, AgentCellMark> | null>(null);
+
+/** Until the server has saved the change the table's own value stays the original, and the new one is shown beside it as proposed. */
+function AgentValue({ value, mark }: { value: React.ReactNode; mark?: AgentCellMark }) {
+  const t = mark?.transition;
+  if (!mark || !t) return <>{value}</>;
+  const waiting = mark.state === "proposed" || mark.state === "working";
+  return (
+    <>
+      <span className="agent-was">{waiting ? value : t.before}</span>
+      <span className="agent-arrow" aria-hidden="true">→</span>
+      <span className="agent-next">{waiting ? t.after : value}</span>
+    </>
+  );
+}
 
 /** One editable value with its presence state and provenance (DESIGN.md §D.1). */
 export function FieldCell({
@@ -41,6 +65,7 @@ export function FieldCell({
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const mark = useContext(AgentCells)?.get(id);
 
   function open() {
     // Opening a missing/unclear field means the user wants to enter a value (P-002).
@@ -93,14 +118,14 @@ export function FieldCell({
   const blocking = issues.some((i) => i.severity === "blocking");
   const cls = field.status === "unclear" || (blocking && field.status !== "present") ? "status-unclear" : "";
   return (
-    <div className={`cell ${cls}`} id={id}>
+    <div className={`cell ${cls}`} id={id} data-agent-cell={mark?.state}>
       <button
         className="cell-value"
         onClick={open}
         disabled={disabled}
         aria-label={`Edit ${label}${field.status === "present" ? `: ${field.value}` : `, currently ${field.status.replace("_", " ")}`}`}
       >
-        {field.status === "present" ? String(field.value) : field.status === "unclear" ? <span className="raw">{field.raw ?? "?"}</span> : "—"}
+        <AgentValue mark={mark} value={field.status === "present" ? String(field.value) : field.status === "unclear" ? <span className="raw">{field.raw ?? "?"}</span> : "—"} />
       </button>
       {field.status === "unclear" && <span className="tag unclear">UNCLEAR</span>}
       {field.status === "missing" && <span className={`tag missing`}>{required ? "MISSING" : "not written"}</span>}
@@ -121,7 +146,7 @@ export function FieldCell({
 
 /** `header` is Figma 442:2's wording as drawn (D-061); `spoken`, when set, is what screen readers announce instead. */
 /** A line while the agent works on it (D-088, D-090): the state names what is really happening to that line. */
-export type AgentRowState = "pending" | "current" | "done" | "removing" | "moving" | "revealed" | "reverted" | "found" | "dim";
+export type AgentRowState = "pending" | "current" | "done" | "removing" | "found" | "dim";
 
 export const ROW_COLUMNS: { key: RowFieldKey; label: string; header: string; spoken?: string; required: boolean; num?: boolean }[] = [
   { key: "productName", label: "Product / item description", header: "Item name", required: true },
@@ -188,7 +213,6 @@ function RowsTable({
   readOnly = false,
   comparisons,
   agentRows,
-  agentField,
 }: {
   /** How each line compares with the retailer's earlier records (D-083). */
   comparisons?: Record<string, LineComparison>;
@@ -205,7 +229,6 @@ function RowsTable({
   activeRowId?: string | null;
   readOnly?: boolean;
   agentRows?: ReadonlyMap<string, AgentRowState>;
-  agentField?: string | null;
 }) {
   // A waiting proposal is the current state of its cells: its outline replaces an earlier sweep there.
   const fbClass = (rowId: string, cell: FeedbackCell) =>
@@ -240,7 +263,6 @@ function RowsTable({
               key={feedback?.applied.has(row.id) ? `${row.id}@${feedback.appliedKey}` : row.id}
               data-row-id={row.id} // which line the voice assistant's "this product" refers to
               data-agent={agentRows?.get(row.id)}
-              data-agent-field={agentRows?.has(row.id) ? (agentField ?? undefined) : undefined}
               className={activeRowId === row.id ? "working-row" : undefined}
             >
               {ROW_COLUMNS.map((c, ci) => {
@@ -316,7 +338,6 @@ export function ReviewEditor({
   activeRowId,
   readOnly = false,
   agentRows,
-  agentField,
 }: {
   review: ReviewState;
   issues: Issue[];
@@ -335,8 +356,6 @@ export function ReviewEditor({
   readOnly?: boolean;
   /** The agent's work over the lines (D-088, D-090). */
   agentRows?: ReadonlyMap<string, AgentRowState>;
-  /** The field of the line that is changing. */
-  agentField?: string | null;
 }) {
   if (readOnly) disabled = true;
   const unassigned = review.rows.filter((r) => r.groupId === null);
@@ -351,7 +370,7 @@ export function ReviewEditor({
             </span>
           </div>
           <div className="group-body">
-            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} agentRows={agentRows} agentField={agentField} />
+            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} agentRows={agentRows} />
           </div>
         </div>
       )}
@@ -419,7 +438,6 @@ export function ReviewEditor({
                 activeRowId={activeRowId}
                 readOnly={readOnly}
                 agentRows={agentRows}
-                agentField={agentField}
               />
               {!readOnly && (
                 <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_row", groupId: g.id })}>

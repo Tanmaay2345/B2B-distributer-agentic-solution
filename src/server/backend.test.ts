@@ -86,6 +86,20 @@ afterEach(async () => {
 });
 
 describe("valid voice command → proposal → confirmation → change", () => {
+  it("a saved proposal names the line that really exists, and a move names both retailers (D-093)", async () => {
+    const { a } = setup();
+    const batch = await reviewed(a);
+    const added = proposalOf(await a.previewAction(batch.id, { action: "add_order_line", retailer: "Gupta Kirana", product_name: "New Soap", quantity: "3", unit: "cs" }));
+    const applied = await a.confirmProposal(batch.id, added.id, { confirmedValue: added.valueCheck?.value });
+    const line = row$(applied.view.batch, "New Soap", "Gupta Kirana");
+    expect(applied.proposal.preview.changes[0].target.id).toBe(line.id);
+    expect((await a.confirmProposal(batch.id, added.id)).proposal.preview.changes[0].target.id).toBe(line.id);
+
+    const groups = applied.view.batch.review!.groups;
+    const moved = proposalOf(await a.previewAction(batch.id, { action: "move_order_line", retailer: "Gupta Kirana", product: "New Soap", to_retailer: "Sharma General Store" }));
+    expect(moved.preview.changes[0].moved).toEqual({ fromGroupId: groups.find((g) => g.retailerName.value === "Gupta Kirana")!.id, toGroupId: groups.find((g) => g.retailerName.value === "Sharma General Store")!.id });
+  });
+
   it("turns the spoken example into the expected structured action and changes nothing until confirmed", async () => {
     const { a } = setup(new FixtureExtractor(SLIP), { "*": "Change the cooking oil quantity for Sharma General Store to 12." });
     const batch = await reviewed(a);

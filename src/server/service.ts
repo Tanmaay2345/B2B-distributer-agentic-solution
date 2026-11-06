@@ -334,6 +334,18 @@ export interface CommandInput {
 /** Corrections a user can undo by voice, by the audit action that recorded them. */
 const UNDOABLE = new Set(["set_row_field", "set_group_field", "restore_field", "move_row", "add_row", "delete_row", "restore_row", "add_group", "delete_group"]);
 
+/** A new line gets its id when it is saved, not when it is previewed: the saved proposal names the line that really exists (D-093). */
+function withSavedRowIds(proposal: Proposal, before: Batch, after: Batch): Proposal["preview"] {
+  const known = new Set(before.review?.rows.map((r) => r.id));
+  const added = (after.review?.rows ?? []).filter((r) => !known.has(r.id));
+  let next = 0;
+  const changes = proposal.preview.changes.map((change, i) => {
+    if (proposal.ops[i]?.op !== "add_row" || !added[next]) return change;
+    return { ...change, target: { ...change.target, id: added[next++].id } };
+  });
+  return { ...proposal.preview, changes };
+}
+
 export interface ProposalDecision {
   status: "applied" | "rejected";
   alreadyDecided: boolean;
@@ -1209,7 +1221,7 @@ export class BatchService {
     } catch (error) {
       throw this.translate(error);
     }
-    const decided: Proposal = { ...proposal, status: "applied", appliedRevision: next.revision, decidedAt: this.now().toISOString(), decidedBy: actor.userId };
+    const decided: Proposal = { ...proposal, preview: withSavedRowIds(proposal, batch, next), status: "applied", appliedRevision: next.revision, decidedAt: this.now().toISOString(), decidedBy: actor.userId };
     const events = this.eventsFromEdits(batch, next, { userId: actor.userId, via: proposal.via }, { proposalId, requestId: proposal.requestId, requestFingerprint: proposal.requestFingerprint });
     // Atomic: refused if the proposal was rejected/expired meanwhile, or the batch changed (P-015).
     const saved = await this.deps.repo.saveBatch(next, batch, { events, proposal: decided, proposalExpectedStatus: "pending" });

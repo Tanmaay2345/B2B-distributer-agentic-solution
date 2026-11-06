@@ -107,9 +107,12 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
   useEffect(() => {
     if (!focus) return;
     const anchor = focus.rowId ? fieldAnchor(focus.rowId, focus.field === "deliveryOrInstructions" ? undefined : focus.field) : focus.groupId ? fieldAnchor(focus.groupId, focus.field) : null;
-    const el = (anchor ? document.getElementById(anchor) : null) ?? (focus.groupId ? document.getElementById(fieldAnchor(focus.groupId)) : null);
+    const line = (anchor ? document.getElementById(anchor) : null) ?? (focus.groupId ? document.getElementById(fieldAnchor(focus.groupId)) : null);
+    const heading = focus.heading && focus.groupId ? document.getElementById(fieldAnchor(focus.groupId, "retailerName")) : null;
+    const el = heading?.getClientRects?.().length ? heading : line; // one retailer's heading is hidden
     // On the Voice Assistant the button and card are docked low, so the line goes to the top, where they cannot cover it.
-    el?.scrollIntoView?.({ block: mode === "conversation" ? "start" : "center", behavior: "smooth" });
+    // On a phone the table scrolls sideways, so the cell itself is brought into view.
+    el?.scrollIntoView?.({ block: mode === "conversation" ? "start" : "center", inline: mode === "conversation" ? "center" : "nearest", behavior: "smooth" });
   }, [focus, mode]);
   // The "working on" marker stays while the sweep plays on the saved change, then clears.
   useEffect(() => {
@@ -544,9 +547,8 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
               issues={issues}
               disabled={busy}
               run={runOp}
-              feedback={{ pending: feedback.pending, applied: new Map(), appliedKey: 0, attention: attentionCells(attention, batch.review) }}
+              feedback={{ pending: feedbackCells([pending, ...restored].filter((p) => p?.id !== applied?.proposalId && p?.id !== assistantProposal?.id), batch.review, { itemCell: false }), applied: new Map(), appliedKey: 0, attention: attentionCells(attention, batch.review) }}
               activeGroupId={focus?.groupId ?? null}
-              activeRowId={focus?.rowId ?? null}
               attentionGroupIds={new Set(attention.filter((a) => !a.rowId && a.field === "retailerName" && a.groupId).map((a) => a.groupId!))}
               workingText={WORKING_ON[convoLang]}
               readOnly

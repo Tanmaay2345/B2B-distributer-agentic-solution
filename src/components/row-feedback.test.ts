@@ -16,6 +16,13 @@ const review = {
 const plain = (m: Map<string, Set<string>>) => Object.fromEntries([...m].map(([k, v]) => [k, [...v].sort()]));
 
 describe("feedbackCells", () => {
+  it("on the Voice Assistant only the value is marked, not the item beside it (D-093)", () => {
+    const change = proposal([{ target: { kind: "row", id: "r2", field: "quantity" }, label: "", before: null, after: null }]);
+    expect(plain(feedbackCells([change], review, { itemCell: false }))).toEqual({ r2: ["quantity"] });
+    const moved = proposal([{ target: { kind: "row", id: "r2" }, label: "", before: null, after: null }]);
+    expect(plain(feedbackCells([moved], review, { itemCell: false }))).toEqual({ r2: ["productName"] });
+  });
+
   it("a value change marks that line's item cell and the changed value's cell only", () => {
     expect(plain(feedbackCells([proposal([{ target: { kind: "row", id: "r2", field: "quantity" }, label: "", before: null, after: null }])], review))).toEqual({ r2: ["productName", "quantity"] });
     expect(plain(feedbackCells([proposal([{ target: { kind: "row", id: "r1", field: "productName" }, label: "", before: null, after: null }])], review))).toEqual({ r1: ["productName"] });

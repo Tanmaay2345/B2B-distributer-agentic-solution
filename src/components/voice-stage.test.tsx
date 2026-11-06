@@ -31,18 +31,30 @@ describe("the tables as the agent's stage", () => {
     expect(c.querySelector(".agent-stage")!.getAttribute("data-voice-task")).toBeNull();
   });
 
-  it("a proposal: the line is marked, the rest stay readable, and nothing says done", () => {
+  it("a removal: the line is marked, the rest stay readable, and nothing says done", () => {
     const c = show({ stage: "confirm", task: "remove", rowId: "r2" });
     expect(states(c)).toEqual([null, "removing"]);
     expect(c.textContent).toContain("Lux");
     expect(c.querySelector(".agent-done")).toBeNull();
   });
 
-  it("done: says so, and reveals the changed line and the field", () => {
-    const c = show({ stage: "done", task: "update", rowId: "r1", field: "quantity" });
+  it("a confirmed change: says so, and only the changed cell is marked", () => {
+    const c = show({ stage: "done", task: "update", rowId: "r1", cells: [{ id: "f-r1-quantity", transition: { before: "2", after: "4" } }] });
     expect(screen.getByText("Its Done")).toBeTruthy();
-    expect(states(c)).toEqual(["revealed", "done"]);
-    expect(c.querySelector('tr[data-agent="revealed"]')!.getAttribute("data-agent-field")).toBe("quantity");
+    expect(states(c)).toEqual([null, null]);
+    expect([...c.querySelectorAll("[data-agent-cell]")].map((e) => e.id)).toEqual(["f-r1-quantity"]);
+  });
+
+  it("a change applied straight from the blurred tables sharpens them", () => {
+    const c = show({ stage: "done", task: "update", rowId: "r1", cells: [{ id: "f-r1-quantity" }], blurred: true });
+    expect(states(c)).toEqual(["done", "done"]);
+    expect([...c.querySelectorAll("[data-agent-cell]")].map((e) => e.id)).toEqual(["f-r1-quantity"]);
+  });
+
+  it("no agent row marks replace a cell target", () => {
+    const c = show({ stage: "confirm", task: "update", rowId: "r1", cells: [{ id: "f-r1-quantity" }] });
+    expect(states(c)).toEqual([null, null]);
+    expect(c.querySelector(".agent-stage")!.getAttribute("data-agent-field")).toBeNull();
   });
 
   it("each task reaches the page, so each can look different", () => {

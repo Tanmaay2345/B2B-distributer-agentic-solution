@@ -1,9 +1,9 @@
 import type { Proposal } from "@/domain/actions";
 import type { ReviewState } from "@/domain/types";
 import type { FocusTarget, VoiceState } from "./conversation-text";
-import { proposalFocus } from "./conversation-text";
+import { proposalFocus, shown } from "./conversation-text";
 import type { MicPermission } from "./microphone-permission";
-import type { AgentRowState } from "./review";
+import { fieldAnchor, type AgentCellMark, type AgentRowState } from "./review";
 
 /**
  * What the table shows of the voice assistant's work (D-090), derived only from the conversation's real state. There is
@@ -17,18 +17,31 @@ import type { AgentRowState } from "./review";
 export type VoiceTask = "update" | "move" | "remove" | "add" | "undo" | "filter";
 export type VoiceStage = "idle" | "listening" | "hearing" | "understanding" | "confirm" | "applying" | "done" | "filter";
 
+/** One cell the server named as changing (D-093), by the id it already has on the page. */
+export interface VoiceCell {
+  id: string;
+  /** The value before and after, in the server's words. Absent where nothing about the cell's own value changes. */
+  transition?: { before: string; after: string };
+  /** The retailer a line leaves: marked until the move is saved. */
+  leaving?: boolean;
+}
+
 export interface VoiceScene {
   stage: VoiceStage;
   task: VoiceTask | null;
+  /** The line itself, when the whole line is the target (a removal). */
   rowId: string | null;
-  field: string | null;
+  /** The exact cells being changed. */
+  cells: VoiceCell[];
   /** The retailer a line is being moved to. */
   toGroupId: string | null;
   /** The lines a filter found. */
   rowIds: string[];
+  /** The tables were blurred while the command was understood (D-079), so they sharpen when it is saved. */
+  blurred: boolean;
 }
 
-export const IDLE_SCENE: VoiceScene = { stage: "idle", task: null, rowId: null, field: null, toGroupId: null, rowIds: [] };
+export const IDLE_SCENE: VoiceScene = { stage: "idle", task: null, rowId: null, cells: [], toGroupId: null, rowIds: [], blurred: false };
 
 const WORKING: Record<VoiceTask, string> = { update: "Updating...", move: "Moving...", remove: "Removing...", add: "Adding...", undo: "Undoing...", filter: "Checking..." };
 
@@ -63,7 +76,7 @@ export function voiceLabel(input: { phase: VoiceState; task: VoiceTask | null; v
     case "asking":
       return "I need a little more information";
     case "applying":
-      return task ? WORKING[task] : "Updating...";
+      return task ? WORKING[task] : "Cancelling...";
     case "done":
       return task === "undo" ? "Change undone" : "Done";
     case "info":
@@ -99,8 +112,38 @@ const destination = (proposal: Proposal): string | null => {
   return op?.op === "move_row" ? (op.toGroupId ?? null) : null;
 };
 
-export function voiceScene(input: { phase: VoiceState; proposal: Proposal | null; review: ReviewState | null; found: FocusTarget[] | null }): VoiceScene {
-  const { phase, proposal, review, found } = input;
+const NO_VALUE = "—";
+const cellOf = (owner: string, field: string, extra?: Omit<VoiceCell, "id">): VoiceCell => ({ id: fieldAnchor(owner, field), ...extra });
+
+/**
+ * The cells a proposal changes, read only from what the server returned (`preview.changes`): the same stable ids and field
+ * keys it resolved and validated. A line appearing or moving has no value of its own to change, so its marks carry none.
+ */
+export function changedCells(proposal: Proposal): VoiceCell[] {
+  const task = taskOf(proposal);
+  return proposal.preview.changes.flatMap(({ target, before, after, moved }) => {
+    if (target.field) return [cellOf(target.id, target.field, { transition: { before: shown(before) ?? NO_VALUE, after: shown(after) ?? NO_VALUE } })];
+    switch (task) {
+      case "move":
+        return [
+          cellOf(target.id, "productName"),
+          ...(moved?.fromGroupId ? [cellOf(moved.fromGroupId, "retailerName", { leaving: true })] : []),
+          ...(moved?.toGroupId ? [cellOf(moved.toGroupId, "retailerName")] : []),
+        ];
+      case "add":
+        return (["productName", "quantity", "unit"] as const).map((field) => cellOf(target.id, field));
+      case "undo": // a deleted line put back
+        return [cellOf(target.id, "productName")];
+      default: // a removal: the line itself is the target
+        return [];
+    }
+  });
+}
+
+export function voiceScene(input: { phase: VoiceState; proposal: Proposal | null; review: ReviewState | null; found: FocusTarget[] | null; direct?: boolean; failed?: boolean }): VoiceScene {
+  const { phase, proposal, review, found, direct = false, failed = false } = input;
+  // A save that failed leaves the card open to try again. The table goes back to the original value, without the animation.
+  if (phase === "confirming" && failed) return IDLE_SCENE;
   if (phase === "listening") return { ...IDLE_SCENE, stage: "listening" };
   if (phase === "transcribing") return { ...IDLE_SCENE, stage: "hearing" };
   if (phase === "thinking") return { ...IDLE_SCENE, stage: "understanding" };
@@ -108,7 +151,7 @@ export function voiceScene(input: { phase: VoiceState; proposal: Proposal | null
   if (proposal && (phase === "confirming" || phase === "applying" || phase === "done")) {
     const focus = proposalFocus(proposal, review);
     const stage = phase === "confirming" ? "confirm" : phase;
-    return { ...IDLE_SCENE, stage, task: taskOf(proposal), rowId: focus.rowId ?? null, field: focus.field ?? null, toGroupId: destination(proposal) };
+    return { ...IDLE_SCENE, stage, task: taskOf(proposal), rowId: focus.rowId ?? null, cells: changedCells(proposal), toGroupId: destination(proposal), blurred: stage === "done" && direct };
   }
   return IDLE_SCENE;
 }
@@ -122,13 +165,9 @@ export function agentRowsFor(scene: VoiceScene, review: ReviewState): ReadonlyMa
       return all("pending");
     case "confirm":
     case "applying":
-      if (!scene.rowId) return new Map();
-      return new Map([[scene.rowId, scene.task === "remove" ? "removing" : scene.task === "move" ? "moving" : "current"]]);
-    case "done": {
-      const rows = all("done");
-      if (scene.rowId && rows.has(scene.rowId)) rows.set(scene.rowId, scene.task === "undo" ? "reverted" : "revealed");
-      return rows;
-    }
+      return scene.task === "remove" && scene.rowId ? new Map([[scene.rowId, "removing"]]) : new Map();
+    case "done":
+      return scene.blurred ? all("done") : new Map();
     case "filter": {
       const rows = all("dim");
       for (const id of scene.rowIds) if (rows.has(id)) rows.set(id, "found");
@@ -137,4 +176,11 @@ export function agentRowsFor(scene: VoiceScene, review: ReviewState): ReadonlyMa
     default:
       return new Map();
   }
+}
+
+/** Each changed cell's state (D-093). `saved` and `reverted` exist only in the `done` stage, after the server has answered. */
+export function agentCellsFor(scene: VoiceScene): ReadonlyMap<string, AgentCellMark> {
+  const state = scene.stage === "confirm" ? "proposed" : scene.stage === "applying" ? "working" : scene.stage === "done" ? (scene.task === "undo" ? "reverted" : "saved") : null;
+  if (!state) return new Map();
+  return new Map(scene.cells.filter((c) => !(state === "saved" && c.leaving)).map((c) => [c.id, { state, transition: c.transition }]));
 }

@@ -704,6 +704,8 @@ export function ConversationPanel({
 
 
   async function onDecide(proposal: Proposal, confirm: boolean, confirmedValue?: string) {
+    // Declining is not the change running: nothing on the table may say it is.
+    if (!confirm) setCurrent(null);
     setPhase("applying");
     const before = reviewRef.current; // names a removed or moved line after the change
     try {
@@ -726,6 +728,7 @@ export function ConversationPanel({
     } catch (e) {
       const err = e as ApiError;
       tell(errorReply(err));
+      if (!confirm) setCurrent(proposal);
       if (RELOAD_CODES.has(err.code)) {
         setWaiting(null);
         onFocus(null);
@@ -812,7 +815,7 @@ export function ConversationPanel({
   const crumbs = current && (decisionOpen || phase === "applying" || phase === "done") ? focusLabel(current, currentReview.current ?? review, lang) : [];
   // The tables follow this state and nothing else (D-090).
   const found = phase === "info" && reply?.items?.some((i) => i.target?.rowId) ? reply.items.flatMap((i) => (i.target ? [i.target] : [])) : null;
-  const scene = voiceScene({ phase, proposal: current, review: currentReview.current ?? review, found });
+  const scene = voiceScene({ phase, proposal: current, review: currentReview.current ?? review, found, direct, failed: reply?.tone === "error" });
   const sceneKey = JSON.stringify(scene);
   useEffect(() => {
     onScene?.(scene);
