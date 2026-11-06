@@ -36,7 +36,7 @@ let extract: ReturnType<typeof vi.fn>;
 
 function install(demo = false, demoPerDay = 20) {
   extract = vi.fn(async () => structuredClone(SLIP));
-  const service = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor: { provider: "gemini", model: "spy", demo: false, extract: extract as Extractor["extract"] }, demoLimits: { readingsPerDay: demoPerDay, voicePerDay: 60, readingsPerMinute: 100 }, readingLimits: { ...DEFAULT_READING_LIMITS, demoPass: { ...DEFAULT_READING_LIMITS.demoPass, difficulty: 6 }, demoVisitor: { perDay: 100, perMinute: 100 }, demoNetwork: { perDay: 100, perMinute: 100 }, global: { perDay: 100, perMinute: 100, concurrent: 100 } } });
+  const service = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor: { provider: "gemini", model: "spy", demo: false, extract: extract as Extractor["extract"] }, demoLimits: { readingsPerDay: demoPerDay, readingsPerMinute: 100 }, readingLimits: { ...DEFAULT_READING_LIMITS, demoPass: { ...DEFAULT_READING_LIMITS.demoPass, difficulty: 6 }, demoVisitor: { perDay: 100, perMinute: 100 }, demoNetwork: { perDay: 100, perMinute: 100 }, global: { perDay: 100, perMinute: 100, concurrent: 100 } } });
   if (demo) {
     const real = service.forActor.bind(service);
     service.forActor = (a: Actor) => real({ ...a, demoWorkspace: true, clientKey: "pass:test", networkKey: "network:test" });

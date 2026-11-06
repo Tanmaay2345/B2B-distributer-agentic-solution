@@ -58,7 +58,7 @@ describe.skipIf(!hasPostgres)("paid reading quota on PostgreSQL (D-084)", () => 
       extra.push(own);
       r = own;
     }
-    return new BatchService({ storage, repo: r, extractor: provider(), now: () => clock, readingLimits: l, demoLimits: { readingsPerDay: l.demo.perDay, voicePerDay: 60, readingsPerMinute: l.demo.perMinute }, orgLimits: { readingsPerDay: l.organisation.perDay, voicePerDay: 500 } });
+    return new BatchService({ storage, repo: r, extractor: provider(), now: () => clock, readingLimits: l, demoLimits: { readingsPerDay: l.demo.perDay, readingsPerMinute: l.demo.perMinute }, orgLimits: { readingsPerDay: l.organisation.perDay, voicePerDay: 500 } });
   };
   /** A demo visitor: a browser's pass, on a network (its own, unless they share one). */
   const visitor = (pass: string, network = `net-${pass}`): Actor => ({ userId: demoUser, orgId: demoOrg, demoWorkspace: true, clientKey: `pass:${pass}`, networkKey: `network:${network}` });
@@ -384,7 +384,7 @@ describe.skipIf(!hasPostgres)("paid reading quota on PostgreSQL (D-084)", () => 
     const withExtractor = (l: ReadingLimitsConfig, extractor: Extractor) => {
       const own = PostgresRepository.connect(db.url);
       extra.push(own);
-      return new BatchService({ storage, repo: own, extractor, now: () => clock, readingLimits: l, demoLimits: { readingsPerDay: l.demo.perDay, voicePerDay: 60, readingsPerMinute: l.demo.perMinute }, orgLimits: { readingsPerDay: l.organisation.perDay, voicePerDay: 500 } });
+      return new BatchService({ storage, repo: own, extractor, now: () => clock, readingLimits: l, demoLimits: { readingsPerDay: l.demo.perDay, readingsPerMinute: l.demo.perMinute }, orgLimits: { readingsPerDay: l.organisation.perDay, voicePerDay: 500 } });
     };
     const calls = async () => (await db.sql`select count(*)::int as n from reading_provider_calls`)[0].n as number;
 

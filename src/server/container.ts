@@ -213,7 +213,7 @@ export function voiceLimits(env: NodeJS.ProcessEnv = process.env): VoiceLimitsCo
     global: { perDay: n(`${prefix}_GLOBAL_PER_DAY`, d.global.perDay), perMinute: n(`${prefix}_GLOBAL_PER_MINUTE`, d.global.perMinute), concurrent: n(`${prefix}_GLOBAL_CONCURRENT`, d.global.concurrent) },
     organisation: { perDay: n(`${prefix}_ORG_PER_DAY`, d.organisation.perDay), perMinute: n(`${prefix}_ORG_PER_MINUTE`, d.organisation.perMinute), concurrent: n(`${prefix}_ORG_CONCURRENT`, d.organisation.concurrent) },
     user: { perDay: n(`${prefix}_USER_PER_DAY`, d.user.perDay), perMinute: n(`${prefix}_USER_PER_MINUTE`, d.user.perMinute) },
-    demo: { perDay: n(`${prefix}_DEMO_PER_DAY`, d.demo.perDay), perMinute: n(`${prefix}_DEMO_PER_MINUTE`, d.demo.perMinute), concurrent: n(`${prefix}_DEMO_CONCURRENT`, d.demo.concurrent) },
+    demo: { perMinute: n(`${prefix}_DEMO_PER_MINUTE`, d.demo.perMinute), concurrent: n(`${prefix}_DEMO_CONCURRENT`, d.demo.concurrent) },
     demoVisitor: { perDay: n(`${prefix}_DEMO_VISITOR_PER_DAY`, d.demoVisitor.perDay), perMinute: n(`${prefix}_DEMO_VISITOR_PER_MINUTE`, d.demoVisitor.perMinute) },
     demoNetwork: { perDay: n(`${prefix}_DEMO_NETWORK_PER_DAY`, d.demoNetwork.perDay), perMinute: n(`${prefix}_DEMO_NETWORK_PER_MINUTE`, d.demoNetwork.perMinute) },
   });
@@ -233,7 +233,6 @@ export function demoLimits(env: NodeJS.ProcessEnv = process.env) {
   };
   return {
     readingsPerDay: n("DEMO_READINGS_PER_DAY", DEFAULT_DEMO_LIMITS.readingsPerDay),
-    voicePerDay: n("DEMO_VOICE_PER_DAY", DEFAULT_DEMO_LIMITS.voicePerDay),
     readingsPerMinute: n("DEMO_READINGS_PER_MINUTE", DEFAULT_DEMO_LIMITS.readingsPerMinute),
   };
 }
