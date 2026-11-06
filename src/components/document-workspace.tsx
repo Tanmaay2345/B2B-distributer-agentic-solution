@@ -13,7 +13,10 @@ import { StatusStepper } from "@/components/status";
 import { feedbackCells, type FeedbackCell, type FeedbackCells } from "@/components/row-feedback";
 import { RELOAD_CODES } from "@/components/workflow";
 import { navigationHref } from "@/components/workspace-command";
-import { AgentApplying, AgentReading } from "@/components/agent-table";
+import { placedRetailers } from "@/domain/integration";
+import { AgentApplying, AgentReading, AgentTitle } from "@/components/agent-table";
+import { VoiceStage } from "@/components/voice-stage";
+import { IDLE_SCENE, type VoiceScene } from "@/components/voice-scene";
 import { IntegrationResult, PlacementQuestionCard, UnderstoodCard, useIntegrationFlow } from "@/components/integration-flow";
 import { nextQuestion, type PlacementChoice } from "@/domain/integration";
 import type { Proposal, Transcription } from "@/domain/actions";
@@ -33,11 +36,11 @@ const POLL_STATUSES = new Set(["extracting"]);
 /**
  * One document's retailer-wise tables with editing, typed and spoken commands, confirmation, undo and activity (D-074).
  * Shown by Retailers for the latest document, and at /retailers/documents/:id for any document opened from Documents.
- * `mode="conversation"` (D-075, /assistant/documents/:id) puts the conversational assistant beside the same tables;
+ * `mode="conversation"` (D-075, /assistant/documents/:id) puts the voice assistant over the same tables (D-090);
  * every other part — proposals, confirmation, approval, undo, activity — is the same code.
  * `integrating` (D-083, right after an upload) shows the document being understood and organised into these tables.
  */
-export function DocumentWorkspace({ id, mode = "review", autoListen = false, integrating = false, initial }: { id: string; mode?: "review" | "conversation"; autoListen?: boolean; integrating?: boolean; initial?: WorkspaceData }) {
+export function DocumentWorkspace({ id, mode = "review", integrating = false, initial }: { id: string; mode?: "review" | "conversation"; integrating?: boolean; initial?: WorkspaceData }) {
   const router = useRouter();
   const base = `/api/batches/${id}`;
   const [view, setView] = useState<BatchView | null>(initial?.view ?? null);
@@ -99,12 +102,15 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
     return r.ok ? { audio: await r.blob(), fallback: r.headers.get("X-Speech-Fallback") === "1" } : null;
   };
   const [attention, setAttention] = useState<FocusTarget[]>([]);
+  /** What the voice assistant is really doing, shown on the tables (D-090). */
+  const [scene, setScene] = useState<VoiceScene>(IDLE_SCENE);
   useEffect(() => {
     if (!focus) return;
     const anchor = focus.rowId ? fieldAnchor(focus.rowId, focus.field === "deliveryOrInstructions" ? undefined : focus.field) : focus.groupId ? fieldAnchor(focus.groupId, focus.field) : null;
     const el = (anchor ? document.getElementById(anchor) : null) ?? (focus.groupId ? document.getElementById(fieldAnchor(focus.groupId)) : null);
-    el?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }, [focus]);
+    // On the Voice Assistant the button and card are docked low, so the line goes to the top, where they cannot cover it.
+    el?.scrollIntoView?.({ block: mode === "conversation" ? "start" : "center", behavior: "smooth" });
+  }, [focus, mode]);
   // The "working on" marker stays while the sweep plays on the saved change, then clears.
   useEffect(() => {
     if (!applied) return;
@@ -523,63 +529,58 @@ export function DocumentWorkspace({ id, mode = "review", autoListen = false, int
       ) : reviewing && batch.review && proposed && mode === "conversation" ? (
         <>
           <div className="convo-top">
+            <AgentTitle retailers={placedRetailers(batch.review).map((r) => r.name).join(", ") || batch.document.originalName} />
             <p className="small">
-              <Link href={DOCUMENTS_HREF}>← All documents</Link> · <Link href={documentHref(id)}>Open in Retailers</Link>
-            </p>
-            <h1 className="page-title" style={{ margin: 0 }}>
-              {batch.document.originalName} <span className={`badge ${batch.status}`}>{STATUS_LABEL[batch.status]}</span>
+              <Link href={DOCUMENTS_HREF}>← All documents</Link> · <Link href={documentHref(id)}>Open in Retailers</Link> · {batch.document.originalName} <span className={`badge ${batch.status}`}>{STATUS_LABEL[batch.status]}</span>
               {batch.extraction?.demo && <span className="badge demo">DEMO DATA</span>}
-            </h1>
+            </p>
           </div>
-          <div className="convo-layout">
-            <section className="convo-tables" aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
-              <h2 id="review-h" tabIndex={-1} className="section-title">Retailer tables</h2>
-              <ReviewEditor
-                review={batch.review}
-                issues={issues}
-                disabled={busy}
-                run={runOp}
-                feedback={{ ...feedback, attention: attentionCells(attention, batch.review) }}
-                activeGroupId={focus?.groupId ?? null}
-                activeRowId={focus?.rowId ?? null}
-                attentionGroupIds={new Set(attention.filter((a) => !a.rowId && a.field === "retailerName" && a.groupId).map((a) => a.groupId!))}
-                workingText={WORKING_ON[convoLang]}
-                readOnly
-              />
-              <p className="small muted">
-                Changes here are made by voice and saved only after you confirm. To correct a value by hand, <Link href={documentHref(id)}>open it in Retailers</Link>.{" "}
-                <span className="tag manual">EDITED</span> = changed by you, <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
-              </p>
-              {demoNotice}
-            </section>
-            <aside className="convo-side">
-              <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} numberPad />
-              <ConversationPanel
-                review={batch.review}
-                issues={issues}
-                disabled={busy || voiceEnabled === null}
-                voiceEnabled={voiceEnabled !== false}
-                autoListen={autoListen}
-                transcribe={transcribe}
-                interpret={interpret}
-                command={voiceCommand}
-                decide={decideCommand}
-                resolveClarification={resolveClarification}
-                cancelClarification={cancelClarification}
-                onFocus={setFocus}
-                onAttention={setAttention}
-                onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
-                onPendingChange={setCommandPending}
-                onProposalChange={(p) => {
-                  setAssistantProposal(p);
-                  loadProposals();
-                }}
-                closedProposalIds={closedProposals.map((p) => p.id)}
-                speak={speechOutput === "browser" ? undefined : speakReply}
-                onLangChange={setConvoLang}
-              />
-            </aside>
-          </div>
+          <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} numberPad />
+          <section className="convo-tables" aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
+            <h2 id="review-h" tabIndex={-1} className="visually-hidden">Retailer tables</h2>
+            <VoiceStage
+              scene={scene}
+              review={batch.review}
+              issues={issues}
+              disabled={busy}
+              run={runOp}
+              feedback={{ pending: feedback.pending, applied: new Map(), appliedKey: 0, attention: attentionCells(attention, batch.review) }}
+              activeGroupId={focus?.groupId ?? null}
+              activeRowId={focus?.rowId ?? null}
+              attentionGroupIds={new Set(attention.filter((a) => !a.rowId && a.field === "retailerName" && a.groupId).map((a) => a.groupId!))}
+              workingText={WORKING_ON[convoLang]}
+              readOnly
+            />
+            <p className="small muted">
+              Changes here are made by voice and saved only after you confirm. To correct a value by hand, <Link href={documentHref(id)}>open it in Retailers</Link>.{" "}
+              <span className="tag manual">EDITED</span> = changed by you, <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
+            </p>
+            {demoNotice}
+          </section>
+          <ConversationPanel
+            review={batch.review}
+            issues={issues}
+            disabled={busy || voiceEnabled === null}
+            voiceEnabled={voiceEnabled !== false}
+            transcribe={transcribe}
+            interpret={interpret}
+            command={voiceCommand}
+            decide={decideCommand}
+            resolveClarification={resolveClarification}
+            cancelClarification={cancelClarification}
+            onScene={setScene}
+            onFocus={setFocus}
+            onAttention={setAttention}
+            onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
+            onPendingChange={setCommandPending}
+            onProposalChange={(p) => {
+              setAssistantProposal(p);
+              loadProposals();
+            }}
+            closedProposalIds={closedProposals.map((p) => p.id)}
+            speak={speechOutput === "browser" ? undefined : speakReply}
+            onLangChange={setConvoLang}
+          />
           {/* Approval stays a separate, explicit button; the assistant never approves (D-075). */}
           <AgentPanel
             proposed={proposed}

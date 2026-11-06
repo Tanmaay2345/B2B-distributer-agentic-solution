@@ -120,8 +120,8 @@ export function FieldCell({
 }
 
 /** `header` is Figma 442:2's wording as drawn (D-061); `spoken`, when set, is what screen readers announce instead. */
-/** A line while the agent applies a read document (D-088): waiting, being applied, or applied. */
-export type AgentRowState = "pending" | "current" | "done";
+/** A line while the agent works on it (D-088, D-090): the state names what is really happening to that line. */
+export type AgentRowState = "pending" | "current" | "done" | "removing" | "moving" | "revealed" | "reverted" | "found" | "dim";
 
 export const ROW_COLUMNS: { key: RowFieldKey; label: string; header: string; spoken?: string; required: boolean; num?: boolean }[] = [
   { key: "productName", label: "Product / item description", header: "Item name", required: true },
@@ -188,6 +188,7 @@ function RowsTable({
   readOnly = false,
   comparisons,
   agentRows,
+  agentField,
 }: {
   /** How each line compares with the retailer's earlier records (D-083). */
   comparisons?: Record<string, LineComparison>;
@@ -204,6 +205,7 @@ function RowsTable({
   activeRowId?: string | null;
   readOnly?: boolean;
   agentRows?: ReadonlyMap<string, AgentRowState>;
+  agentField?: string | null;
 }) {
   // A waiting proposal is the current state of its cells: its outline replaces an earlier sweep there.
   const fbClass = (rowId: string, cell: FeedbackCell) =>
@@ -238,6 +240,7 @@ function RowsTable({
               key={feedback?.applied.has(row.id) ? `${row.id}@${feedback.appliedKey}` : row.id}
               data-row-id={row.id} // which line the voice assistant's "this product" refers to
               data-agent={agentRows?.get(row.id)}
+              data-agent-field={agentRows?.has(row.id) ? (agentField ?? undefined) : undefined}
               className={activeRowId === row.id ? "working-row" : undefined}
             >
               {ROW_COLUMNS.map((c, ci) => {
@@ -313,6 +316,7 @@ export function ReviewEditor({
   activeRowId,
   readOnly = false,
   agentRows,
+  agentField,
 }: {
   review: ReviewState;
   issues: Issue[];
@@ -329,8 +333,10 @@ export function ReviewEditor({
   activeRowId?: string | null;
   /** Voice-first screen (D-078): the tables only show the data; changes are made by voice, with confirmation. */
   readOnly?: boolean;
-  /** The agent's progress over the saved lines (D-088). */
+  /** The agent's work over the lines (D-088, D-090). */
   agentRows?: ReadonlyMap<string, AgentRowState>;
+  /** The field of the line that is changing. */
+  agentField?: string | null;
 }) {
   if (readOnly) disabled = true;
   const unassigned = review.rows.filter((r) => r.groupId === null);
@@ -345,7 +351,7 @@ export function ReviewEditor({
             </span>
           </div>
           <div className="group-body">
-            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} agentRows={agentRows} />
+            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} agentRows={agentRows} agentField={agentField} />
           </div>
         </div>
       )}
@@ -366,6 +372,7 @@ export function ReviewEditor({
         return (
           <section
             key={g.id}
+            data-group-id={g.id}
             className={["group", activeGroupId === g.id ? "working" : "", attentionGroupIds?.has(g.id) ? "attention" : ""].filter(Boolean).join(" ")}
             aria-label={`Retailer ${gi + 1}`}
             id={fieldAnchor(g.id)}
@@ -412,6 +419,7 @@ export function ReviewEditor({
                 activeRowId={activeRowId}
                 readOnly={readOnly}
                 agentRows={agentRows}
+                agentField={agentField}
               />
               {!readOnly && (
                 <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_row", groupId: g.id })}>

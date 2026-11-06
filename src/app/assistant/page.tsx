@@ -11,8 +11,8 @@ import type { BatchSummary } from "@/components/status";
 import type { WorkspaceData } from "@/server/service";
 
 /**
- * Voice Assistant (D-062, D-078): a voice-first screen. It opens the newest document in review with the assistant beside
- * its retailer tables and starts listening (the browser asks for the microphone first). Everything goes through the same
+ * Voice Assistant (D-062, D-078, D-090): a voice-first screen. It opens the newest document in review on its retailer
+ * tables with the Listening button; recording starts when it is clicked. Everything goes through the same
  * server path as everywhere else: transcription (Gnani), the command interpreter, a proposal, the employee's
  * confirmation, the audited change. There is no text box; other documents open from Documents.
  */
@@ -75,7 +75,7 @@ export default function AssistantPage() {
           </>
         )}
       </p>
-      <DocumentWorkspace key={latest.id} id={latest.id} mode="conversation" autoListen initial={workspace?.view.batch.id === latest.id ? workspace : undefined} />
+      <DocumentWorkspace key={latest.id} id={latest.id} mode="conversation" initial={workspace?.view.batch.id === latest.id ? workspace : undefined} />
     </>
   );
 }

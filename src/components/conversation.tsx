@@ -12,7 +12,6 @@ import { newRequestId, type ApiError } from "./api";
 import { ProposalCard } from "./assistant";
 import {
   CONFIRM_FIRST,
-  EXAMPLES,
   BROWSER_VOICE_LANG,
   HTML_LANG,
   LANGUAGE_CHOICES,
@@ -23,12 +22,10 @@ import {
   phaseWordsIn,
   sayIn,
   screenLang,
-  startingText,
   confirmLabel,
   confirmQuestion,
   doneText,
   focusLabel,
-  greeting,
   itemText,
   proposalFocus,
   refusal,
@@ -37,19 +34,20 @@ import {
   type Lang,
   type VoiceState,
 } from "./conversation-text";
+import { ListeningButton } from "./listening-button";
 import { ENDPOINT_DEFAULTS, Endpointer, type EndpointConfig, type EndpointStatus } from "./endpointer";
 import { MAX_RECORDING_MS, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
+import { browserMicrophone, useMicrophonePermission, type MicrophoneAccess } from "./microphone-permission";
+import { voiceLabel, voiceScene, type VoiceScene } from "./voice-scene";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
 
 /**
- * The voice-first assistant beside the retailer tables (D-075, D-078). There is no text box and no chat log: the
- * employee taps the microphone (or it opens listening when the screen opens), speaks, and the screen shows one state at a
- * time — ready, listening (live waveform), processing, working/confirmation (the proposed change, with the retailer and
- * line marked in the tables), done or error with retry. It is a different face on the same path as the command box
- * (D-021): a recording transcribed on the server (Gnani) → the command interpreter → validated → audited. A complete,
- * clearly heard change of a value, an addition or an undo is applied at once and can be undone (D-079); a missing or
- * unclear part is asked about (one question; a doubtful number as choices); removing or moving a line is confirmed with
- * one tap. Nothing is ever typed, and it never approves orders.
+ * The voice assistant over the retailer tables (D-075, D-078, D-090). There is no text box and no chat log: the employee
+ * clicks Listening, speaks, and the state is shown on the tables themselves (`voiceScene`). This component is still the
+ * one state machine for the whole path (D-021): a recording transcribed on the server (Gnani) → the command interpreter
+ * → validated → audited. A complete, clearly heard change of a value, an addition or an undo is applied at once and can
+ * be undone (D-079); a missing or unclear part is asked about (one question; a doubtful number as choices); removing or
+ * moving a line is confirmed with one tap. Nothing is ever typed, and it never approves orders.
  * It answers in the language of the command (D-082): the server detects it and words the reply, which is shown and
  * read aloud in that language by the speech service (Gnani) or, when none is configured or it fails, by the browser's
  * own voice — and the screen says so. The toggle keeps Auto or fixes one language. Words the server does not give (the
@@ -86,7 +84,6 @@ type Waiting = Extract<ActionOutcome, { status: "proposal_created" }> | Extract<
 const errorText = (e: ApiError) => [e.message, recoveryHint(e.code)].filter(Boolean).join(" ");
 /** Failures worth sending the same recording or transcription again for; anything else asks the employee to speak again. */
 const TRANSIENT = new Set(["NETWORK", "SPEECH_FAILED", "RATE_LIMITED", "INTERNAL", "SERVICE_UNAVAILABLE"]);
-const WAVE_BARS = 28;
 /** The shared microphone messages offer typing instead, which this screen does not have. */
 const noTyping = (message: string) => message.replace(/,? or type the command instead/i, "").replace(/\s*Type the command instead\./i, "");
 const REPLY_KEY = "assistant-reply-language";
@@ -129,7 +126,8 @@ export function ConversationPanel({
   initialLang,
   onLangChange,
   voiceEnabled = true,
-  autoListen = false,
+  onScene,
+  microphone = browserMicrophone,
   endpoint,
 }: {
   review: ReviewState;
@@ -166,7 +164,10 @@ export function ConversationPanel({
   /** False when speech recognition is off on this installation: the microphone cannot be used. */
   voiceEnabled?: boolean;
   /** Start listening as soon as the screen opens (the browser asks for the microphone first). */
-  autoListen?: boolean;
+  /** The browser's microphone permission (D-092); replaceable in tests. */
+  microphone?: MicrophoneAccess;
+  /** What the tables should show of this state (D-090). */
+  onScene?: (scene: VoiceScene) => void;
   /** End-of-speech thresholds (D-080); the defaults keep natural pauses of 2–5 s open. */
   endpoint?: Partial<EndpointConfig>;
 }) {
@@ -184,8 +185,19 @@ export function ConversationPanel({
   /** Why the reply was not spoken in its language's voice, if it was not. */
   const [voiceNote, setVoiceNote] = useState<string | null>(null);
   /** The greeting describes the document as it was read; it follows the language toggle. */
-  const opening = useRef({ review, issues });
   const [phase, setPhase] = useState<VoiceState>("ready");
+  const mic = useMicrophonePermission(microphone);
+  const micProblem = useRef(false);
+  // Allowed in the browser's own settings after a refusal: the message has done its job.
+  useEffect(() => {
+    if (mic.state !== "granted" || !micProblem.current) return;
+    micProblem.current = false;
+    stopSpeaking();
+    setVoiceNote(null);
+    setReply(null);
+    setPhase("ready");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only a change of permission clears the message
+  }, [mic.state]);
   const [reply, setReply] = useState<Reply | null>(null);
   const [heard, setHeard] = useState<string | null>(null);
   const [waiting, setWaitingState] = useState<Waiting | null>(null);
@@ -203,7 +215,6 @@ export function ConversationPanel({
   /** The document as it was when that change was proposed, so a removed or moved line can still be named. */
   const currentReview = useRef<ReviewState | null>(null);
   const [retry, setRetry] = useState<(() => void) | null>(null);
-  const [levels, setLevels] = useState<number[]>([]);
   const [seconds, setSeconds] = useState(0);
   const [speaking, setSpeaking] = useState(false);
   const [muted, setMuted] = useState(() => saved(MUTE_KEY) === "1");
@@ -354,13 +365,10 @@ export function ConversationPanel({
         setCurrent(o.proposal);
         setDirect(true);
         setLastApplied(o.proposal);
-        setReply({ text: server?.working ?? startingText(o.proposal, r, lang), tone: "working" });
-        setPhase("applying");
+        // The server has already saved it: there is nothing left to wait for, so nothing pretends to.
         if (doneTimer.current) clearTimeout(doneTimer.current);
-        doneTimer.current = setTimeout(() => {
-          tell({ text: server?.text ?? appliedText(o.proposal, r, lang), tone: "ok", language });
-          setPhase("done");
-        }, 700);
+        tell({ text: server?.text ?? appliedText(o.proposal, r, lang), tone: "ok", language });
+        setPhase("done");
         return;
       }
       case "ask": {
@@ -451,8 +459,11 @@ export function ConversationPanel({
     setPhase("error");
   }
 
+  /** Set before the first await: the microphone takes a moment to open, and a second click must not open another. */
+  const opening = useRef(false);
   async function startListening() {
-    if (recorder.current) return;
+    if (recorder.current || opening.current) return;
+    opening.current = true;
     stopSpeaking(); // the employee may speak over a reply
     if (doneTimer.current) clearTimeout(doneTimer.current);
     setAsked(null);
@@ -460,7 +471,6 @@ export function ConversationPanel({
     setHeard(null);
     setReply(null);
     setVoiceNote(null);
-    setLevels([]);
     setListen(null);
     setChecking(null);
     pieces.current = [];
@@ -472,7 +482,6 @@ export function ConversationPanel({
       recorder.current = await startRecording(
         () => void stopRef.current(),
         (level, atMs) => {
-          setLevels((l) => [...l.slice(1 - WAVE_BARS), level]);
           const st = ep.push(level, atMs);
           setListen(st);
           // A safeguard or the long pause (D-080) ends listening; a short quiet only sends the words so far to be
@@ -491,7 +500,33 @@ export function ConversationPanel({
       tell({ text: say_.micFailed(noTyping(startFailureMessage(e))), tone: "error", detail: say_.micHelp });
       setRetry(() => () => void startListening());
       setPhase("error");
+      void mic.refresh(); // it may have been taken away since the page opened
+    } finally {
+      opening.current = false;
     }
+  }
+
+  /** Says why the microphone cannot be used; cleared by itself when the browser allows it. */
+  function micRefused(text: string, detail?: string) {
+    micProblem.current = true;
+    tell({ text, tone: "error", detail: detail ?? null });
+    setRetry(null);
+    setPhase("error");
+  }
+
+  /** The button before permission (D-092): the browser's own prompt, and no recording, whatever the answer. */
+  async function askForMicrophone() {
+    if (mic.state === "denied") return micRefused(say_.micRequired, say_.micHelp); // the browser would refuse without asking
+    micProblem.current = false;
+    const error = await mic.request();
+    if (!error) {
+      setReply(null);
+      setPhase("ready");
+      return;
+    }
+    const name = (error as { name?: string }).name;
+    if (name === "NotAllowedError" || name === "SecurityError") micRefused(say_.micRequired, say_.micHelp);
+    else micRefused(say_.micFailed(noTyping(startFailureMessage(error))));
   }
 
   function discard() {
@@ -501,7 +536,6 @@ export function ConversationPanel({
     pieces.current = [];
     listenGen.current++;
     setChecking(null);
-    setLevels([]);
     setPhase("ready");
     tell({ text: say_.discarded });
   }
@@ -568,7 +602,6 @@ export function ConversationPanel({
     pieces.current = [];
     listenGen.current++;
     setChecking(null);
-    setLevels([]);
     setListen(null);
   }
 
@@ -583,7 +616,6 @@ export function ConversationPanel({
     recorder.current = null;
     const ep = endpointer.current;
     endpointer.current = null;
-    setLevels([]);
     setListen(null);
     setChecking(null);
     setPhase("transcribing");
@@ -756,16 +788,6 @@ export function ConversationPanel({
 
   // Opening the Voice Assistant starts listening (the browser asks for the microphone first). After a fresh page load
   // the browser allows recording only after a tap, so the screen then waits on the microphone button.
-  const autoStarted = useRef(false);
-  useEffect(() => {
-    if (!autoListen || autoStarted.current || disabled || !voiceEnabled) return;
-    autoStarted.current = true;
-    const activation = (navigator as Navigator & { userActivation?: { hasBeenActive: boolean } }).userActivation;
-    if (activation && !activation.hasBeenActive) return;
-    void startListening();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoListen, disabled, voiceEnabled]);
-
   const words = phaseWordsIn(replyLang);
   const listening = phase === "listening";
   const processing = phase === "transcribing" || phase === "thinking" || phase === "applying";
@@ -787,19 +809,26 @@ export function ConversationPanel({
   const title = !voiceEnabled ? words.notice : speaking && !listening && !processing ? words.speaking : (listenWords ?? words[phase]);
   const sendsIn = paused && listen?.endsInMs != null && listen.endsInMs <= 3500 ? Math.ceil(listen.endsInMs / 1000) : null;
   const canSpeak = Boolean(speak) || browserVoice;
-  const level = levels.length ? levels[levels.length - 1] : 0;
   const crumbs = current && (decisionOpen || phase === "applying" || phase === "done") ? focusLabel(current, currentReview.current ?? review, lang) : [];
-  const step = (label: string, state: "done" | "active" | "todo") => (
-    <li className={`vf-step ${state}`}>
-      <span className="vf-step-mark" aria-hidden="true">{state === "done" ? "✓" : ""}</span>
-      {label}
-      <span className="visually-hidden">{state === "done" ? " ✓" : state === "active" ? " …" : ""}</span>
-    </li>
-  );
+  // The tables follow this state and nothing else (D-090).
+  const found = phase === "info" && reply?.items?.some((i) => i.target?.rowId) ? reply.items.flatMap((i) => (i.target ? [i.target] : [])) : null;
+  const scene = voiceScene({ phase, proposal: current, review: currentReview.current ?? review, found });
+  const sceneKey = JSON.stringify(scene);
+  useEffect(() => {
+    onScene?.(scene);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the scene's content is the dependency
+  }, [sceneKey]);
+
+  const label = voiceLabel({ phase, task: scene.task, voiceEnabled, replyTone: reply?.tone, microphone: mic.state });
+  const micAllowed = mic.state === "granted";
+  // Waiting for speech it sits over the tables, as designed. While the agent works it docks by the card, because the line
+  // it is working on is scrolled to the middle of the screen.
+  const centred = phase === "ready" || phase === "listening";
+  const hasCard = !voiceEnabled || phase !== "ready" || Boolean(reply) || speaking || Boolean(voiceNote);
   return (
     <section className={`vf vf-${phase}${speaking ? " is-speaking" : ""}`} aria-labelledby="voice-h" lang={HTML_LANG[replyLang]}>
-      <header className="vf-head">
-        <h2 id="voice-h">Voice Assistant</h2>
+      <h2 id="voice-h" className="visually-hidden">Voice Assistant</h2>
+      <div className="vf-tools">
         <span className="vf-lang" role="group" aria-label="Language">
           {LANGUAGE_CHOICES.map(([value, label]) => (
             <button key={value} type="button" className={`chip${choice === value ? " on" : ""}`} aria-pressed={choice === value} onClick={() => setChoice(value)}>{label}</button>
@@ -821,183 +850,148 @@ export function ConversationPanel({
             {muted ? "🔇" : "🔊"}
           </button>
         )}
-      </header>
-
-      <p className="vf-title" role="status" aria-live="polite">
-        {title}
-        {listening && <span className="vf-time"> {seconds}s / {MAX_RECORDING_MS / 1000}s</span>}
-        {listening && (
-          <span className="vf-listen-note" aria-live="polite">
-            {checkingNow ? "" : checking === "go_on" && listen?.state !== "speaking" ? say_.goOn : paused ? (sendsIn !== null ? say_.sendingIn(sendsIn) : say_.takeYourTime) : listen?.heardSpeech ? "" : say_.speakNow}
-          </span>
-        )}
-      </p>
-
-      <div className="vf-stage">
-        <div className="vf-orb-wrap">
-          <span className="vf-halo" aria-hidden="true" style={listening ? { transform: `scale(${1 + Math.min(level * 9, 0.9)})` } : undefined} />
-          <button
-            type="button"
-            className="vf-orb"
-            disabled={listening ? false : !micUsable}
-            aria-label={listening ? say_.stop : say_.speak}
-            onClick={() => void (listening ? stopListening() : startListening())}
-          >
-            {phase === "done" ? (
-              <svg className="vf-check" viewBox="0 0 52 52" aria-hidden="true"><path d="M14 27 l8 8 l16 -18" /></svg>
-            ) : processing || checkingNow ? (
-              <span className="vf-spinner" aria-hidden="true" />
-            ) : (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src="/figma/micro.png" alt="" width={36} height={36} />
-            )}
-          </button>
-        </div>
-        {listening && (
-          <div className={`vf-wave${paused ? " paused" : ""}`} aria-hidden="true">
-            {Array.from({ length: WAVE_BARS }, (_, i) => {
-              const v = levels[levels.length - WAVE_BARS + i] ?? 0;
-              return <i key={i} style={{ height: `${Math.max(4, Math.min(48, v * 600))}px` }} />;
-            })}
-          </div>
-        )}
-        <div className="vf-controls">
-          {listening && (
-            <>
-              <button type="button" className="btn primary" onClick={() => void stopListening()}>{say_.stop}</button>
-              <button type="button" className="btn" onClick={discard}>{say_.discard}</button>
-            </>
-          )}
-          {speaking && !listening && <button type="button" className="btn" onClick={stopSpeaking}>{say_.stopSpeaking}</button>}
-          {phase === "error" && retry && (
-            <button type="button" className="btn primary" disabled={disabled} onClick={() => retry()}>{say_.retry}</button>
-          )}
-          {lastApplied && command && !listening && !processing && !decisionOpen && phase !== "asking" && (
-            <button type="button" className="btn" disabled={disabled} onClick={() => void sendCommand("undo")}>{say_.undo}</button>
-          )}
-          {!listening && micUsable && phase !== "error" && <span className="small muted">{say_.tapToSpeak}</span>}
-        </div>
       </div>
 
-      {!voiceEnabled && <p className="vf-reply warn">{say_.voiceOff}</p>}
+      {/* Without a card the state is still announced. */}
+      {!hasCard && <p className="visually-hidden vf-title" role="status" aria-live="polite">{title}</p>}
 
-      {heard && (
-        <p className="vf-heard">
-          <span className="vf-heard-label">{say_.youSaid}:</span> “{heard}”
-        </p>
-      )}
+      <div className={`vf-dock${centred ? " centred" : ""}`}>
+        <ListeningButton
+          label={label}
+          recording={listening}
+          held={Boolean(paused)}
+          disabled={listening ? false : !micUsable || mic.state === "checking"}
+          unavailable={!voiceEnabled}
+          actionLabel={!micAllowed ? "" : listening ? say_.stop : say_.speak}
+          onClick={() => void (listening ? stopListening() : micAllowed ? startListening() : askForMicrophone())}
+        />
+        {hasCard && (
+        <div className="vf-card">
+          <p className="vf-title" role="status" aria-live="polite">
+            {title}
+            {listening && <span className="vf-time"> {seconds}s / {MAX_RECORDING_MS / 1000}s</span>}
+            {listening && (
+              <span className="vf-listen-note" aria-live="polite">
+                {checkingNow ? "" : checking === "go_on" && listen?.state !== "speaking" ? say_.goOn : paused ? (sendsIn !== null ? say_.sendingIn(sendsIn) : say_.takeYourTime) : listen?.heardSpeech ? "" : say_.speakNow}
+              </span>
+            )}
+          </p>
 
-      {crumbs.length > 0 && (
-        <p className="vf-crumbs" aria-label="Working on">
-          {crumbs.map((c, i) => (
-            <span key={i}>{c}</span>
-          ))}
-        </p>
-      )}
+          <div className="vf-controls">
+            {listening && (
+              <>
+                <button type="button" className="btn primary" onClick={() => void stopListening()}>{say_.stop}</button>
+                <button type="button" className="btn" onClick={discard}>{say_.discard}</button>
+              </>
+            )}
+            {speaking && !listening && <button type="button" className="btn" onClick={stopSpeaking}>{say_.stopSpeaking}</button>}
+            {phase === "error" && retry && (
+              <button type="button" className="btn primary" disabled={disabled} onClick={() => retry()}>{say_.retry}</button>
+            )}
+            {lastApplied && command && !listening && !processing && !decisionOpen && phase !== "asking" && (
+              <button type="button" className="btn" disabled={disabled} onClick={() => void sendCommand("undo")}>{say_.undo}</button>
+            )}
+          </div>
 
-      {current && (decisionOpen || phase === "applying" || phase === "done") && waiting?.status !== "clarification_required" && (
-        <ol className="vf-steps" aria-label="Progress">
-          {current.via === "voice" && step(say_.steps.heard, "done")}
-          {step(say_.steps.understood, "done")}
-          {step(say_.steps.found, "done")}
-          {!direct && step(say_.steps.confirm, phase === "confirming" ? "active" : "done")}
-          {step(say_.steps.saved, phase === "done" ? "done" : phase === "applying" ? "active" : "todo")}
-        </ol>
-      )}
+          {!voiceEnabled && <p className="vf-reply warn">{say_.voiceOff}</p>}
 
-      {reply && !(waiting?.status === "proposal_created" && waiting.reply) && (
-        <div className={`vf-reply${reply.tone ? ` ${reply.tone}` : ""}`}>
-          <p>{reply.text}</p>
-          {reply.detail && <p className="vf-detail" lang="en">{reply.detail}</p>}
-          {reply.items && reply.items.length > 0 && (
-            <ul className="vf-items">
-              {reply.items.map((it, i) => (
-                <li key={i}>
-                  {it.target ? (
-                    <button type="button" className="btn link" onClick={() => onFocus(it.target!)}>{it.message}</button>
-                  ) : (
-                    it.message
-                  )}
-                </li>
-              ))}
-            </ul>
+          {heard && (
+            <p className="vf-heard">
+              <span className="vf-heard-label">{say_.youSaid}:</span> “{heard}”
+            </p>
           )}
-          {reply.table?.map((t, i) => (
-            <table key={i} className="grid answer-table" aria-label={t.retailer}>
-              <caption>{t.retailer}</caption>
-              <tbody>
-                {t.lines.map((l, j) => (
-                  <tr key={j}>
-                    <td>{l.product}</td>
-                    <td className="num">{l.quantity}</td>
-                    <td>{l.unit}</td>
-                  </tr>
+
+          {crumbs.length > 0 && (
+            <p className="vf-crumbs" aria-label="Working on">
+              {crumbs.map((c, i) => (
+                <span key={i}>{c}</span>
+              ))}
+            </p>
+          )}
+
+          {reply && !(waiting?.status === "proposal_created" && waiting.reply) && (
+            <div className={`vf-reply${reply.tone ? ` ${reply.tone}` : ""}`}>
+              <p>{reply.text}</p>
+              {reply.detail && <p className="vf-detail" lang="en">{reply.detail}</p>}
+              {reply.items && reply.items.length > 0 && (
+                <ul className="vf-items">
+                  {reply.items.map((it, i) => (
+                    <li key={i}>
+                      {it.target ? (
+                        <button type="button" className="btn link" onClick={() => onFocus(it.target!)}>{it.message}</button>
+                      ) : (
+                        it.message
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {reply.table?.map((t, i) => (
+                <table key={i} className="grid answer-table" aria-label={t.retailer}>
+                  <caption>{t.retailer}</caption>
+                  <tbody>
+                    {t.lines.map((l, j) => (
+                      <tr key={j}>
+                        <td>{l.product}</td>
+                        <td className="num">{l.quantity}</td>
+                        <td>{l.unit}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ))}
+            </div>
+          )}
+
+          {voiceNote && <p className="small muted vf-voice-note">{voiceNote}</p>}
+
+          {waiting?.status === "proposal_created" && (
+            <div className="vf-confirm">
+              <ProposalCard
+                key={waiting.proposal.id}
+                proposal={waiting.proposal}
+                busy={phase === "applying" || disabled}
+                label={`Confirm: ${waiting.proposal.preview.summary}`}
+                showTranscript={false}
+                lang={lang}
+                question={waiting.reply?.text ?? confirmQuestion(waiting.proposal, review, lang)}
+                confirmText={confirmLabel(waiting.proposal, lang)}
+                numberPad
+                onDecide={(c, v) => void onDecide(waiting.proposal, c, v)}
+              />
+            </div>
+          )}
+          {waiting?.status === "clarification_required" && waiting.clarificationId && (
+            <div className="vf-confirm">
+              <div className="actions" role="group" aria-label="Choose one">
+                {waiting.candidates.map((c) => (
+                  <button key={c.id} className="btn" disabled={disabled} onClick={() => void choose(waiting.clarificationId!, c.id)}>
+                    {c.label}
+                  </button>
                 ))}
-              </tbody>
-            </table>
-          ))}
+                <button className="btn link" disabled={disabled} onClick={() => void cancelQuestion(waiting.clarificationId!)}>
+                  {say_.noneOfThese}
+                </button>
+              </div>
+              <p className="small muted">{say_.chooseHint}</p>
+            </div>
+          )}
+          {phase === "asking" && asked?.options && asked.options.length > 0 && (
+            <div className="vf-confirm">
+              <div className="actions vf-numbers" role="group" aria-label="Choose the number">
+                {asked.options.map((v) => (
+                  <button key={v} type="button" className="btn key" disabled={disabled || !command} onClick={() => void sendCommand(v, { carry: asked.carry, chosenValue: v })}>
+                    {v}
+                  </button>
+                ))}
+              </div>
+              <p className="small muted">{say_.orSay}</p>
+            </div>
+          )}
+          {decisionOpen && <p className="small muted">{say_.confirmFirst}</p>}
         </div>
-      )}
-
-      {voiceNote && <p className="small muted vf-voice-note">{voiceNote}</p>}
-
-      {!reply && phase === "ready" && voiceEnabled && (
-        <div className="vf-intro">
-          <p>{greeting(opening.current.review, opening.current.issues, lang)}</p>
-          <p className="small muted">{say_.sayLike}</p>
-          <ul className="vf-examples">
-            {EXAMPLES[lang].map((s) => (
-              <li key={s}>“{s}”</li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {waiting?.status === "proposal_created" && (
-        <div className="vf-confirm">
-          <ProposalCard
-            key={waiting.proposal.id}
-            proposal={waiting.proposal}
-            busy={phase === "applying" || disabled}
-            label={`Confirm: ${waiting.proposal.preview.summary}`}
-            showTranscript={false}
-            lang={lang}
-            question={waiting.reply?.text ?? confirmQuestion(waiting.proposal, review, lang)}
-            confirmText={confirmLabel(waiting.proposal, lang)}
-            numberPad
-            onDecide={(c, v) => void onDecide(waiting.proposal, c, v)}
-          />
-        </div>
-      )}
-      {waiting?.status === "clarification_required" && waiting.clarificationId && (
-        <div className="vf-confirm">
-          <div className="actions" role="group" aria-label="Choose one">
-            {waiting.candidates.map((c) => (
-              <button key={c.id} className="btn" disabled={disabled} onClick={() => void choose(waiting.clarificationId!, c.id)}>
-                {c.label}
-              </button>
-            ))}
-            <button className="btn link" disabled={disabled} onClick={() => void cancelQuestion(waiting.clarificationId!)}>
-              {say_.noneOfThese}
-            </button>
-          </div>
-          <p className="small muted">{say_.chooseHint}</p>
-        </div>
-      )}
-      {phase === "asking" && asked?.options && asked.options.length > 0 && (
-        <div className="vf-confirm">
-          <div className="actions vf-numbers" role="group" aria-label="Choose the number">
-            {asked.options.map((v) => (
-              <button key={v} type="button" className="btn key" disabled={disabled || !command} onClick={() => void sendCommand(v, { carry: asked.carry, chosenValue: v })}>
-                {v}
-              </button>
-            ))}
-          </div>
-          <p className="small muted">{say_.orSay}</p>
-        </div>
-      )}
-      {decisionOpen && <p className="small muted">{say_.confirmFirst}</p>}
-      <p className="small muted vf-hint">{say_.hint}</p>
+        )}
+      </div>
     </section>
   );
 }

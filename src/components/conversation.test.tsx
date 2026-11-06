@@ -7,6 +7,8 @@ import type { ActionOutcome } from "@/server/service";
 import type { ReplyLanguage } from "@/server/voice/language";
 import { ApiError } from "./api";
 import { ConversationPanel } from "./conversation";
+import type { KnownMicPermission, MicrophoneAccess } from "./microphone-permission";
+import type { VoiceScene } from "./voice-scene";
 import { confirmLabel, confirmQuestion, doneText, focusLabel, greeting, proposalFocus, workingOn } from "./conversation-text";
 
 /**
@@ -109,6 +111,8 @@ describe("Hinglish (D-076)", () => {
 type Outcome = ActionOutcome;
 const wav = new Uint8Array([1, 2, 3]);
 
+const allowed: MicrophoneAccess = { known: "granted", current: async () => "granted", subscribe: () => () => {}, request: async () => {} };
+
 function setup(overrides: Partial<Parameters<typeof ConversationPanel>[0]> = {}) {
   const mic = {
     level: undefined as ((l: number, atMs: number) => void) | undefined,
@@ -133,6 +137,7 @@ function setup(overrides: Partial<Parameters<typeof ConversationPanel>[0]> = {})
       mic.interrupted = onInterrupted;
       return { stop: mic.stop, cancel: mic.cancel };
     }),
+    microphone: allowed,
     onFocus: vi.fn(),
     onAttention: vi.fn(),
     onNavigate: vi.fn(),
@@ -159,7 +164,7 @@ function feeder(p: { mic: { level?: (l: number, atMs: number) => void } }) {
 }
 /** Tap the microphone, then stop: the recording goes to the speech service and the command interpreter. */
 async function speakCommand(stopName = "Stop and send") {
-  fireEvent.click(screen.getByRole("button", { name: /^(Speak|Boliye)$/ }));
+  fireEvent.click(screen.getByRole("button", { name: /, (Speak|Boliye)$/ }));
   fireEvent.click((await screen.findAllByRole("button", { name: stopName }))[0]);
 }
 const pad = (digits: string) => {
@@ -167,27 +172,24 @@ const pad = (digits: string) => {
 };
 
 describe("voice-first screen (D-078)", () => {
-  it("has no text box, no chat log and no typed suggestions; it greets with what was read and shows example commands", () => {
+  it("has no text box, no chat log and no suggestions: the Listening button alone until something is said", () => {
     setup();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByRole("log")).toBeNull();
     expect(document.querySelector("form")).toBeNull();
     expect(title()).toBe("Ready — tap the microphone and speak");
-    expect(screen.getByText(/^I've read your document and found 2 retailers and 3 products/)).toBeTruthy();
-    expect(screen.getByText("“Undo the last change”")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Undo the last change" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Speak" })).toBeTruthy();
+    expect(document.querySelector(".vf-card")).toBeNull();
+    expect(screen.queryByText(/^I've read your document/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Listening, Speak" })).toBeTruthy();
   });
 
-  it("spoken update: listening with a live level meter → processing → what was heard → confirmation → exact number on digit buttons → done", async () => {
+  it("spoken update: listening → processing → what was heard → confirmation → exact number on digit buttons → done", async () => {
     let finish!: (t: Transcription) => void;
     const p = setup({ transcribe: vi.fn(() => new Promise<Transcription>((r) => (finish = r))) });
-    fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+    fireEvent.click(screen.getByRole("button", { name: "Listening, Speak" }));
     await waitFor(() => expect(title()).toMatch(/^Listening…/));
     act(() => p.mic.level!(0.05, 85));
-    const bars = document.querySelectorAll(".vf-wave i");
-    expect(bars.length).toBe(28);
-    expect((bars[bars.length - 1] as HTMLElement).style.height).toBe("30px");
+    expect(document.querySelector(".vf-pill.recording")).toBeTruthy();
     fireEvent.click(screen.getAllByRole("button", { name: "Stop and send" })[0]);
     await waitFor(() => expect(title()).toMatch(/writing down what you said/));
     expect(p.interpret).not.toHaveBeenCalled();
@@ -198,7 +200,7 @@ describe("voice-first screen (D-078)", () => {
     expect(title()).toBe("Waiting for your confirmation");
     expect(p.onFocus).toHaveBeenLastCalledWith({ groupId: "g2", rowId: "r2", field: "quantity" });
     expect([...document.querySelectorAll(".vf-crumbs span")].map((e) => e.textContent)).toEqual(["Raju General Store", "Colgate 100g", "quantity"]);
-    expect(document.querySelector(".vf-step.active")!.textContent).toMatch(/^Waiting for your confirmation/);
+    expect((document.querySelector(".vf-pill") as HTMLButtonElement).disabled).toBe(true);
     // A possibly misheard number: nothing is pre-filled, Apply stays off until it is entered — on buttons, not a text box.
     expect(screen.queryByRole("textbox")).toBeNull();
     const apply = screen.getByRole("button", { name: "Apply change" }) as HTMLButtonElement;
@@ -211,13 +213,13 @@ describe("voice-first screen (D-078)", () => {
     await screen.findByText("I've updated the quantity from 24 to 30. It's saved.");
     expect(p.decide).toHaveBeenCalledWith(expect.objectContaining({ id: "p1" }), true, "30");
     expect(title()).toBe("Done!");
-    expect(document.querySelector(".vf-check")).toBeTruthy();
+    expect(document.querySelector("section.vf-done")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Apply change" })).toBeNull();
   });
 
   it("stops by itself only after the speaker has finished (a long quiet), not at a short pause", async () => {
     const p = setup();
-    fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+    fireEvent.click(screen.getByRole("button", { name: "Listening, Speak" }));
     await waitFor(() => expect(title()).toMatch(/^Listening…/));
     const feed = feeder(p);
     feed(NOISE, 300);
@@ -228,22 +230,22 @@ describe("voice-first screen (D-078)", () => {
     await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
   });
 
-  it("opening the screen starts listening (the browser asks for the microphone); after a fresh page load it waits for a tap", async () => {
-    const p = setup({ autoListen: true });
-    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
-    expect(title()).toMatch(/^Listening…/);
-    cleanup();
-    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { userActivation: { hasBeenActive: false } }));
-    const q = setup({ autoListen: true });
+  it("opening the screen never starts the microphone: only the Listening button does", async () => {
+    const p = setup();
     await act(async () => {});
-    expect(q.startRecording).not.toHaveBeenCalled();
-    expect(title()).toBe("Ready — tap the microphone and speak");
+    expect(p.startRecording).not.toHaveBeenCalled();
+    const pill = screen.getByRole("button", { name: "Listening, Speak" });
+    expect(pill.textContent).toBe("Listening");
+    expect(pill.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(pill);
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+    expect((await screen.findByRole("button", { name: "Listening..., Stop and send" })).getAttribute("aria-pressed")).toBe("true");
   });
 
   it("a blocked microphone is explained with how to allow it, and Try again asks again; nothing is sent", async () => {
     const startRecording = vi.fn(async () => Promise.reject(Object.assign(new Error("denied"), { name: "NotAllowedError" })));
     const p = setup({ initialLang: undefined, startRecording });
-    fireEvent.click(screen.getByRole("button", { name: "Boliye" }));
+    fireEvent.click(screen.getByRole("button", { name: /, Boliye$/ }));
     await screen.findByText(/^Microphone shuru nahi ho paaya:/);
     expect(screen.getByText(/microphone allow kijiye/)).toBeTruthy();
     expect(title()).toBe("Kuch gadbad ho gayi");
@@ -254,7 +256,7 @@ describe("voice-first screen (D-078)", () => {
 
   it("discarding a recording sends nothing to the speech service", async () => {
     const p = setup({ initialLang: undefined });
-    fireEvent.click(screen.getByRole("button", { name: "Boliye" }));
+    fireEvent.click(screen.getByRole("button", { name: /, Boliye$/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Hataiye" }));
     await screen.findByText("Recording hata di. Kuch bhi bheja nahi gaya.");
     expect(p.mic.cancel).toHaveBeenCalled();
@@ -347,7 +349,7 @@ describe("voice-first screen (D-078)", () => {
     setup();
     await speakCommand();
     await screen.findByRole("button", { name: "Apply change" });
-    expect((screen.getByRole("button", { name: "Speak" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Waiting for your confirmation" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText("Confirm or cancel this change first, then say the next command.")).toBeTruthy();
   });
 
@@ -384,7 +386,7 @@ describe("voice-first screen (D-078)", () => {
     await speakCommand("Rokiye aur bhejiye");
     await screen.findByText('"Sharma Store" naam ka koi retailer is document mein nahi mila. Kuch bhi change nahi hua — sahi naam ke saath dobara boliye.');
     expect(title()).toBe("Kuch bhi change nahi hua");
-    expect((screen.getByRole("button", { name: "Boliye" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole("button", { name: /, Boliye$/ }) as HTMLButtonElement).disabled).toBe(false);
     expect(p.decide).not.toHaveBeenCalled();
   });
 
@@ -493,7 +495,7 @@ describe("voice-first screen (D-078)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Nahi, rehne dijiye" }));
     await screen.findByText("Theek hai, maine kuch bhi change nahi kiya.");
     await waitFor(() => expect(players).toHaveLength(2));
-    fireEvent.click(screen.getByRole("button", { name: "Boliye" }));
+    fireEvent.click(screen.getByRole("button", { name: /, Boliye$/ }));
     await waitFor(() => expect(players[1].paused).toBe(true));
     await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
   });
@@ -508,17 +510,16 @@ describe("voice-first screen (D-078)", () => {
   });
 
   it("when speech recognition is off here the microphone is disabled and says so", () => {
-    const p = setup({ voiceEnabled: false, autoListen: true });
-    expect((screen.getByRole("button", { name: "Speak" }) as HTMLButtonElement).disabled).toBe(true);
+    const p = setup({ voiceEnabled: false });
+    expect((screen.getByRole("button", { name: "Voice is turned off" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText(/Voice commands are turned off on this installation/)).toBeTruthy();
     expect(p.startRecording).not.toHaveBeenCalled();
   });
 
-  it("the language toggle switches the screen, including the greeting", () => {
+  it("the language toggle switches the screen", () => {
     setup({ initialLang: undefined });
-    expect(screen.getByText(/^Maine aapka document read kar liya hai\./)).toBeTruthy();
+    expect(title()).toBe("Taiyaar — mic dabaiye aur boliye");
     fireEvent.click(screen.getByRole("button", { name: "English" }));
-    expect(screen.getByText(/^I've read your document/)).toBeTruthy();
     expect(title()).toBe("Ready — tap the microphone and speak");
   });
 
@@ -533,7 +534,7 @@ describe("voice-first screen (D-078)", () => {
 describe("pause-tolerant listening (D-080)", () => {
   async function listen(overrides: Parameters<typeof setup>[0] = {}) {
     const p = setup(overrides);
-    fireEvent.click(screen.getByRole("button", { name: /^(Speak|Boliye)$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /, (Speak|Boliye)$/ }));
     await waitFor(() => expect(p.startRecording).toHaveBeenCalled());
     return { p, feed: feeder(p) };
   }
@@ -578,7 +579,7 @@ describe("pause-tolerant listening (D-080)", () => {
     expect(sent).toBeLessThan(3000 + 2500); // speech plus short joins, whatever the pauses were
   });
 
-  it("during a pause it says it is still listening, then when it will send; the meter changes colour", async () => {
+  it("during a pause it says it is still listening, then when it will send; the button holds still", async () => {
     const { feed } = await listen({ initialLang: undefined });
     feed(NOISE, 300);
     feed(SPEECH, 1000);
@@ -586,7 +587,7 @@ describe("pause-tolerant listening (D-080)", () => {
     feed(NOISE, 1800);
     expect(title()).toMatch(/^Hum abhi bhi sun rahe hain…/);
     expect(note()).toMatch(/^Aaram se boliye — ruk kar sochna theek hai/);
-    expect(document.querySelector(".vf-wave.paused")).toBeTruthy();
+    expect(document.querySelector(".vf-pill.held")).toBeTruthy();
     feed(NOISE, 2000);
     expect(note()).toMatch(/^Aap ruk gaye hain — [1-3] second mein bhej denge/);
     feed(SPEECH, 500); // they continue: back to listening, no countdown
@@ -699,7 +700,7 @@ describe("fast end of speech (D-081): sent as soon as the command is complete, n
       p.mic.interrupted = onInterrupted;
       return { stop: p.mic.stop, cancel: p.mic.cancel, snapshot };
     });
-    fireEvent.click(screen.getByRole("button", { name: /^(Speak|Boliye)$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /, (Speak|Boliye)$/ }));
     await waitFor(() => expect(p.startRecording).toHaveBeenCalled());
     let t = 0;
     const feed = (level: number, ms: number) => {
@@ -899,13 +900,11 @@ describe("direct application and questions (D-079)", () => {
   it("a clear command is applied without a confirmation card or typing: 'Theek hai …' then 'Ho gaya! …', with Undo", async () => {
     const p = setup({ initialLang: undefined, interpret: vi.fn(async (): Promise<Outcome> => applied(colgate32())) });
     await speakCommand("Rokiye aur bhejiye");
-    await screen.findByText("Theek hai — Raju General Store mein Colgate 100g ki quantity 24 se 32 kar rahe hain…");
     expect(screen.queryByRole("button", { name: /Haan/ })).toBeNull();
     expect(document.querySelector(".number-pad")).toBeNull();
     await screen.findByText("Ho gaya! Maine Colgate 100g ki quantity 24 se 32 kar di hai. Change save ho gaya hai.", undefined, { timeout: 2000 });
     expect(title()).toBe("Ho gaya!");
     expect(p.onFocus).toHaveBeenLastCalledWith({ groupId: "g2", rowId: "r2", field: "quantity" });
-    expect([...document.querySelectorAll(".vf-step")].map((e) => e.textContent!.replace(/[✓…]/g, "").trim())).toEqual(["Suna", "Samjha", "Table mein mila", "Save ho gaya"]);
     expect(p.decide).not.toHaveBeenCalled();
     // Undo is one tap away, through the same server path.
     fireEvent.click(screen.getByRole("button", { name: "Undo kijiye" }));
@@ -933,7 +932,7 @@ describe("direct application and questions (D-079)", () => {
     await screen.findByText("Maine 30 suna — 30 ya 13? Sahi number chuniye ya dobara boliye.");
     expect(title()).toBe("Ek baat bataiye");
     expect(screen.queryByRole("textbox")).toBeNull();
-    expect((screen.getByRole("button", { name: "Boliye" }) as HTMLButtonElement).disabled).toBe(false); // or say it again
+    expect((screen.getByRole("button", { name: /, Boliye$/ }) as HTMLButtonElement).disabled).toBe(false); // or say it again
     fireEvent.click(screen.getByRole("button", { name: "13" }));
     await waitFor(() => expect(p.command).toHaveBeenCalledWith("13", { carry, chosenValue: "13" }));
   });
@@ -948,7 +947,7 @@ describe("direct application and questions (D-079)", () => {
     await speakCommand("Rokiye aur bhejiye");
     await screen.findByText("Colgate 100g ki quantity kitni karni hai? Bas number boliye.");
     await speakCommand("Rokiye aur bhejiye");
-    await screen.findByText(/^Theek hai — /);
+    await waitFor(() => expect(screen.getAllByText(/^Ho gaya!/).length).toBeGreaterThan(0));
     expect(interpret.mock.calls[1][2]).toEqual({ carry });
   });
 
@@ -996,7 +995,7 @@ describe("undo after removal wording (D-077)", () => {
 describe("language of the conversation (D-082)", () => {
   const reply = (language: ReplyLanguage, text: string, working?: string) => ({ text, language, speech: { language: "pa-IN", voice: "Mehuli" }, ...(working ? { working } : {}) });
   const appliedIn = (language: ReplyLanguage, text: string, working?: string): Outcome => ({ status: "applied", proposal: colgate30({ status: "applied", valueCheck: null } as Partial<Proposal>), view: {} as never, transcript: "x", reply: reply(language, text, working) });
-  const listenButton = () => screen.getByRole("button", { name: /^(Speak|Boliye)$/ });
+  const listenButton = () => screen.getByRole("button", { name: /, (Speak|Boliye)$/ });
   const speakHinglish = () => speakCommand("Rokiye aur bhejiye");
   const speakPlayer = () => {
     vi.stubGlobal("Audio", class { onended: (() => void) | null = null; onerror: (() => void) | null = null; play() { setTimeout(() => this.onended?.(), 0); return Promise.resolve(); } pause() {} });
@@ -1004,12 +1003,11 @@ describe("language of the conversation (D-082)", () => {
   };
   const blob = () => new Blob([new Uint8Array([1])], { type: "audio/mpeg" });
 
-  it("shows the server's words, while saving and when done, and speaks them in their language", async () => {
+  it("shows the server's words when done, and speaks them in their language", async () => {
     speakPlayer();
     const speak = vi.fn(async (_text: string, _language?: ReplyLanguage) => blob());
     setup({ initialLang: undefined, speak, interpret: vi.fn(async () => appliedIn("pa", "ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।", "ਠੀਕ ਹੈ — Colgate 100g ਦੀ quantity 32 ਕਰ ਰਹੇ ਹਾਂ…")) });
     await speakHinglish();
-    await screen.findByText("ਠੀਕ ਹੈ — Colgate 100g ਦੀ quantity 32 ਕਰ ਰਹੇ ਹਾਂ…");
     await screen.findByText("ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।");
     await waitFor(() => expect(speak).toHaveBeenCalledWith("ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।", "pa"));
     expect(document.querySelector("section.vf")!.getAttribute("lang")).toBe("pa");
@@ -1101,5 +1099,284 @@ describe("language of the conversation (D-082)", () => {
     fireEvent.click((await screen.findAllByRole("button", { name: "ਰੋਕੋ ਅਤੇ ਭੇਜੋ" }))[0]);
     await screen.findByText("ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।");
     expect(document.querySelector(".vf-detail")!.textContent).toContain("The speech service is unavailable.");
+  });
+});
+
+describe("the tables follow the real state (D-090)", () => {
+  const stages = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(([x]) => (x as VoiceScene).stage + (x.task ? `:${x.task}` : ""));
+
+  it("a clear command: nothing task-specific until the server answers, and done only then", async () => {
+    let answer!: (o: Outcome) => void;
+    const onScene = vi.fn();
+    setup({ onScene, initialLang: "english", interpret: vi.fn(() => new Promise<Outcome>((r) => (answer = r))) });
+    await speakCommand();
+    await waitFor(() => expect(title()).toBe("Working out what you asked…"));
+    expect(stages(onScene)).toEqual(["idle", "listening", "hearing", "understanding"]);
+    await act(async () => answer({ status: "applied", proposal: { ...colgate30(), status: "applied" } as Proposal, view: {} as never, transcript: "x" }));
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("done:update"));
+    expect(stages(onScene)).not.toContain("applying:update");
+  });
+
+  it("a confirmation stays waiting until the server has saved it", async () => {
+    let saved!: () => void;
+    const onScene = vi.fn();
+    const remove = colgate30({ action: { action: "remove_order_line", retailer: "raju general store", product: "colgate" }, preview: { ...colgate30().preview, confirmLabel: "Remove line" }, valueCheck: undefined });
+    setup({ onScene, interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal: remove })), decide: vi.fn(() => new Promise<void>((r) => (saved = r))) });
+    await speakCommand();
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("confirm:remove"));
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("applying:remove"));
+    expect(stages(onScene)).not.toContain("done:remove");
+    await act(async () => saved());
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("done:remove"));
+  });
+
+  it("a failure stops the agent at once and offers recovery; nothing is claimed", async () => {
+    const onScene = vi.fn();
+    const p = setup({ onScene, interpret: vi.fn(async () => Promise.reject(Object.assign(new Error("Could not reach the server."), { code: "NETWORK" }))) });
+    await speakCommand();
+    await screen.findByRole("button", { name: "Try again" });
+    expect(stages(onScene).at(-1)).toBe("idle");
+    expect(stages(onScene).some((s) => s.startsWith("done"))).toBe(false);
+    expect(p.decide).not.toHaveBeenCalled();
+  });
+
+  it("an ambiguous command shows a question, with no task on the tables", async () => {
+    const onScene = vi.fn();
+    setup({ onScene, interpret: vi.fn(async (): Promise<Outcome> => ({ status: "clarification_required", slot: "product", query: "soap", reason: "ambiguous", candidates: [{ id: "r3", label: "Dettol" }, { id: "r9", label: "Lux" }], message: "x", transcript: "x", clarificationId: "c1" } as Outcome)) });
+    await speakCommand();
+    await screen.findByRole("group", { name: "Choose one" });
+    expect(stages(onScene).at(-1)).toBe("idle");
+  });
+
+  it("repeated clicks start one recording and send one command", async () => {
+    const p = setup();
+    const pill = screen.getByRole("button", { name: "Listening, Speak" });
+    fireEvent.click(pill);
+    fireEvent.click(pill);
+    fireEvent.click(pill);
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop and send" }));
+    await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("the words on the button follow the real state (D-091)", () => {
+  const label = () => document.querySelector(".vf-pill-text")!.textContent;
+  const held = <T,>() => {
+    let release!: (v: T) => void;
+    return { promise: new Promise<T>((r) => (release = r)), release: (v: T) => release(v) };
+  };
+
+  it("idle, recording, sending, understanding, then done only when the server has answered", async () => {
+    const hearing = held<Transcription>();
+    const thinking = held<Outcome>();
+    setup({ transcribe: vi.fn(() => hearing.promise), interpret: vi.fn(() => thinking.promise) });
+    expect(label()).toBe("Listening");
+    fireEvent.click(screen.getByRole("button", { name: "Listening, Speak" }));
+    await waitFor(() => expect(label()).toBe("Listening..."));
+    fireEvent.click(screen.getAllByRole("button", { name: "Stop and send" })[0]);
+    await waitFor(() => expect(label()).toBe("Processing your voice..."));
+    await act(async () => hearing.release({ id: "t1", transcript: "x" } as Transcription));
+    await waitFor(() => expect(label()).toBe("Understanding..."));
+    await act(async () => thinking.release({ status: "applied", proposal: { ...colgate30(), status: "applied" } as Proposal, view: {} as never, transcript: "x" }));
+    await waitFor(() => expect(label()).toBe("Done"));
+  });
+
+  const confirmed = async (action: object, working: string, finished: string) => {
+    const saving = held<void>();
+    const proposal = colgate30({ action, valueCheck: undefined } as never);
+    setup({ interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal })), decide: vi.fn(() => saving.promise) });
+    await speakCommand();
+    await waitFor(() => expect(label()).toBe("Waiting for your confirmation"));
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await waitFor(() => expect(label()).toBe(working));
+    expect(document.querySelector(".vf-pill-text")!.textContent).not.toMatch(/Done|undone/);
+    await act(async () => saving.release());
+    await waitFor(() => expect(label()).toBe(finished));
+  };
+
+  it("removing", () => confirmed({ action: "remove_order_line", product: "colgate" }, "Removing...", "Done"));
+  it("moving", () => confirmed({ action: "move_order_line", product: "colgate", to_retailer: "x" }, "Moving...", "Done"));
+  it("updating", () => confirmed({ action: "update_order_line", product: "colgate", field: "quantity", new_value: "30" }, "Updating...", "Done"));
+  it("an undo", () => confirmed({ action: "revert_change", audit_event_id: "a" }, "Undoing...", "Change undone"));
+
+  it("a failed save says so, and never says done", async () => {
+    const proposal = colgate30({ action: { action: "remove_order_line", product: "colgate" }, valueCheck: undefined } as never);
+    setup({ interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal })), decide: vi.fn(async () => Promise.reject(Object.assign(new Error("No connection"), { code: "NETWORK" }))) });
+    await speakCommand();
+    await waitFor(() => expect(label()).toBe("Waiting for your confirmation"));
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await waitFor(() => expect(label()).toBe("Couldn't complete that action"));
+  });
+
+  it("a failed request says so", async () => {
+    setup({ interpret: vi.fn(async () => Promise.reject(Object.assign(new Error("No connection"), { code: "NETWORK" }))) });
+    await speakCommand();
+    await waitFor(() => expect(label()).toBe("Couldn't complete that action"));
+  });
+
+  it("an ambiguous command asks for more", async () => {
+    setup({ interpret: vi.fn(async (): Promise<Outcome> => ({ status: "clarification_required", slot: "product", query: "soap", reason: "ambiguous", candidates: [{ id: "r3", label: "Dettol" }, { id: "r9", label: "Lux" }], message: "x", transcript: "x", clarificationId: "c1" } as Outcome)) });
+    await speakCommand();
+    await waitFor(() => expect(label()).toBe("I need a little more information"));
+  });
+
+  it("the button is at the centre only while waiting for speech", async () => {
+    setup();
+    expect(document.querySelector(".vf-dock.centred")).toBeTruthy();
+    await speakCommand();
+    await waitFor(() => expect(label()).toBe("Waiting for your confirmation"));
+    expect(document.querySelector(".vf-dock.centred")).toBeNull();
+  });
+
+  it("recording interrupted: nothing is claimed and no second microphone opens", async () => {
+    const p = setup();
+    fireEvent.click(screen.getByRole("button", { name: "Listening, Speak" }));
+    await waitFor(() => expect(label()).toBe("Listening..."));
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(label()).toBe("Listening"));
+    expect(p.startRecording).toHaveBeenCalledTimes(1);
+    expect(p.transcribe).not.toHaveBeenCalled();
+  });
+});
+
+describe("the microphone permission (D-092)", () => {
+  const label = () => document.querySelector(".vf-pill-text")!.textContent;
+  /** A browser whose answer the test controls: what it returns is all the screen may believe. */
+  const browser = (start: KnownMicPermission, request: () => Promise<void> = async () => {}) => {
+    let state = start;
+    let changed = () => {};
+    const access: MicrophoneAccess = {
+      current: async () => state,
+      subscribe: (fn) => ((changed = fn), () => {}),
+      request: vi.fn(async () => {
+        await request();
+        state = "granted";
+      }),
+    };
+    return { access, set: (s: KnownMicPermission) => act(async () => ((state = s), changed())), deny: () => (state = "denied") };
+  };
+  const named = (name: string) => Object.assign(new Error(name), { name });
+  const pill = () => document.querySelector(".vf-pill") as HTMLButtonElement;
+
+  it("not asked yet: Allow microphone, never Listening, and the browser is not asked until a click", async () => {
+    const b = browser("prompt");
+    setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    expect(b.access.request).not.toHaveBeenCalled();
+  });
+
+  it("nothing is shown as Listening while the browser is still answering", async () => {
+    const access: MicrophoneAccess = { ...allowed, known: undefined, current: () => new Promise(() => {}) };
+    setup({ microphone: access });
+    await act(async () => {});
+    expect(label()).toBe("");
+    expect(pill().disabled).toBe(true);
+    expect(pill().getAttribute("aria-label")).toBe("Checking the microphone");
+  });
+
+  it("allowing changes the button to Listening and records nothing until it is clicked", async () => {
+    const b = browser("prompt");
+    const p = setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await waitFor(() => expect(label()).toBe("Listening"));
+    expect(b.access.request).toHaveBeenCalledTimes(1);
+    expect(p.startRecording).not.toHaveBeenCalled();
+    expect(p.transcribe).not.toHaveBeenCalled();
+    fireEvent.click(pill());
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(label()).toBe("Listening..."));
+  });
+
+  it("repeated clicks show one browser prompt", async () => {
+    let answer!: () => void;
+    const b = browser("prompt", () => new Promise<void>((r) => (answer = r)));
+    setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    fireEvent.click(pill());
+    fireEvent.click(pill());
+    await act(async () => answer());
+    await waitFor(() => expect(label()).toBe("Listening"));
+    expect(b.access.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("already allowed: Listening at once, with no prompt", async () => {
+    const b = browser("granted");
+    setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Listening"));
+    expect(b.access.request).not.toHaveBeenCalled();
+  });
+
+  it("refused at the prompt: says permission is required, and stays on Allow microphone", async () => {
+    const b = browser("prompt", async () => {
+      b.deny();
+      throw named("NotAllowedError");
+    });
+    const p = setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await screen.findByText("Microphone permission is required to use voice commands.");
+    expect(label()).toBe("Allow microphone");
+    expect(p.startRecording).not.toHaveBeenCalled();
+  });
+
+  it("already blocked: explains, and does not ask the browser again", async () => {
+    const b = browser("denied");
+    setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await screen.findByText("Microphone permission is required to use voice commands.");
+    expect(screen.getByText(/address bar/)).toBeTruthy();
+    expect(b.access.request).not.toHaveBeenCalled();
+  });
+
+  it("allowed later in the browser's settings: the message clears and the button says Listening", async () => {
+    const b = browser("denied");
+    setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await screen.findByText("Microphone permission is required to use voice commands.");
+    await b.set("granted");
+    await waitFor(() => expect(label()).toBe("Listening"));
+    expect(screen.queryByText("Microphone permission is required to use voice commands.")).toBeNull();
+    expect(document.querySelector(".vf-card")).toBeNull();
+  });
+
+  it("no microphone: says so", async () => {
+    const b = browser("prompt", async () => {
+      throw named("NotFoundError");
+    });
+    setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await screen.findByText(/No microphone was found/);
+    expect(label()).toBe("Microphone unavailable");
+  });
+
+  it("taken away later: back to Allow microphone, and a click asks instead of recording", async () => {
+    const b = browser("granted");
+    const p = setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Listening"));
+    await b.set("prompt");
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await waitFor(() => expect(b.access.request).toHaveBeenCalledTimes(1));
+    expect(p.startRecording).not.toHaveBeenCalled();
+  });
+
+  it("taken away while a task runs: the task's own words stay, because that state is still true", async () => {
+    const b = browser("granted");
+    let answer!: (o: Outcome) => void;
+    setup({ microphone: b.access, interpret: vi.fn(() => new Promise<Outcome>((r) => (answer = r))) });
+    await waitFor(() => expect(label()).toBe("Listening"));
+    await speakCommand();
+    await waitFor(() => expect(label()).toBe("Understanding..."));
+    await b.set("prompt");
+    expect(label()).toBe("Understanding...");
+    await act(async () => answer({ status: "unsupported", reason: "x", transcript: "x" }));
   });
 });

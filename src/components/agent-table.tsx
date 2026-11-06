@@ -28,7 +28,7 @@ const INTRO_MS = 1300;
 /** Reading usually takes under a minute; past that the status says so. The server decides when it has failed. */
 const SLOW_MS = 60_000;
 
-function AgentCursor({ style }: { style?: React.CSSProperties }) {
+export function AgentCursor({ style }: { style?: React.CSSProperties }) {
   return (
     <svg className="agent-cursor" style={style} width="42" height="36" viewBox="-3 -3 42 36" aria-hidden="true" focusable="false">
       <polygon points="0,0 36,5 20,30" fill="currentColor" stroke="currentColor" strokeWidth="6" strokeLinejoin="round" />
@@ -36,7 +36,7 @@ function AgentCursor({ style }: { style?: React.CSSProperties }) {
   );
 }
 
-function AgentTitle({ retailers }: { retailers: string }) {
+export function AgentTitle({ retailers }: { retailers: string }) {
   return (
     <h1 className="page-title">
       {/* eslint-disable-next-line @next/next/no-img-element */}

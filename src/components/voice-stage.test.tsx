@@ -1,0 +1,59 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ReviewState } from "@/domain/types";
+import { IDLE_SCENE, type VoiceScene } from "./voice-scene";
+import { VoiceStage } from "./voice-stage";
+
+afterEach(cleanup);
+
+const f = (value: string | null) => ({ status: value ? "present" : "missing", value, raw: value }) as never;
+const row = (id: string, groupId: string, name: string) => ({ id, groupId, productName: f(name), quantity: f("4"), unit: f("cs"), rate: f(null), discountOrScheme: f(null) });
+const review = { groups: [{ id: "g1", retailerName: f("Raju General Store"), deliveryOrInstructions: f(null) }], rows: [row("r1", "g1", "Colgate"), row("r2", "g1", "Lux")], documentNotes: [] } as unknown as ReviewState;
+const show = (scene: Partial<VoiceScene>) =>
+  render(<VoiceStage scene={{ ...IDLE_SCENE, ...scene }} review={review} issues={[]} disabled run={async () => undefined} readOnly />).container;
+const states = (c: HTMLElement) => [...c.querySelectorAll("tbody tr")].map((r) => r.getAttribute("data-agent"));
+
+describe("the tables as the agent's stage", () => {
+  it("idle: the tables are plain, with no agent marks at all", () => {
+    const c = show({});
+    expect(states(c)).toEqual([null, null]);
+    expect(c.querySelector(".agent-cursor")).toBeNull();
+    expect(c.querySelector(".agent-done")).toBeNull();
+  });
+
+  it("understanding: the agent is at work and claims nothing", () => {
+    const c = show({ stage: "understanding" });
+    expect(states(c)).toEqual(["pending", "pending"]);
+    expect(c.querySelector(".agent-cursor")).toBeTruthy();
+    expect(c.querySelector(".agent-stage")!.getAttribute("aria-busy")).toBe("true");
+    expect(c.textContent).not.toContain("Its Done");
+    expect(c.querySelector(".agent-stage")!.getAttribute("data-voice-task")).toBeNull();
+  });
+
+  it("a proposal: the line is marked, the rest stay readable, and nothing says done", () => {
+    const c = show({ stage: "confirm", task: "remove", rowId: "r2" });
+    expect(states(c)).toEqual([null, "removing"]);
+    expect(c.textContent).toContain("Lux");
+    expect(c.querySelector(".agent-done")).toBeNull();
+  });
+
+  it("done: says so, and reveals the changed line and the field", () => {
+    const c = show({ stage: "done", task: "update", rowId: "r1", field: "quantity" });
+    expect(screen.getByText("Its Done")).toBeTruthy();
+    expect(states(c)).toEqual(["revealed", "done"]);
+    expect(c.querySelector('tr[data-agent="revealed"]')!.getAttribute("data-agent-field")).toBe("quantity");
+  });
+
+  it("each task reaches the page, so each can look different", () => {
+    for (const task of ["update", "move", "remove", "add", "undo"] as const) {
+      const c = show({ stage: "applying", task, rowId: "r1" });
+      expect(c.querySelector(".agent-stage")!.className).toContain(`task-${task}`);
+      cleanup();
+    }
+  });
+
+  it("one retailer: the page title names it, so the table's own heading steps back", () => {
+    expect(show({}).querySelector(".agent-stage")!.hasAttribute("data-single")).toBe(true);
+  });
+});
