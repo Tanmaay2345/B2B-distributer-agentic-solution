@@ -1,87 +1,67 @@
 "use client";
 
-import { useId, useState } from "react";
-import { checkQuantityEntry, MAX_QUANTITY } from "@/domain/review";
 import { ConfirmDialog } from "./confirm-dialog";
 import type { QuantityWords } from "./conversation-text";
 
 /**
- * Asks for a quantity the assistant could not read with confidence (D-095). It decides nothing: what is typed goes back
- * as the answer to the server's question, through the same validation, audit and save as a spoken change. Numbers that
- * were heard are offered, and tapping one only fills the field; nothing is filled in by itself, and nothing is sent
- * until the button is pressed. `error` is the server's own refusal, when it had one.
+ * Which of two quantities was meant (D-096). The numbers are the server's own, and the only answers: there is no field and
+ * no keyboard. It decides nothing itself: a tap, or a spoken answer the server has matched, goes through the same
+ * validation, audit and save as any change. While one is being worked on every control is held, so it can happen once.
  */
 export function QuantityDialog({
   words,
   about,
-  heard = [],
+  options,
+  chosen,
+  busy,
+  listening,
   error,
-  onConfirm,
+  onChoose,
+  onListen,
   onCancel,
 }: {
   words: QuantityWords;
   /** The line it is for, as the server named it. */
   about: string;
-  heard?: string[];
+  options: [string, string];
+  /** The number being saved. */
+  chosen: string | null;
+  /** A choice or a spoken answer is being worked on. */
+  busy: boolean;
+  listening: boolean;
   error?: string | null;
-  onConfirm: (value: string) => void;
+  onChoose: (value: string) => void;
+  /** Listen for the answer again; absent when the microphone cannot be used. */
+  onListen?: () => void;
   onCancel: () => void;
 }) {
-  const inputId = useId();
-  const errorId = useId();
-  const [value, setValue] = useState("");
-  const [problem, setProblem] = useState<string | null>(null);
-  const shown = problem ?? error ?? null;
-
-  function submit() {
-    const entry = checkQuantityEntry(value);
-    if (entry.ok) return onConfirm(entry.value);
-    setProblem(entry.reason === "too_large" ? words.tooLarge(MAX_QUANTITY) : words[entry.reason]);
-  }
-
   return (
-    <ConfirmDialog title={words.title} question={words.hint} confirmLabel={words.confirm} cancelLabel={words.back} confirmClass="primary" focusField footnote={null} busy={false} onConfirm={submit} onCancel={onCancel}>
-      {about && <p className="small muted">{about}</p>}
-      <div className="quantity-field">
-        <label htmlFor={inputId}>{words.label}</label>
-        <input
-          id={inputId}
-          inputMode="decimal"
-          autoComplete="off"
-          maxLength={20}
-          value={value}
-          aria-invalid={Boolean(shown)}
-          aria-describedby={shown ? errorId : undefined}
-          onChange={(e) => {
-            setValue(e.target.value);
-            setProblem(null);
-          }}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter") return;
-            e.preventDefault();
-            submit();
-          }}
-        />
-        {shown && <p id={errorId} className="quantity-error" role="alert">{shown}</p>}
+    <ConfirmDialog title={words.title} question={about} cancelLabel={words.back} focusField footnote={null} busy={busy} onCancel={onCancel}>
+      <div className="quantity-options" role="group" aria-label={words.title}>
+        {options.map((n, i) => (
+          <button
+            key={n}
+            type="button"
+            data-first-choice={i === 0 ? "" : undefined}
+            className={`quantity-option${chosen === n ? " selected" : ""}`}
+            aria-pressed={chosen === n}
+            disabled={busy}
+            onClick={() => onChoose(n)}
+          >
+            {n}
+          </button>
+        ))}
       </div>
-      {heard.length > 0 && (
-        <div className="quantity-heard" role="group" aria-label={words.heard}>
-          <span className="small muted">{words.heard}</span>
-          {heard.map((n) => (
-            <button
-              key={n}
-              type="button"
-              className="btn key"
-              onClick={() => {
-                setValue(n);
-                setProblem(null);
-              }}
-            >
-              {n}
-            </button>
-          ))}
-        </div>
-      )}
+      <div className="quantity-state" role="status" aria-live="polite">
+        {busy ? (
+          <p className="small muted">{chosen ? words.saving : words.checking}</p>
+        ) : listening ? (
+          <p className="small muted"><span className="convo-dot" aria-hidden="true" /> {words.listening}</p>
+        ) : error ? (
+          <p className="quantity-error">{error}</p>
+        ) : null}
+        {!busy && !listening && onListen && <button type="button" className="btn link" onClick={onListen}>{words.speak}</button>}
+      </div>
     </ConfirmDialog>
   );
 }

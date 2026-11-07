@@ -7,6 +7,7 @@ import { textAsWav } from "@/lib/wav";
 import { JsonFileRepository, LocalDocumentStorage } from "../adapters/local";
 import { FixtureExtractor } from "../extractors/fixture";
 import { BatchService, ServiceError, type ActionOutcome } from "../service";
+import { matchOffered } from "./number-doubt";
 import { findNumbers } from "./numbers";
 import { MockSpeechToText, RuleBasedInterpreter, splitJoinedCaseWords } from "./offline";
 import { understandCommand, words } from "./understand";
@@ -282,43 +283,99 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
     expect(await qty(a, id, "Colgate 100g")).toBe(13);
   });
 
-  it("a doubtful quantity asks to be typed, changes nothing, and the typed number changes only that line (D-095)", async () => {
-    const { a, id } = await setup();
-    const before = (await a.view(id)).batch.review!.rows.map((r) => [r.id, r.quantity.value, r.rate.value, r.unit.value]);
-    const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
-    expect(o).toMatchObject({ status: "ask", enterQuantity: true, quantityFor: "Colgate 100g · Raju General Store" });
-    expect(o.reply?.spoken).toBe("Quantity sunai nahi di, bhaiya.");
-    expect(o.reply?.spoken).not.toMatch(/ho gaya/i);
-    expect((await a.view(id)).batch.review!.rows.map((r) => [r.id, r.quantity.value, r.rate.value, r.unit.value])).toEqual(before);
+  const lines = async (a: Api, id: string) => (await a.view(id)).batch.review!.rows.map((r) => [r.id, r.quantity.value, r.rate.value, r.unit.value]);
+  const answer = async (a: Api, id: string, words: string, o: Extract<ActionOutcome, { status: "ask" }>) => {
+    const t = await a.transcribe({ audio: textAsWav(words), batchId: id });
+    return a.interpretCommand(id, { transcriptionId: t.id, directApply: true, context: { carry: o.carry, offered: o.options } });
+  };
 
-    const typed = await a.interpretCommand(id, { text: "27", directApply: true, context: { carry: o.carry, chosenValue: "27", lastLanguage: "hinglish", tapped: true } });
-    expect(typed.status).toBe("applied");
-    expect(typed.reply?.spoken).toBe("Ho gaya, bhaiya.");
-    const after = (await a.view(id)).batch.review!.rows.map((r) => [r.id, r.quantity.value, r.rate.value, r.unit.value]);
-    const changed = after.filter((row, i) => JSON.stringify(row) !== JSON.stringify(before[i]));
-    expect(changed).toHaveLength(1);
-    expect(changed[0][1]).toBe(27);
-    expect(await qty(a, id, "Colgate 100g")).toBe(27);
+  it("two possible quantities are offered as the server's own numbers, and nothing changes (D-096)", async () => {
+    const { a, id } = await setup();
+    const before = await lines(a, id);
+    const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    expect(o).toMatchObject({ status: "ask", chooseQuantity: true, options: ["30", "13"], quantityFor: "Colgate 100g · Raju General Store" });
+    expect(o.reply?.spoken).toBe("30 ya 13, bhaiya?");
+    expect(await lines(a, id)).toEqual(before);
   });
 
-  it("a typed quantity meets the same rules as any other, and leaves an audit trail (D-095)", async () => {
+  it("a tapped number changes only that line, with the usual reply and audit (D-096)", async () => {
+    const { a, id } = await setup();
+    const before = await lines(a, id);
+    const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    const tapped = await a.interpretCommand(id, { text: "13", requestId: "tap-00001", directApply: true, context: { carry: o.carry, chosenValue: "13", lastLanguage: "hinglish", tapped: true } });
+    expect(tapped.status).toBe("applied");
+    expect(tapped.reply?.spoken).toBe("Ho gaya, bhaiya.");
+    const after = await lines(a, id);
+    const changed = after.filter((row, i) => JSON.stringify(row) !== JSON.stringify(before[i]));
+    expect(changed).toHaveLength(1);
+    expect(changed[0][1]).toBe(13);
+    expect((await a.audit(id)).some((e) => e.action === "set_row_field" && (e.after as { value?: string } | null)?.value === "13")).toBe(true);
+  });
+
+  it("the same tap sent twice saves once: the request id returns what was done (D-096)", async () => {
+    const { a, id } = await setup();
+    const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    const send = () => a.interpretCommand(id, { text: "13", requestId: "tap-00002", directApply: true, context: { carry: o.carry, chosenValue: "13" } });
+    const first = await send();
+    const revision = (await a.view(id)).batch.revision;
+    const events = (await a.audit(id)).length;
+    const second = await send();
+    expect([first.status, second.status]).toEqual(["applied", "applied"]);
+    expect((await a.view(id)).batch.revision).toBe(revision);
+    expect((await a.audit(id)).length).toBe(events);
+  });
+
+  it("a clear spoken answer saves through the same path (D-096)", async () => {
+    const { a, id } = await setup();
+    const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    const said = await answer(a, id, "tees kar do", o);
+    expect(said.status).toBe("applied");
+    expect(said.reply?.spoken).toBe("हो गया, भैया।"); // pure Hindi grammar: the same words, in its own script
+    expect(await qty(a, id, "Colgate 100g")).toBe(30);
+  });
+
+  it.each([["outside the two", "99 kar do"], ["no number", "haan theek hai"], ["both", "tees nahi terah"], ["the same doubt again", "30 kar do"]])("an answer that settles nothing stays a question: %s (D-096)", async (_name, words) => {
+    const { a, id } = await setup();
+    const before = await lines(a, id);
+    const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    const r = await answer(a, id, words, o);
+    expect(r).toMatchObject({ status: "ask", chooseQuantity: true, notOffered: true, options: ["30", "13"] });
+    expect(r.reply?.text).toMatch(/30.*13/);
+    expect(r.reply?.spoken).not.toMatch(/ho gaya/i);
+    expect(await lines(a, id)).toEqual(before);
+  });
+
+  it("the quantities and limits are the server's, whatever a request says (D-096)", async () => {
     const { a, id } = await setup();
     const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
     for (const value of ["0", "100001"]) await expect(a.interpretCommand(id, { text: value, directApply: true, context: { carry: o.carry, chosenValue: value } })).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
     expect(await qty(a, id, "Colgate 100g")).toBe(24);
-    await a.interpretCommand(id, { text: "27", directApply: true, context: { carry: o.carry, chosenValue: "27" } });
-    const audit = await a.audit(id);
-    expect(audit.some((e) => e.action === "set_row_field" && (e.after as { value?: string } | null)?.value === "27")).toBe(true);
   });
 
-  it("only a quantity it can complete is typed: a rate and a new line with no unit stay questions (D-095)", async () => {
+  it("no two honest choices means no dialog: no number heard, a rate, or a new line with no unit (D-096)", async () => {
     const { a, id } = await setup();
+    const none = (await speak(a, id, "Raju General Store mein Colgate kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    expect(none).toMatchObject({ status: "ask", missing: "value" });
+    expect(none.chooseQuantity).toBeUndefined();
     const rate = (await speak(a, id, "Raju General Store mein Colgate ka rate kar do")) as Extract<ActionOutcome, { status: "ask" }>;
-    expect(rate).toMatchObject({ status: "ask", missing: "value" });
-    expect(rate.enterQuantity).toBeUndefined();
+    expect(rate.chooseQuantity).toBeUndefined();
     const added = (await speak(a, id, "Raju General Store mein Vim Bar add kar do")) as Extract<ActionOutcome, { status: "ask" }>;
-    expect(added.status).toBe("ask");
-    expect(added.enterQuantity).toBeUndefined();
+    expect(added.chooseQuantity).toBeUndefined();
+  });
+
+  it("reads an answer without guessing (D-096)", () => {
+    expect(matchOffered("32 kar do", ["30", "32"])).toBe("32");
+    expect(matchOffered("battees kar do", ["30", "32"])).toBe("32");
+    expect(matchOffered("thirty two", ["30", "32"])).toBe("32");
+    expect(matchOffered("३२", ["30", "32"])).toBe("32");
+    expect(matchOffered("tees", ["30", "13"])).toBe("30");
+    expect(matchOffered("thirty two", ["32", "23"])).toBe("32");
+    expect(matchOffered("30", ["30", "13"])).toBeNull(); // the doubt itself
+    expect(matchOffered("thirty", ["30", "13"])).toBeNull();
+    expect(matchOffered("30 nahi 32", ["30", "32"])).toBeNull();
+    expect(matchOffered("31", ["30", "32"])).toBeNull();
+    expect(matchOffered("", ["30", "32"])).toBeNull();
+    expect(matchOffered("100g", ["100", "200"])).toBeNull(); // a size is not an answer
   });
 
   it("saying the number again (a clear Hindi word) completes the same command", async () => {

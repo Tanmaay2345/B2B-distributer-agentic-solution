@@ -14,18 +14,16 @@ import type { ReplyLanguage } from "@/server/voice/language";
 
 export type Lang = "hinglish" | "english";
 
-/** The quantity dialog's words (D-095): in English as designed, and in the language of the conversation otherwise. */
+/** The two-choice dialog's words (D-096): in English as designed, and in the language of the conversation otherwise. */
 export interface QuantityWords {
   title: string;
-  hint: string;
-  label: string;
-  confirm: string;
   back: string;
-  heard: string;
-  empty: string;
-  invalid: string;
-  zero: string;
-  tooLarge: (max: number) => string;
+  speak: string;
+  listening: string;
+  checking: string;
+  saving: string;
+  notHeard: string;
+  saveFailed: string;
 }
 
 /** Where the assistant is working: the retailer (and, when known, the line and field) a proposal targets. */
@@ -365,7 +363,7 @@ export const SAY = {
     voiceOff: "Is installation par awaaz se command band hai. Retailers page par tables khud edit kijiye.",
     micHelp: "Browser ke address bar mein microphone allow kijiye, phir dobara koshish kijiye.",
     micRequired: "Voice commands ke liye microphone ki permission zaroori hai.",
-    quantity: { title: "Quantity samajh nahi aayi", hint: "Aap kitni quantity karna chahte hain, yahan likhiye.", label: "Quantity", confirm: "Quantity confirm kijiye", back: "Wapas jaiye", heard: "Shayad yeh:", empty: "Quantity likhiye.", invalid: "Sirf number likhiye, jaise 32.", zero: "Quantity zero se zyada honi chahiye.", tooLarge: (n: number) => `Quantity ${n} se zyada nahi ho sakti.` },
+    quantity: { title: "Kaunsi quantity?", back: "Wapas jaiye", speak: "Bolkar bataiye", listening: "Sun rahe hain… number boliye", checking: "Dekh rahe hain…", saving: "Save ho raha hai…", notHeard: "Samajh nahi aaya. Phir se boliye ya ek number chuniye.", saveFailed: "Save nahi hua. Number chunkar phir koshish kijiye." },
     steps: { heard: "Suna", understood: "Samjha", found: "Table mein mila", confirm: "Aapke confirm ka intezaar", saved: "Save ho gaya" },
     undo: "Undo kijiye",
     orSay: "Ya mic dabakar boliye",
@@ -421,7 +419,7 @@ export const SAY = {
     voiceOff: "Voice commands are turned off on this installation. Edit the tables yourself on the Retailers page.",
     micHelp: "Allow the microphone for this site in the browser's address bar, then try again.",
     micRequired: "Microphone permission is required to use voice commands.",
-    quantity: { title: "I didn't catch the quantity", hint: "Please enter the quantity you want to update.", label: "Quantity", confirm: "Confirm quantity", back: "Go back", heard: "It may be:", empty: "Enter the quantity.", invalid: "Enter a number, for example 32.", zero: "The quantity must be more than zero.", tooLarge: (n: number) => `The quantity can be at most ${n}.` },
+    quantity: { title: "Which quantity did you mean?", back: "Go back", speak: "Say it instead", listening: "Listening… say the number", checking: "Checking…", saving: "Saving…", notHeard: "I didn't catch that. Say it again or tap a number.", saveFailed: "That did not save. Tap a number to try again." },
     steps: { heard: "Heard", understood: "Understood", found: "Found in the table", confirm: "Waiting for your confirmation", saved: "Saved" },
     undo: "Undo",
     orSay: "Or tap the microphone and say it",
@@ -582,7 +580,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone बीच में बंद हो गया, इसलिए recording नहीं भेजी गई। दोबारा कोशिश कीजिए।",
     micHelp: "Browser के address bar में microphone allow कीजिए, फिर दोबारा कोशिश कीजिए।",
     micRequired: "Voice commands के लिए microphone की permission ज़रूरी है।",
-    quantity: { title: "Quantity साफ़ सुनाई नहीं दी", hint: "आप कितनी quantity करना चाहते हैं, यहाँ लिखिए।", label: "Quantity", confirm: "Quantity confirm कीजिए", back: "वापस जाइए", heard: "शायद यह:", empty: "Quantity लिखिए।", invalid: "सिर्फ़ number लिखिए, जैसे 32।", zero: "Quantity शून्य से ज़्यादा होनी चाहिए।", tooLarge: (n: number) => `Quantity ${n} से ज़्यादा नहीं हो सकती।` },
+    quantity: { title: "कौन सी quantity?", back: "वापस जाइए", speak: "बोलकर बताइए", listening: "सुन रहे हैं… number बोलिए", checking: "देख रहे हैं…", saving: "Save हो रहा है…", notHeard: "समझ नहीं आया। फिर से बोलिए या एक number चुनिए।", saveFailed: "Save नहीं हुआ। Number चुनकर फिर कोशिश कीजिए।" },
     micFailed: (e) => `Microphone शुरू नहीं हो पाया: ${e}`,
     error: () => "कुछ गड़बड़ हो गई।",
     notRead: (name) => `"${name}" अभी read नहीं हुआ है।`,
@@ -609,7 +607,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone ਵਿੱਚੋਂ ਬੰਦ ਹੋ ਗਿਆ, ਇਸ ਲਈ recording ਨਹੀਂ ਭੇਜੀ ਗਈ। ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
     micHelp: "Browser ਦੇ address bar ਵਿੱਚ microphone allow ਕਰੋ, ਫਿਰ ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
     micRequired: "Voice commands ਲਈ microphone ਦੀ permission ਜ਼ਰੂਰੀ ਹੈ।",
-    quantity: { title: "Quantity ਸਾਫ਼ ਸੁਣਾਈ ਨਹੀਂ ਦਿੱਤੀ", hint: "ਤੁਸੀਂ ਕਿੰਨੀ quantity ਕਰਨੀ ਚਾਹੁੰਦੇ ਹੋ, ਇੱਥੇ ਲਿਖੋ।", label: "Quantity", confirm: "Quantity confirm ਕਰੋ", back: "ਵਾਪਸ ਜਾਓ", heard: "ਸ਼ਾਇਦ ਇਹ:", empty: "Quantity ਲਿਖੋ।", invalid: "ਸਿਰਫ਼ number ਲਿਖੋ, ਜਿਵੇਂ 32।", zero: "Quantity ਸਿਫ਼ਰ ਤੋਂ ਵੱਧ ਹੋਣੀ ਚਾਹੀਦੀ ਹੈ।", tooLarge: (n: number) => `Quantity ${n} ਤੋਂ ਵੱਧ ਨਹੀਂ ਹੋ ਸਕਦੀ।` },
+    quantity: { title: "ਕਿਹੜੀ quantity?", back: "ਵਾਪਸ ਜਾਓ", speak: "ਬੋਲ ਕੇ ਦੱਸੋ", listening: "ਸੁਣ ਰਹੇ ਹਾਂ… number ਬੋਲੋ", checking: "ਵੇਖ ਰਹੇ ਹਾਂ…", saving: "Save ਹੋ ਰਿਹਾ ਹੈ…", notHeard: "ਸਮਝ ਨਹੀਂ ਆਇਆ। ਫਿਰ ਬੋਲੋ ਜਾਂ ਇੱਕ number ਚੁਣੋ।", saveFailed: "Save ਨਹੀਂ ਹੋਇਆ। Number ਚੁਣ ਕੇ ਫਿਰ ਕੋਸ਼ਿਸ਼ ਕਰੋ।" },
     micFailed: (e) => `Microphone ਸ਼ੁਰੂ ਨਹੀਂ ਹੋ ਸਕਿਆ: ${e}`,
     error: () => "ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।",
     notRead: (name) => `"${name}" ਅਜੇ read ਨਹੀਂ ਹੋਇਆ।`,
@@ -636,7 +634,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone vichon band ho gaya, is layi recording nahi bheji gayi. Dubara koshish karo.",
     micHelp: "Browser de address bar vich microphone allow karo, pher dubara koshish karo.",
     micRequired: "Voice commands layi microphone di permission zaroori hai.",
-    quantity: { title: "Quantity samajh nahi aayi", hint: "Tusi kinni quantity karni chahunde ho, ithe likho.", label: "Quantity", confirm: "Quantity confirm karo", back: "Wapas jao", heard: "Shayad eh:", empty: "Quantity likho.", invalid: "Sirf number likho, jiven 32.", zero: "Quantity zero ton vadh honi chahidi hai.", tooLarge: (n: number) => `Quantity ${n} ton vadh nahi ho sakdi.` },
+    quantity: { title: "Kehdi quantity?", back: "Wapas jao", speak: "Bol ke dasso", listening: "Sun rahe haan… number bolo", checking: "Vekh rahe haan…", saving: "Save ho reha hai…", notHeard: "Samajh nahi aaya. Phir bolo ja ikk number chuno.", saveFailed: "Save nahi hoya. Number chun ke phir koshish karo." },
     micFailed: (e) => `Microphone shuru nahi ho sakya: ${e}`,
     error: () => "Kuch gadbad ho gayi.",
     notRead: (name) => `"${name}" aje read nahi hoya.`,

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ExtractionRejectedError, toReviewState, type ExtractionOutput } from "./extraction";
 import { normaliseUnit, parsePlainNumber } from "./fields";
-import { applyReviewOp, checkQuantityEntry, MAX_QUANTITY } from "./review";
+import { applyReviewOp } from "./review";
 import { validateReview } from "./validation";
 
 let n = 0;
@@ -176,19 +176,5 @@ describe("review operations", () => {
     const next = applyReviewOp(state, { op: "delete_group", groupId: state.groups[0].id }, newId).state;
     expect(next.rows).toHaveLength(1);
     expect(next.rows[0].groupId).toBeNull();
-  });
-});
-
-describe("a typed quantity (D-095)", () => {
-  it("takes what the server takes, as a plain number", () => {
-    expect(checkQuantityEntry("32")).toEqual({ ok: true, value: "32" });
-    expect(checkQuantityEntry(" 1,200 ")).toEqual({ ok: true, value: "1200" });
-    expect(checkQuantityEntry("2.5")).toEqual({ ok: true, value: "2.5" });
-    expect(checkQuantityEntry("१२")).toEqual({ ok: true, value: "12" });
-    expect(checkQuantityEntry(String(MAX_QUANTITY))).toEqual({ ok: true, value: String(MAX_QUANTITY) });
-  });
-
-  it.each([["", "empty"], ["  ", "empty"], ["abc", "invalid"], ["-5", "invalid"], ["1e3", "invalid"], ["12 box", "invalid"], ["0", "zero"], ["0.00", "zero"], [String(MAX_QUANTITY + 1), "too_large"]])("refuses %j", (text, reason) => {
-    expect(checkQuantityEntry(text)).toEqual({ ok: false, reason });
   });
 });

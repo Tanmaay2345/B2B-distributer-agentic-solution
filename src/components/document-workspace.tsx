@@ -328,19 +328,20 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
     return o;
   };
   const conversation = mode === "conversation";
-  const interpret = (transcriptionId: string | string[], requestId = newRequestId(), extra?: { carry?: Carry } & LanguageExtra) =>
+  const interpret = (transcriptionId: string | string[], requestId = newRequestId(), extra?: { carry?: Carry; offered?: string[] } & LanguageExtra) =>
     postJson<ActionOutcome>(`${base}/commands`, {
       // A command spoken with pauses arrives in parts (D-081): all of them, read as one sentence.
       ...(Array.isArray(transcriptionId) ? { transcriptionIds: transcriptionId } : { transcriptionId }),
       requestId,
       ...(conversation ? { directApply: true } : {}),
-      ...(commandContext() || extra?.carry || extra?.lastLanguage
-        ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}), ...(extra?.lastLanguage ? { lastLanguage: extra.lastLanguage } : {}) } }
+      ...(commandContext() || extra?.carry || extra?.lastLanguage || extra?.offered
+        ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}), ...(extra?.lastLanguage ? { lastLanguage: extra.lastLanguage } : {}), ...(extra?.offered ? { offered: extra.offered } : {}) } }
         : {}),
     }).then(settleApplied);
-  const voiceCommand = (text: string, extra?: { carry?: Carry; chosenValue?: string } & LanguageExtra) => {
-    const context = { ...extra, tapped: true }; // this path is only ever a button: nothing was spoken
-    return postJson<ActionOutcome>(`${base}/commands`, { text, requestId: newRequestId(), directApply: true, context: { ...commandContext(), ...context } }).then(settleApplied);
+  const voiceCommand = (text: string, extra?: { carry?: Carry; chosenValue?: string; requestId?: string } & LanguageExtra) => {
+    const { requestId = newRequestId(), ...rest } = extra ?? {};
+    const context = { ...rest, tapped: true }; // this path is only ever a button: nothing was spoken
+    return postJson<ActionOutcome>(`${base}/commands`, { text, requestId, directApply: true, context: { ...commandContext(), ...context } }).then(settleApplied);
   };
   const resolveClarification = async (clarificationId: string, candidateId: string, language?: LanguageExtra) => {
     try {

@@ -263,13 +263,17 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .dialog h2 { margin: 0 0 8px; font-size: 18px; }
 .dialog-question { font-size: 16px; margin: 0 0 8px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-/* The quantity question (D-095): a step in the conversation, so nothing in it is drawn as a warning. */
-.quantity-field { display: flex; flex-direction: column; gap: 4px; margin: 12px 0 0; }
-.quantity-field label { font-weight: 500; }
-.quantity-field input { box-sizing: border-box; width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--border-strong); border-radius: 8px; font: inherit; font-size: 20px; }
-.quantity-field input[aria-invalid="true"] { border-color: var(--danger); }
-.quantity-error { margin: 0; color: var(--danger); font-size: 14px; }
-.quantity-heard { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+/* Which of two quantities (D-096): a step in the conversation, so the two numbers are all there is to look at. */
+.quantity-options { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 16px 0 8px; }
+.quantity-option { min-height: 96px; border: 2px solid var(--agent-green, #7a9c6e); border-radius: 12px; background: var(--surface); color: inherit; font: inherit; font-size: 36px; font-weight: 600; cursor: pointer; }
+.quantity-option:hover:not(:disabled) { background: var(--ok-bg); }
+.quantity-option:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.quantity-option.selected { border-color: var(--accent); background: var(--ok-bg); }
+.quantity-option:disabled { cursor: default; }
+.quantity-option:disabled:not(.selected) { opacity: 0.5; }
+.quantity-state { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 28px; }
+.quantity-state p { margin: 0; }
+.quantity-error { color: var(--danger); font-size: 14px; }
 .btn.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
 .btn.danger-solid:hover:not(:disabled) { background: #8f1c13; }
 

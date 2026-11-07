@@ -7,7 +7,7 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
  * browser's native confirm, which is not styleable, not testable and showed past-tense
  * wording). Accessible: role="alertdialog", labelled, focus starts on Cancel (the safe
  * choice), Escape cancels, Tab stays inside the dialog, focus returns afterwards. A question that is not a warning
- * (`title`, `confirmClass`, `focusField`) uses the same dialog: see QuantityDialog.
+ * (`title`, `focusField`, no `onConfirm`) uses the same dialog: see QuantityDialog.
  */
 export function ConfirmDialog({
   question,
@@ -17,7 +17,6 @@ export function ConfirmDialog({
   busy,
   confirmDisabled = false,
   title = "Confirm change",
-  confirmClass = "danger-solid",
   focusField = false,
   footnote,
   onConfirm,
@@ -26,19 +25,19 @@ export function ConfirmDialog({
 }: {
   question: string;
   details?: string[];
-  confirmLabel: string;
+  /** With no `onConfirm`: the dialog's own content is the answer, and it has no confirm button. */
+  confirmLabel?: string;
   /** Label of the safe choice; change it when "Cancel" would be ambiguous (e.g. "Keep upload"). */
   cancelLabel?: string;
   busy: boolean;
   /** Keeps the confirm button disabled (e.g. until a required value is entered). */
   confirmDisabled?: boolean;
   title?: string;
-  confirmClass?: string;
-  /** Starts on the dialog's own field rather than on Cancel: for a question that is answered by typing. */
+  /** Starts on the dialog's own first choice rather than on Cancel: for a question and not a warning. */
   focusField?: boolean;
   /** Replaces the closing line; `null` leaves it out. */
   footnote?: ReactNode;
-  onConfirm: () => void;
+  onConfirm?: () => void;
   onCancel: () => void;
   /** Extra content between the question and the buttons (e.g. a value the employee must check). */
   children?: ReactNode;
@@ -51,7 +50,7 @@ export function ConfirmDialog({
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    (focusField ? boxRef.current?.querySelector("input") : null)?.focus();
+    (focusField ? boxRef.current?.querySelector<HTMLElement>("input, [data-first-choice]") : null)?.focus();
     if (!focusField) cancelRef.current?.focus();
     return () => previous?.focus?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once, as the dialog opens
@@ -89,9 +88,11 @@ export function ConfirmDialog({
           <button ref={cancelRef} className="btn" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </button>
-          <button ref={confirmRef} className={`btn ${confirmClass}`} onClick={onConfirm} disabled={busy || confirmDisabled}>
-            {busy ? "Working…" : confirmLabel}
-          </button>
+          {onConfirm && (
+            <button ref={confirmRef} className="btn danger-solid" onClick={onConfirm} disabled={busy || confirmDisabled}>
+              {busy ? "Working…" : confirmLabel}
+            </button>
+          )}
         </div>
       </div>
     </div>

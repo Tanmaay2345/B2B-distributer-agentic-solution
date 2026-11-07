@@ -20,10 +20,10 @@ import type { DemoPassDecision, ReadingLimits, ReservationDecision, ReservationO
 import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
 import { suggestByVariant } from "@/domain/spoken-variants";
 import { NOT_SAVED } from "./voice/codemix";
-import { doubtQuestion, mergeAlternatives, soundAlikeNumbers } from "./voice/number-doubt";
+import { doubtQuestion, matchOffered, mergeAlternatives, soundAlikeNumbers } from "./voice/number-doubt";
 import type { Carry, Missing } from "./voice/understand";
 import { detectLanguage, type LanguageContext, type ReplyLanguage } from "./voice/language";
-import { answerText, appliedText, approvalText, askText, clarifyText, completionSpoken, confirmText, declinedText, factsOf, navigateText, noQuantitySpoken, refusalText, readySpoken, reply as replyIn, workingText, type Reply } from "./voice/replies";
+import { answerText, appliedText, approvalText, askText, clarifyText, completionSpoken, confirmText, declinedText, factsOf, navigateText, notOfferedText, refusalText, readySpoken, reply as replyIn, whichQuantitySpoken, workingText, type Reply } from "./voice/replies";
 import type { ProposedAction } from "@/domain/orders";
 import { retailerKey, summariseRetailers, unplacedGroupIds, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
@@ -239,8 +239,10 @@ type ActionOutcomeBase =
       options?: string[];
       carry: Carry;
       transcript: string | null;
-      /** The quantity of one known line could not be read with confidence: the screen asks for it to be typed (D-095). */
-      enterQuantity?: boolean;
+      /** The quantity of one known line is one of exactly two numbers: the screen offers them as the only choices (D-096). */
+      chooseQuantity?: boolean;
+      /** A spoken answer to those choices settled nothing; they stay open. */
+      notOffered?: boolean;
       /** The line that question is about, as stored, when the words heard name exactly one. */
       quantityFor?: string;
     }
@@ -335,8 +337,9 @@ export interface CommandInput {
    * command was about (names, resolved again); `chosenValue`: a number the employee picked from the ones offered;
    * `lastLanguage`: the language of the previous reply, kept when this command gives no language signal (D-082).
    * `tapped`: a button sent this, so its words say nothing about the language the person speaks (D-094).
+   * `offered`: the two quantities on screen; these words are a spoken answer, and only one of them can come of it (D-096).
    */
-  context?: { focusedRowId?: string; carry?: Carry; chosenValue?: string; lastLanguage?: ReplyLanguage; tapped?: boolean };
+  context?: { focusedRowId?: string; carry?: Carry; chosenValue?: string; lastLanguage?: ReplyLanguage; tapped?: boolean; offered?: string[] };
   /** Voice-first screen (D-079): apply a complete, unambiguous, clearly heard change without asking again. */
   directApply?: boolean;
 }
@@ -480,11 +483,12 @@ function carryFromProposal(proposal: Proposal, review: NonNullable<Batch["review
 
 /** A number picked on screen, completing the previous command (D-079). */
 /**
- * Whether a question can be answered by typing a quantity (D-095): it is about the quantity, and `fromChosenValue` can
- * complete it. A new line with no unit yet cannot, and would otherwise be read as an update; a rate keeps its choices.
+ * Whether a question is exactly two possible quantities of one known line (D-096). With no number heard, or with more than
+ * two, there are not two honest choices, so it stays a spoken question. A new line with no unit cannot be completed by a
+ * number and would otherwise be read as an update; a rate keeps its own choices.
  */
-function asksForQuantity(missing: Missing, carry: Carry): boolean {
-  if (missing !== "which_number" && missing !== "value") return false;
+function asksWhichQuantity(missing: Missing, carry: Carry, options: string[] | undefined): boolean {
+  if (missing !== "which_number" || new Set(options).size !== 2) return false;
   if ((carry.field ?? "quantity") !== "quantity" || !carry.product) return false;
   return carry.action !== "add" || Boolean(carry.retailer && carry.unit);
 }
@@ -1704,9 +1708,11 @@ export class BatchService {
         break;
       case "ask":
         text = askText(l, { missing: outcome.missing, product: outcome.carry.product, retailer: outcome.carry.retailer, field: outcome.carry.field, value: outcome.carry.value, options: outcome.options, soundAlike: /^Did you mean/.test(outcome.message) });
-        if (asksForQuantity(outcome.missing, outcome.carry)) {
+        if (asksWhichQuantity(outcome.missing, outcome.carry, outcome.options)) {
+          const options = outcome.options!;
           const quantityFor = review ? storedLine(review, outcome.carry) : null;
-          return { ...outcome, enterQuantity: true, ...(quantityFor ? { quantityFor } : {}), language: ctx, reply: replyIn(ctx, text, undefined, noQuantitySpoken(l)) };
+          if (outcome.notOffered) text = notOfferedText(l, options);
+          return { ...outcome, chooseQuantity: true, ...(quantityFor ? { quantityFor } : {}), language: ctx, reply: replyIn(ctx, text, undefined, outcome.notOffered ? text : whichQuantitySpoken(l, options)) };
         }
         break;
       case "clarification_required":
@@ -1753,6 +1759,7 @@ export class BatchService {
       focusedRowId: input.context?.focusedRowId ?? null,
       ...(input.context?.carry ? { carry: input.context.carry } : {}),
       ...(input.context?.chosenValue ? { chosenValue: input.context.chosenValue } : {}),
+      ...(input.context?.offered ? { offered: input.context.offered } : {}),
     });
     if (input.requestId) {
       const existing = await this.deps.repo.findProposalByRequestId(batchId, input.requestId);
@@ -1787,11 +1794,20 @@ export class BatchService {
     if (!this.limiter.take(`interpret:${actor.orgId}:${actor.userId}`)) {
       throw new ServiceError("RATE_LIMITED", "Too many commands. Wait a minute and try again.");
     }
+    // A spoken answer to the two choices is matched here, with no model: it can only ever be one of them (D-096).
+    const offered = input.context?.offered;
+    const chosen = input.context?.chosenValue ?? (offered ? (matchOffered(text, offered) ?? undefined) : undefined);
+    const refuseAnswer = async (): Promise<ActionOutcome> => {
+      const message = "That answer was not one of the numbers offered.";
+      await this.auditRejection(batch, actor, via, text, transcriptionId, input.requestId, "needs_info", message);
+      return { status: "ask", missing: "which_number", message, options: offered, carry: carry ?? {}, transcript: text, notOffered: true };
+    };
     let interpretation;
     try {
       // A number chosen on screen completes the previous command; it is what the employee picked, not a recognition.
-      const chosen = input.context?.chosenValue;
-      interpretation = chosen && carry ? fromChosenValue(chosen, carry) : await interpreter.interpret(text, context);
+      if (chosen && carry) interpretation = fromChosenValue(chosen, carry);
+      else if (!input.context?.offered) interpretation = await interpreter.interpret(text, context);
+      else return await refuseAnswer();
     } catch (error) {
       if (error instanceof InterpreterError) throw new ServiceError("INTERPRETER_FAILED", error.message);
       console.error("interpreter error", error instanceof Error ? error.message : "unknown");
@@ -1856,7 +1872,7 @@ export class BatchService {
           nextCarry = interpretation.carry ?? carryOf(interpretation.action);
           // Older rules say nothing about certainty: only a number read without doubt counts (D-079).
           certain = interpretation.certain ?? (!alternatives?.length && notes.every((n) => /^Understood from|was read as/.test(n)));
-          if (input.context?.chosenValue) certain = true;
+          if (chosen) certain = true;
           if ("product" in action && typeof action.product === "object" && action.product.id === FOCUSED_LINE.id) {
             const focused = input.context?.focusedRowId;
             if (!focused || !review.rows.some((r) => r.id === focused)) {
@@ -1869,7 +1885,7 @@ export class BatchService {
           }
         }
         // Voice-first (D-079): a number that may have been misheard is asked about with the choices, never applied.
-        if (input.directApply && !input.context?.chosenValue && interpretation.kind === "action") {
+        if (input.directApply && !chosen && interpretation.kind === "action") {
           const value = spokenValue(action);
           // The structure-free reader already judged the number by how it was said ("tees" is clear, "30" may be 13);
           // the older rules did not, so every 13–19 / 30–90 they read is treated as a sound-alike (D-068).

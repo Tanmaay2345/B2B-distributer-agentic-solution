@@ -31,6 +31,8 @@ const Body = z
         lastLanguage: z.enum(["en", "hi", "hinglish", "pa", "pa-en"]).optional(),
         // Sent by a button, not spoken: the conversation keeps its language (D-094).
         tapped: z.boolean().optional(),
+        // The two quantities on screen: these words are a spoken answer, and only one of them can come of it (D-096).
+        offered: z.array(z.string().regex(/^\d+(?:\.\d+)?$/).max(20)).length(2).optional(),
       })
       .strict()
       .optional(),

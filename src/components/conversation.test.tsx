@@ -1147,7 +1147,7 @@ describe("the tables follow the real state (D-090)", () => {
     fireEvent.click(document.querySelector(".vf-confirm .btn:not(.primary)")!);
     await waitFor(() => expect(document.querySelector(".vf-pill-text")!.textContent).toBe("Nothing was changed"));
     expect(stages(onScene)).not.toContain("applying:update");
-    expect(stages(onScene).at(-1)).toBe("idle");
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("idle"));
   });
 
   it("a failure stops the agent at once and offers recovery; nothing is claimed", async () => {
@@ -1155,7 +1155,7 @@ describe("the tables follow the real state (D-090)", () => {
     const p = setup({ onScene, interpret: vi.fn(async () => Promise.reject(Object.assign(new Error("Could not reach the server."), { code: "NETWORK" }))) });
     await speakCommand();
     await screen.findByRole("button", { name: "Try again" });
-    expect(stages(onScene).at(-1)).toBe("idle");
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("idle"));
     expect(stages(onScene).some((s) => s.startsWith("done"))).toBe(false);
     expect(p.decide).not.toHaveBeenCalled();
   });
@@ -1165,7 +1165,7 @@ describe("the tables follow the real state (D-090)", () => {
     setup({ onScene, interpret: vi.fn(async (): Promise<Outcome> => ({ status: "clarification_required", slot: "product", query: "soap", reason: "ambiguous", candidates: [{ id: "r3", label: "Dettol" }, { id: "r9", label: "Lux" }], message: "x", transcript: "x", clarificationId: "c1" } as Outcome)) });
     await speakCommand();
     await screen.findByRole("group", { name: "Choose one" });
-    expect(stages(onScene).at(-1)).toBe("idle");
+    await waitFor(() => expect(stages(onScene).at(-1)).toBe("idle"));
   });
 
   it("repeated clicks start one recording and send one command", async () => {
@@ -1550,93 +1550,186 @@ describe("the agent is the focus once a command is sent (D-094)", () => {
   });
 });
 
-describe("a quantity that was not read with confidence (D-095)", () => {
-  const carry = { action: "update" as const, retailer: "Raju General Store", product: "Colgate 100g", field: "quantity" as const };
-  const asked = (extra: object = {}): Outcome => ({ status: "ask", missing: "which_number", message: "Did you mean 30 or 13?", options: ["30", "13"], carry: { ...carry, product: "colgate", retailer: "raju general store" }, quantityFor: "Colgate 100g · Raju General Store", transcript: "x", enterQuantity: true, reply: { text: "I heard 30 — did you mean 30 or 13?", spoken: "I didn't catch the quantity.", language: "en", speech: { language: "en-IN", voice: "Kaveri" } }, ...extra }) as Outcome;
+describe("two possible quantities (D-096)", () => {
+  const carry = { action: "update" as const, retailer: "raju general store", product: "colgate", field: "quantity" as const };
+  const asked = (extra: object = {}): Outcome => ({ status: "ask", missing: "which_number", message: "Did you mean 30 or 32?", options: ["30", "32"], carry, quantityFor: "Colgate 100g · Raju General Store", transcript: "x", chooseQuantity: true, reply: { text: "I heard 30 or 32.", spoken: "30 or 32?", language: "en", speech: { language: "en-IN", voice: "Kaveri" } }, ...extra }) as Outcome;
   const saved = (): Outcome => ({ status: "applied", proposal: { ...colgate30({ valueCheck: null } as Partial<Proposal>), status: "applied" } as Proposal, view: {} as never, transcript: "x", reply: { text: "Ho gaya! Colgate 100g ki quantity 32 kar di hai.", spoken: "Ho gaya, bhaiya.", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } }) as Outcome;
+  const notOffered = (): Outcome => asked({ notOffered: true, reply: { text: "I didn't catch that. Say 30 or 32, or tap one.", spoken: "I didn't catch that. Say 30 or 32, or tap one.", language: "en", speech: { language: "en-IN", voice: "Kaveri" } } });
   const dialog = () => screen.queryByRole("dialog");
-  const input = () => screen.getByLabelText("Quantity") as HTMLInputElement;
-  const words = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(([w]) => w as string);
-  const type = (v: string) => fireEvent.change(input(), { target: { value: v } });
-  const confirm = () => fireEvent.click(screen.getByRole("button", { name: "Confirm quantity" }));
+  const choices = () => [...document.querySelectorAll<HTMLButtonElement>(".quantity-option")];
+  const said = (fn: unknown) => (fn as ReturnType<typeof vi.fn>).mock.calls.map(([w]) => w as string);
   const open = async (o: Partial<Parameters<typeof ConversationPanel>[0]> = {}) => {
     const p = setup({ interpret: vi.fn(async () => asked()), command: vi.fn(async () => saved()), speak: vi.fn(async () => null), ...o });
     await speakCommand();
     await screen.findByRole("dialog");
     return p;
   };
+  /** The dialog's own listening, which starts once the question has been said. */
+  const listening = async (p: ReturnType<typeof setup>) => waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+  const answer = async (p: ReturnType<typeof setup>) => {
+    await listening(p);
+    await act(async () => p.mic.autoStop!());
+  };
 
-  it("opens the dialog as the server asks, in the designed words, with nothing filled in or sent", async () => {
-    const p = await open();
-    expect(screen.getByRole("heading", { name: "I didn't catch the quantity" })).toBeTruthy();
-    expect(screen.getByText("Please enter the quantity you want to update.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Go back" })).toBeTruthy();
+  it("shows exactly the two numbers the server returned, with the question and the line", async () => {
+    await open({ interpret: vi.fn(async () => asked({ options: ["17", "70"] })) });
+    expect(choices().map((b) => b.textContent)).toEqual(["17", "70"]);
+    expect(screen.getByRole("heading", { name: "Which quantity did you mean?" })).toBeTruthy();
     expect(screen.getByText("Colgate 100g · Raju General Store")).toBeTruthy();
-    expect(input().value).toBe("");
-    expect(document.activeElement).toBe(input());
+    expect(document.activeElement).toBe(choices()[0]);
+  });
+
+  it("has no text field and nothing to type into", async () => {
+    await open();
+    expect(dialog()!.querySelector("input, textarea, select")).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+  });
+
+  it.each([[0, "30"], [1, "32"]])("tapping choice %i sends that number, for that line, through the command path", async (i, value) => {
+    const p = await open();
+    fireEvent.click(choices()[i as number]);
+    await waitFor(() => expect(p.command).toHaveBeenCalledTimes(1));
+    expect(p.command).toHaveBeenCalledWith(value, { carry, chosenValue: value, requestId: expect.any(String), lastLanguage: "en" });
+    await waitFor(() => expect(dialog()).toBeNull());
+  });
+
+  it("nothing is sent or saved by opening it", async () => {
+    const p = await open();
     expect(p.command).not.toHaveBeenCalled();
-    await waitFor(() => expect(words(p.speak as never)).toEqual(["I didn't catch the quantity."]));
+    expect(p.decide).not.toHaveBeenCalled();
   });
 
-  it("the button goes, the card steps aside, and no recording can start while it is open", async () => {
-    const p = await open();
+  it("the button stays hidden while it is open, while listening and while an answer is checked", async () => {
+    let reply!: (o: Outcome) => void;
+    const interpret = vi.fn<() => Promise<Outcome>>().mockResolvedValueOnce(asked()).mockImplementationOnce(() => new Promise((r) => (reply = r)));
+    const p = await open({ interpret });
     expect(document.querySelector(".vf-pill")).toBeNull();
-    expect(document.querySelector(".vf-status")).toBeNull();
     expect((document.querySelector(".vf-card") as HTMLElement).hidden).toBe(true);
-    expect(document.querySelector(".vf-numbers")).toBeNull();
-    expect(p.startRecording).toHaveBeenCalledTimes(1); // only the command itself
+    await listening(p);
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(dialog()).toBeTruthy();
+    await act(async () => p.mic.autoStop!());
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(2));
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(dialog()).toBeTruthy();
+    expect(choices().every((b) => b.disabled)).toBe(true);
+    await act(async () => reply(notOffered()));
   });
 
-  it("only with the server's say-so: an ordinary question stays a question", async () => {
-    setup({ interpret: vi.fn(async () => asked({ enterQuantity: undefined })), command: vi.fn(async () => saved()) });
-    await speakCommand();
-    await waitFor(() => expect(document.querySelector(".vf-numbers")).toBeTruthy());
-    expect(dialog()).toBeNull();
-    expect(document.querySelector(".vf-pill")).toBeTruthy();
+  it("a spoken answer goes to the server with the two numbers, and the server's match saves it", async () => {
+    const interpret = vi.fn<(id: string | string[], r?: string, extra?: object) => Promise<Outcome>>().mockResolvedValueOnce(asked()).mockResolvedValueOnce(saved());
+    const p = await open({ interpret: interpret as never });
+    await answer(p);
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(2));
+    expect(interpret.mock.calls[1][2]).toMatchObject({ offered: ["30", "32"], carry });
+    await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(said(p.speak)).toContain("Ho gaya, bhaiya."));
   });
 
-  it.each([
-    ["", "Enter the quantity."],
-    ["   ", "Enter the quantity."],
-    ["abc", "Enter a number, for example 32."],
-    ["-5", "Enter a number, for example 32."],
-    ["1e3", "Enter a number, for example 32."],
-    ["0", "The quantity must be more than zero."],
-    ["0.0", "The quantity must be more than zero."],
-    ["100001", "The quantity can be at most 100000."],
-  ])("refuses %j and sends nothing", async (value, message) => {
+  it("listens only after the question has been said, never over it", async () => {
+    let finish!: (v: null) => void;
+    const speak = vi.fn(() => new Promise<null>((r) => (finish = r)));
+    const p = await open({ speak });
+    await waitFor(() => expect(speak).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(p.startRecording).toHaveBeenCalledTimes(1); // the command itself
+    await act(async () => finish(null));
+    await listening(p);
+  });
+
+  it("an unclear answer keeps it open and asks again; nothing is saved", async () => {
+    const interpret = vi.fn<() => Promise<Outcome>>().mockResolvedValueOnce(asked()).mockResolvedValueOnce(notOffered());
+    const p = await open({ interpret });
+    await answer(p);
+    expect(await screen.findByText("I didn't catch that. Say 30 or 32, or tap one.")).toBeTruthy();
+    expect(dialog()).toBeTruthy();
+    expect(choices().map((b) => b.textContent)).toEqual(["30", "32"]);
+    expect(p.command).not.toHaveBeenCalled();
+  });
+
+  it("silence is not an answer: it stays open, and listening again is a choice", async () => {
+    const stop = vi.fn(async () => Promise.reject(new Error("Too short")));
     const p = await open();
-    type(value);
-    confirm();
-    expect(screen.getByRole("alert").textContent).toBe(message);
-    expect(input().getAttribute("aria-invalid")).toBe("true");
+    await listening(p);
+    p.mic.stop.mockImplementationOnce(stop);
+    await act(async () => p.mic.autoStop!());
+    await screen.findByRole("button", { name: "Say it instead" });
     expect(dialog()).toBeTruthy();
     expect(p.command).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Say it instead" }));
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(3));
   });
 
-  it("the message clears as soon as the number is corrected", async () => {
-    await open();
-    confirm();
-    expect(screen.getByRole("alert")).toBeTruthy();
-    type("3");
-    expect(screen.queryByRole("alert")).toBeNull();
+  it("speech that fails to transcribe keeps it open, and says nothing of success", async () => {
+    const transcribe = vi.fn<() => Promise<Transcription>>().mockResolvedValueOnce({ id: "t1", transcript: "x" } as Transcription).mockRejectedValueOnce(Object.assign(new Error("x"), { code: "SPEECH_FAILED" }));
+    const p = await open({ transcribe: transcribe as never });
+    await answer(p);
+    await screen.findByText("I didn't catch that. Say it again or tap a number.");
+    expect(dialog()).toBeTruthy();
+    expect(said(p.speak).join(" ")).not.toMatch(/ho gaya/i);
   });
 
-  it("a number that was heard only fills the field: nothing is sent until it is confirmed", async () => {
+  it("the microphone is not opened by itself once permission has gone", async () => {
+    const b = { known: "granted" as const, current: async () => "granted" as const, subscribe: () => () => {}, request: async () => {} };
+    let change = () => {};
+    let state: "granted" | "prompt" = "granted";
+    const p = await open({ microphone: { ...b, current: async () => state, subscribe: (fn: () => void) => ((change = fn), () => {}) } as never, speak: vi.fn(async () => { state = "prompt"; change(); await new Promise((r) => setTimeout(r, 20)); return null; }) });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Say it instead" })).toBeNull());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(p.startRecording).toHaveBeenCalledTimes(1);
+  });
+
+  it("two quick taps save once; the other number cannot be chosen while it saves", async () => {
+    let save!: (o: Outcome) => void;
+    const p = await open({ command: vi.fn(() => new Promise<Outcome>((r) => (save = r))) });
+    const [first, second] = choices();
+    fireEvent.click(first);
+    fireEvent.click(first);
+    fireEvent.click(second);
+    await waitFor(() => expect(first.disabled).toBe(true));
+    expect(p.command).toHaveBeenCalledTimes(1);
+    expect(first.classList.contains("selected")).toBe(true);
+    expect(first.getAttribute("aria-pressed")).toBe("true");
+    expect(second.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Go back" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("Saving…")).toBeTruthy();
+    expect(said(p.speak).join(" ")).not.toMatch(/ho gaya/i);
+    await act(async () => save(saved()));
+    await waitFor(() => expect(said(p.speak)).toContain("Ho gaya, bhaiya."));
+    expect(dialog()).toBeNull();
+    expect(document.querySelector(".agent-done")).toBeNull();
+  });
+
+  it("a failed save keeps it open with a reason, never says success, and a retry reuses its request id", async () => {
+    const command = vi.fn<(t: string, e?: { requestId?: string }) => Promise<Outcome>>().mockRejectedValueOnce(Object.assign(new Error("No connection"), { code: "NETWORK" })).mockResolvedValueOnce(saved());
+    const p = await open({ command: command as never });
+    fireEvent.click(choices()[1]);
+    await screen.findByText("That did not save. Tap a number to try again.");
+    expect(dialog()).toBeTruthy();
+    expect(said(p.speak).join(" ")).not.toMatch(/ho gaya/i);
+    expect(choices()[1].disabled).toBe(false);
+    fireEvent.click(choices()[1]);
+    await waitFor(() => expect(command).toHaveBeenCalledTimes(2));
+    expect(command.mock.calls[1][1]!.requestId).toBe(command.mock.calls[0][1]!.requestId);
+    await waitFor(() => expect(said(p.speak)).toContain("Ho gaya, bhaiya."));
+  });
+
+  it("the server's own refusal is shown in the dialog", async () => {
+    await open({ command: vi.fn(async () => Promise.reject(Object.assign(new Error("Quantity 999999 is above the allowed maximum."), { code: "VALIDATION_FAILED" }))) });
+    fireEvent.click(choices()[0]);
+    await screen.findByText("Quantity 999999 is above the allowed maximum.");
+    expect(dialog()).toBeTruthy();
+  });
+
+  it("going back stops listening, changes nothing and restores the button", async () => {
     const p = await open();
-    fireEvent.click(screen.getByRole("button", { name: "13" }));
-    expect(input().value).toBe("13");
-    expect(p.command).not.toHaveBeenCalled();
-  });
-
-  it("going back closes it, changes nothing, restores the button and forgets the question", async () => {
-    const p = await open();
+    await listening(p);
     fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Listening"));
     expect(dialog()).toBeNull();
+    expect(p.mic.cancel).toHaveBeenCalled();
     expect(p.command).not.toHaveBeenCalled();
-    fireEvent.click(document.querySelector(".vf-pill")!);
-    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
   });
 
   it("Escape is the same as going back", async () => {
@@ -1646,47 +1739,17 @@ describe("a quantity that was not read with confidence (D-095)", () => {
     expect(document.querySelector(".vf-pill")).toBeTruthy();
   });
 
-  it("the typed number answers the server's question for the same line, and success is said once it is saved", async () => {
-    let save!: (o: Outcome) => void;
-    const p = await open({ command: vi.fn(() => new Promise<Outcome>((r) => (save = r))) });
-    (p.speak as ReturnType<typeof vi.fn>).mockClear();
-    type("1,200");
-    fireEvent.keyDown(input(), { key: "Enter" });
-    await waitFor(() => expect(p.command).toHaveBeenCalledWith("1200", { carry: { ...carry, product: "colgate", retailer: "raju general store" }, chosenValue: "1200", lastLanguage: "en" }));
-    await waitFor(() => expect(dialog()).toBeNull());
-    expect(document.querySelector(".vf-pill")).toBeNull(); // the agent is at work
-    expect(words(p.speak as never).join(" ")).not.toMatch(/ho gaya/i);
-    await act(async () => save(saved()));
-    await waitFor(() => expect(words(p.speak as never)).toEqual(["Ho gaya, bhaiya."]));
-    expect(document.querySelector(".vf-pill")).toBeNull();
-    expect(document.querySelector(".agent-done")).toBeNull();
-  });
-
-  it("a failed save never says success, and can be tried again", async () => {
-    const p = await open({ command: vi.fn(async () => Promise.reject(Object.assign(new Error("No connection"), { code: "NETWORK" }))) });
-    type("32");
-    confirm();
-    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Couldn't complete that action"));
-    expect(words(p.speak as never).join(" ")).not.toMatch(/ho gaya/i);
-    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  it("only with the server's say-so: any other question stays a spoken question", async () => {
+    setup({ interpret: vi.fn(async () => asked({ chooseQuantity: undefined, options: undefined, missing: "value" })), command: vi.fn(async () => saved()) });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("I need a little more information"));
     expect(dialog()).toBeNull();
   });
 
-  it("if the server refuses the number, the question comes back with its reason", async () => {
-    const p = await open({ command: vi.fn(async () => Promise.reject(Object.assign(new Error("Quantity must be greater than zero."), { code: "VALIDATION_FAILED" }))) });
-    type("32");
-    confirm();
-    await screen.findByRole("dialog");
-    expect(screen.getByRole("alert").textContent).toBe("Quantity must be greater than zero.");
-    expect(document.querySelector(".vf-pill")).toBeNull();
-    expect(words(p.speak as never).join(" ")).not.toMatch(/ho gaya/i);
-  });
-
   it("follows the language of the conversation", async () => {
-    const hinglish = { reply: { text: "Maine 30 suna — 30 ya 13?", spoken: "Quantity sunai nahi di, bhaiya.", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } };
+    const hinglish = { reply: { text: "30 ya 32?", spoken: "30 ya 32, bhaiya?", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } };
     setup({ initialLang: undefined, interpret: vi.fn(async () => asked(hinglish)), command: vi.fn(async () => saved()) });
     await speakCommand("Rokiye aur bhejiye");
-    expect(await screen.findByRole("heading", { name: "Quantity samajh nahi aayi" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Quantity confirm kijiye" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Kaunsi quantity?" })).toBeTruthy();
   });
 });

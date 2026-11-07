@@ -6,6 +6,7 @@
  *   "thirty for Raju" heard as "34 Raju": added by the rule interpreter, which sees the missing "for".
  *   Hindi / Punjabi words: "saat" (7) / "saath" (60), "satt" (7) / "sattar" (70) — added where the word is read.
  */
+import { asciiDigits, findNumbers } from "./numbers";
 
 /** 13↔30 … 19↔90, for whole numbers only. */
 export function soundAlikeNumbers(value: string): string[] {
@@ -37,4 +38,21 @@ export function mergeAlternatives(value: string, ...lists: (string[] | undefined
   const out: string[] = [];
   for (const v of lists.flat()) if (v !== undefined && Number(v) !== Number(value) && !out.includes(v)) out.push(v);
   return out;
+}
+
+/**
+ * Matches a spoken answer against the numbers offered (D-096). Read by the same deterministic number reader as a command,
+ * so no model is called, and nothing is chosen unless the answer settles it: exactly one number was said, it is one of
+ * those offered, and it could not itself be the other one. "30" for 30 or 13 is the doubt it was asked to resolve, so it
+ * is refused; "tees" is clear. Anything else returns null, and the question stays open.
+ */
+export function matchOffered(text: string, offered: string[]): string | null {
+  const tokens = asciiDigits(text).toLowerCase().replace(/[^\p{L}\p{N}.\s]/gu, " ").split(/\s+/).map((w) => w.replace(/\.$/, "")).filter(Boolean);
+  const heard = findNumbers(tokens).filter((n) => !n.size);
+  const values = new Set(heard.map((n) => n.value));
+  if (values.size !== 1) return null;
+  const match = offered.find((o) => Number(o) === heard[0].value);
+  if (match === undefined) return null;
+  const others = offered.filter((o) => o !== match).map(Number);
+  return heard.some((n) => n.alternatives.some((alt) => others.includes(Number(alt)))) ? null : match;
 }

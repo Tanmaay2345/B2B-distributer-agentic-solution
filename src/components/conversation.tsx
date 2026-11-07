@@ -88,6 +88,9 @@ const TRANSIENT = new Set(["NETWORK", "SPEECH_FAILED", "RATE_LIMITED", "INTERNAL
 /** The shared microphone messages offer typing instead, which this screen does not have. */
 const noTyping = (message: string) => message.replace(/,? or type the command instead/i, "").replace(/\s*Type the command instead\./i, "");
 const MUTE_KEY = "assistant-muted";
+/** Listening for the answer to two choices (D-096): one short phrase, so it ends soon after it, and it gives up sooner. */
+const ANSWER_ENDPOINT: Partial<EndpointConfig> = { endOfSpeechMs: 1400, noSpeechTimeoutMs: 7000, maxRecordingMs: 10000 };
+const MAX_ANSWER_TRIES = 2;
 /** How long the saved change stays on screen at least: `voice-reveal` in globals.css. */
 const DONE_MS = 5000;
 function saved(key: string): string | null {
@@ -139,9 +142,9 @@ export function ConversationPanel({
   /** `prefix`: the words of earlier parts of the same command; the answer says whether all of it is complete (D-081). */
   transcribe: (audio: Uint8Array, requestId?: string, prefix?: string) => Promise<Transcription & { complete?: boolean | null; heardLanguage?: HeardLanguage }>;
   /** A transcription → POST /api/batches/:id/commands { transcriptionId }. */
-  interpret: (transcriptionId: string | string[], requestId?: string, extra?: { carry?: Carry } & LanguageExtra) => Promise<ActionOutcome>;
+  interpret: (transcriptionId: string | string[], requestId?: string, extra?: { carry?: Carry; offered?: string[] } & LanguageExtra) => Promise<ActionOutcome>;
   /** A command without a recording (D-079): a number chosen on screen, or "undo"; same server path, applied when clear. */
-  command?: (text: string, extra?: { carry?: Carry; chosenValue?: string } & LanguageExtra) => Promise<ActionOutcome>;
+  command?: (text: string, extra?: { carry?: Carry; chosenValue?: string; requestId?: string } & LanguageExtra) => Promise<ActionOutcome>;
   /** Confirms or rejects on the server; resolves with the proposal actually applied (a corrected number) and the reply. */
   decide: (proposal: Proposal, confirm: boolean, confirmedValue?: string, language?: LanguageExtra) => Promise<(Proposal & { reply?: ServerReply }) | void>;
   resolveClarification: (clarificationId: string, candidateId: string, language?: LanguageExtra) => Promise<ActionOutcome>;
@@ -208,10 +211,20 @@ export function ConversationPanel({
   /** The last change applied by voice, for the Undo button. */
   const [lastApplied, setLastApplied] = useState<Proposal | null>(null);
   /** A question about one part of a command (D-079), with the numbers to choose from when the number is in doubt. */
-  const [asked, setAsked] = useState<{ options?: string[]; carry: Carry; enterQuantity?: boolean; quantityFor?: string } | null>(null);
-  /** The server's refusal of a typed quantity, shown in the dialog that is reopened for it (D-095). */
+  const [asked, setAsked] = useState<{ options?: string[]; carry: Carry; chooseQuantity?: boolean; quantityFor?: string } | null>(null);
+  /** Why the two choices are still open: an answer that settled nothing, or a save that failed (D-096). */
   const [quantityError, setQuantityError] = useState<string | null>(null);
-  const quantityOpen = phase === "asking" && Boolean(asked?.enterQuantity) && Boolean(command);
+  /** The number being saved; while set, nothing else can be chosen. */
+  const [chosenQuantity, setChosenQuantity] = useState<string | null>(null);
+  const choosing = useRef(false);
+  /** One request id per number per question: trying again after a lost answer cannot save twice. */
+  const choiceIds = useRef(new Map<string, string>());
+  /** Listening for the answer is offered this many times by itself, so the microphone does not stay open. */
+  const answerTries = useRef(0);
+  const [listenAfterSpeech, setListenAfterSpeech] = useState(0);
+  // The dialog stays through recording and transcribing an answer: those are part of answering it.
+  const answering = phase === "listening" || phase === "transcribing" || phase === "thinking";
+  const quantityOpen = (phase === "asking" || answering) && Boolean(asked?.chooseQuantity) && Boolean(command);
   const quantityOpenRef = useRef(quantityOpen);
   quantityOpenRef.current = quantityOpen;
   /** What the conversation is about (the server's names), sent with the next command so it can leave parts out. */
@@ -352,6 +365,7 @@ export function ConversationPanel({
   function respond(o: ActionOutcome) {
     onAttention([]);
     setAsked(null);
+    setQuantityError(null);
     const r = reviewRef.current;
     // The server's reply, in the language of this command (D-082); the words below are for a server without one.
     const server = o.reply;
@@ -375,9 +389,16 @@ export function ConversationPanel({
         return;
       }
       case "ask": {
-        setAsked({ options: o.options, carry: o.carry, enterQuantity: o.enterQuantity, quantityFor: o.quantityFor });
+        setAsked({ options: o.options, carry: o.carry, chooseQuantity: o.chooseQuantity, quantityFor: o.quantityFor });
+        if (o.notOffered) setQuantityError(server?.text ?? say_.quantity.notHeard);
+        else {
+          choiceIds.current.clear();
+          answerTries.current = 0;
+        }
         tell({ text: server?.text ?? askText(o.missing, o.message, o.carry, o.options, lang), spoken: server?.spoken, tone: "warn", language });
         setPhase("asking");
+        // Once the question has been said the answer can be spoken, without a click (D-096): only after that, never over it.
+        if (o.chooseQuantity) void speechQueue.current.then(() => setListenAfterSpeech((n) => n + 1));
         return;
       }
       case "proposal_created": {
@@ -456,6 +477,7 @@ export function ConversationPanel({
 
   /** An error is said and shown; Retry sends the same recording or command again when that can help. */
   function failed(e: unknown, again: () => void) {
+    if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
     const err = e as ApiError;
     tell(errorReply(err));
     setRetry(() => (TRANSIENT.has(err.code) ? again : () => void startListening()));
@@ -465,21 +487,26 @@ export function ConversationPanel({
   /** Set before the first await: the microphone takes a moment to open, and a second click must not open another. */
   const opening = useRef(false);
   async function startListening() {
-    if (recorder.current || opening.current || quantityOpenRef.current) return;
+    if (recorder.current || opening.current) return;
     opening.current = true;
+    // Answering the two choices (D-096): the question stays, and a short answer needs neither the long pause nor checking.
+    const answer = quantityOpenRef.current;
     stopSpeaking(); // the employee may speak over a reply
     if (doneTimer.current) clearTimeout(doneTimer.current);
-    setAsked(null);
+    if (!answer) {
+      setAsked(null);
+      setHeard(null);
+      setReply(null);
+    }
+    setQuantityError(null);
     setRetry(null);
-    setHeard(null);
-    setReply(null);
     setVoiceNote(null);
     setListen(null);
     setChecking(null);
     pieces.current = [];
     listenGen.current++;
     finishWhenQuiet.current = false;
-    const ep = new Endpointer(endpoint);
+    const ep = new Endpointer(answer ? { ...endpoint, ...ANSWER_ENDPOINT } : endpoint);
     endpointer.current = ep;
     try {
       recorder.current = await startRecording(
@@ -494,12 +521,16 @@ export function ConversationPanel({
             // Complete — but the person went on: keep listening; quiet long enough: done.
             if (ep.speechSinceCut) finishWhenQuiet.current = false;
             else if (st.pauseMs >= ep.config.confirmQuietMs) void stopRef.current();
-          } else if (st.segmentReady && !inflight.current) void sendPartRef.current();
+          } else if (st.segmentReady && !inflight.current && !answer) void sendPartRef.current();
         },
         () => void interruptedRef.current(),
       );
       setPhase("listening");
     } catch (e) {
+      if (answer) {
+        answerTries.current = MAX_ANSWER_TRIES;
+        return backToChoices(say_.quantity.notHeard);
+      }
       tell({ text: say_.micFailed(noTyping(startFailureMessage(e))), tone: "error", detail: say_.micHelp });
       setRetry(() => () => void startListening());
       setPhase("error");
@@ -643,6 +674,7 @@ export function ConversationPanel({
     const rest = ep?.remainingParts() ?? null;
     if (!rest && pieces.current.length === 0 && ep?.decision === "no_speech") {
       rec.cancel();
+      if (quantityOpenRef.current) return backToChoices(null); // silence is not an answer: the choices are still there
       tell({ text: say_.heardNothingSilent, tone: "warn" });
       setPhase("notice");
       return;
@@ -654,6 +686,7 @@ export function ConversationPanel({
         audio = await rec.stop(rest ?? undefined);
       } catch (e) {
         if (pieces.current.length === 0) {
+          if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
           // Too short or silent: nothing was sent.
           tell({ text: say_.error(noTyping((e as Error).message)), tone: "error" });
           setRetry(() => () => void startListening());
@@ -676,6 +709,7 @@ export function ConversationPanel({
   function interrupted() {
     if (!recorder.current) return;
     abandonListening();
+    if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
     tell({ text: say_.micInterrupted, tone: "error", detail: say_.micHelp });
     setRetry(() => () => void startListening());
     setPhase("error");
@@ -704,6 +738,7 @@ export function ConversationPanel({
     const all = pieces.current;
     pieces.current = [];
     if (all.length === 0) {
+      if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
       tell({ text: say_.heardNothing, tone: "warn" });
       setPhase("notice");
       return;
@@ -716,7 +751,9 @@ export function ConversationPanel({
   async function understand(transcriptionId: string | string[], requestId: string) {
     setPhase("thinking");
     try {
-      respond(await interpret(transcriptionId, requestId, { carry: carry.current, ...languageExtra() }));
+      // An answer to the two choices says so, and the server can then only take one of them (D-096).
+      const offered = quantityOpenRef.current ? asked?.options : undefined;
+      respond(await interpret(transcriptionId, requestId, { carry: carry.current, ...languageExtra(), ...(offered ? { offered } : {}) }));
     } catch (e) {
       failed(e, () => void understand(transcriptionId, requestId));
     }
@@ -775,25 +812,43 @@ export function ConversationPanel({
     }
   }
 
+  /** The two choices stay open when an answer settled nothing: nothing was saved, and asking again is the whole recovery. */
+  function backToChoices(problem: string | null) {
+    setQuantityError(problem);
+    setPhase("asking");
+  }
+
   /**
-   * A typed quantity is the answer to the server's question: the same request as a number chosen on screen, so it is
-   * validated, audited and saved as any other change. If the server refuses the number, the question is asked again.
+   * A tap is the answer to the server's question: the same request as any number chosen on screen, so it is validated,
+   * audited and saved as any other change. It can run once at a time, and a retry reuses its request id, so the server
+   * returns what it did rather than doing it again (D-096). The dialog stays, showing the number, until the server answers.
    */
-  function confirmQuantity(value: string) {
+  async function chooseQuantity(value: string) {
     const question = asked;
-    if (!question) return;
+    if (!question || !command || choosing.current) return;
+    choosing.current = true;
+    setChosenQuantity(value);
     setQuantityError(null);
-    void sendCommand(value, { carry: question.carry, chosenValue: value }, (e) => {
-      if (e.code !== "VALIDATION_FAILED") return false;
-      setAsked(question);
-      setQuantityError(e.message);
-      setPhase("asking");
-      return true;
-    });
+    stopSpeaking();
+    if (recorder.current) abandonListening();
+    setPhase("asking");
+    const requestId = choiceIds.current.get(value) ?? newRequestId();
+    choiceIds.current.set(value, requestId);
+    try {
+      respond(await command(value, { carry: question.carry, chosenValue: value, requestId, ...languageExtra() }));
+    } catch (e) {
+      const err = e as ApiError;
+      readAloud(sayIn(lastLanguage.current ?? replyLang).quantity.saveFailed, lastLanguage.current ?? undefined);
+      backToChoices(err.code === "VALIDATION_FAILED" ? err.message : say_.quantity.saveFailed);
+    } finally {
+      choosing.current = false;
+      setChosenQuantity(null);
+    }
   }
 
   /** Going back drops the whole question: nothing was changed, and the next command starts afresh. */
   function cancelQuantity() {
+    abandonListening();
     stopSpeaking();
     carry.current = undefined;
     setAsked(null);
@@ -863,7 +918,7 @@ export function ConversationPanel({
   const crumbs = current && (decisionOpen || phase === "applying" || phase === "done") ? focusLabel(current, currentReview.current ?? review, lang) : [];
   // The tables follow this state and nothing else (D-090).
   const found = phase === "info" && reply?.items?.some((i) => i.target?.rowId) ? reply.items.flatMap((i) => (i.target ? [i.target] : [])) : null;
-  const scene = voiceScene({ phase, proposal: current, review: currentReview.current ?? review, found, direct, failed: reply?.tone === "error" });
+  const scene = voiceScene({ phase: quantityOpen ? "asking" : phase, proposal: current, review: currentReview.current ?? review, found, direct, failed: reply?.tone === "error" });
   const sceneKey = JSON.stringify(scene);
   useEffect(() => {
     onScene?.(scene);
@@ -878,6 +933,15 @@ export function ConversationPanel({
   const agentWorking = phase === "transcribing" || phase === "thinking" || phase === "applying";
   // The quantity dialog (D-095) has the screen to itself: no button, no card, and no recording can start behind it.
   const buttonAway = voiceEnabled && (agentWorking || phase === "done" || quantityOpen);
+  // Listening for the answer starts by itself once the question has been said, and at most twice: the person has just
+  // spoken to the assistant and it has asked them something. Silence sends nothing.
+  useEffect(() => {
+    if (!listenAfterSpeech || !quantityOpen || phase !== "asking" || speaking || chosenQuantity !== null) return;
+    if (mic.state !== "granted" || answerTries.current >= MAX_ANSWER_TRIES) return;
+    answerTries.current += 1;
+    void startListening();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once for each question said
+  }, [listenAfterSpeech]);
   const pill = useRef<HTMLButtonElement>(null);
   const wasAway = useRef(false);
   useEffect(() => {
@@ -1057,13 +1121,17 @@ export function ConversationPanel({
         </div>
         )}
       </div>
-      {quantityOpen && asked && (
+      {quantityOpen && asked?.options && (
         <QuantityDialog
           words={say_.quantity}
           about={asked.quantityFor ?? [asked.carry.product, asked.carry.retailer].filter(Boolean).join(" · ")}
-          heard={asked.options}
+          options={[asked.options[0], asked.options[1]]}
+          chosen={chosenQuantity}
+          busy={chosenQuantity !== null || phase === "transcribing" || phase === "thinking"}
+          listening={listening}
           error={quantityError}
-          onConfirm={confirmQuantity}
+          onChoose={(value) => void chooseQuantity(value)}
+          onListen={mic.state === "granted" && voiceEnabled ? () => void startListening() : undefined}
           onCancel={cancelQuantity}
         />
       )}

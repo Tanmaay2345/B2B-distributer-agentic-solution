@@ -137,9 +137,15 @@ export function completionSpoken(l: L, f: ChangeFacts): string {
   return COMPLETE[l];
 }
 
-/** Said aloud as the quantity dialog opens (D-095): the question is on screen, and nothing about it sounds like an error. */
-const NO_QUANTITY: Record<L, string> = { en: "I didn't catch the quantity.", hi: "Quantity साफ़ सुनाई नहीं दी।", hinglish: "Quantity sunai nahi di, bhaiya.", pa: "Quantity ਸਾਫ਼ ਸੁਣਾਈ ਨਹੀਂ ਦਿੱਤੀ।", "pa-en": "Quantity saaf sunai nahi ditti." };
-export const noQuantitySpoken = (l: L) => NO_QUANTITY[l];
+/** Said aloud as the two choices open (D-096): the question itself, and a word that says it can be answered by voice. */
+export function whichQuantitySpoken(l: L, [a, b]: string[]): string {
+  return { en: `${a} or ${b}?`, hi: `${a} या ${b}, भैया?`, hinglish: `${a} ya ${b}, bhaiya?`, pa: `${a} ਜਾਂ ${b} ਜੀ?`, "pa-en": `${a} ja ${b} ji?` }[l];
+}
+
+/** An answer that settled nothing: the choices are said again, and nothing was changed. */
+export function notOfferedText(l: L, [a, b]: string[]): string {
+  return { en: `I didn't catch that. Say ${a} or ${b}, or tap one.`, hi: `समझ नहीं आया। ${a} या ${b} बोलिए, या एक चुनिए।`, hinglish: `Samajh nahi aaya. ${a} ya ${b} boliye, ya ek chuniye.`, pa: `ਸਮਝ ਨਹੀਂ ਆਇਆ। ${a} ਜਾਂ ${b} ਬੋਲੋ, ਜਾਂ ਇੱਕ ਚੁਣੋ।`, "pa-en": `Samajh nahi aaya. ${a} ja ${b} bolo, ja ikk chuno.` }[l];
+}
 
 /** Said aloud when a change is ready but not made: it never sounds finished (D-094). The card shows the full question. */
 const READY: Record<L, string> = { en: "It's ready. Please confirm.", hi: "तैयार है, confirm कर दीजिए।", hinglish: "Taiyaar hai, bhaiya. Confirm kar dijiye.", pa: "ਤਿਆਰ ਹੈ ਜੀ, confirm ਕਰ ਦਿਓ।", "pa-en": "Tayyar hai ji, confirm kar deo." };
