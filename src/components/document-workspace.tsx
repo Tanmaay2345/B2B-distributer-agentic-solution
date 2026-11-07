@@ -334,14 +334,13 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
       ...(Array.isArray(transcriptionId) ? { transcriptionIds: transcriptionId } : { transcriptionId }),
       requestId,
       ...(conversation ? { directApply: true } : {}),
-      ...(extra?.replyLanguage ? { replyLanguage: extra.replyLanguage } : {}),
       ...(commandContext() || extra?.carry || extra?.lastLanguage
         ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}), ...(extra?.lastLanguage ? { lastLanguage: extra.lastLanguage } : {}) } }
         : {}),
     }).then(settleApplied);
   const voiceCommand = (text: string, extra?: { carry?: Carry; chosenValue?: string } & LanguageExtra) => {
-    const { replyLanguage, ...context } = extra ?? {};
-    return postJson<ActionOutcome>(`${base}/commands`, { text, requestId: newRequestId(), directApply: true, ...(replyLanguage ? { replyLanguage } : {}), context: { ...commandContext(), ...context } }).then(settleApplied);
+    const context = { ...extra, tapped: true }; // this path is only ever a button: nothing was spoken
+    return postJson<ActionOutcome>(`${base}/commands`, { text, requestId: newRequestId(), directApply: true, context: { ...commandContext(), ...context } }).then(settleApplied);
   };
   const resolveClarification = async (clarificationId: string, candidateId: string, language?: LanguageExtra) => {
     try {

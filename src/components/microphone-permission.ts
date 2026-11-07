@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
  * Whether this site may use the microphone (D-092), read from the browser and never assumed. This is separate from
- * recording: granting opens no recording, and nothing here keeps any audio. `checking` lasts only until the browser has
+ * recording: the request here opens no recording and keeps no audio. The screen starts recording after a yes (D-094). `checking` lasts only until the browser has
  * answered, so the button never says "Listening" to someone who has not allowed it.
  */
 export type MicPermission = "checking" | "prompt" | "granted" | "denied" | "unavailable";

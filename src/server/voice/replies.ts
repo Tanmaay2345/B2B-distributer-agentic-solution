@@ -11,8 +11,10 @@ import type { FieldSnapshot, ReviewState } from "@/domain/types";
 import { GNANI_REPLY_VOICE, type LanguageContext, type ReplyLanguage } from "./language";
 
 export interface Reply {
-  /** The sentence shown and spoken. */
+  /** The sentence shown. */
   text: string;
+  /** What is said aloud when it should be shorter than what is shown (D-094); otherwise `text` is spoken. */
+  spoken?: string;
   /** For a change applied at once: the line said while it is being saved ("Theek hai — … kar rahe hain…"). */
   working?: string;
   language: ReplyLanguage;
@@ -122,6 +124,23 @@ export function factsOf(proposal: Proposal, review: ReviewState | null): ChangeF
 const at = (l: L, retailer: string | null) => (retailer ? (l === "en" ? ` at ${retailer}` : `${retailer} ${IN[l]} `) : "");
 
 /** "Done! …" after a change was saved. */
+/**
+ * Said aloud once the server has saved the change, and only then: the table has already shown what changed, so this is
+ * a word of completion and not a report (D-094). Only ever built from an applied result. A table per language, so adding
+ * a language to `ReplyLanguage` will not compile until it has its words.
+ */
+const COMPLETE: Record<L, string> = { en: "Done.", hi: "हो गया, भैया।", hinglish: "Ho gaya, bhaiya.", pa: "ਹੋ ਗਿਆ ਜੀ।", "pa-en": "Ho gaya ji." };
+const UNDONE: Record<L, string> = { en: "Done, that's undone.", hi: "वापस कर दिया, भैया।", hinglish: "Undo ho gaya, bhaiya.", pa: "ਵਾਪਸ ਕਰ ਦਿੱਤਾ ਜੀ।", "pa-en": "Undo ho gaya ji." };
+export function completionSpoken(l: L, f: ChangeFacts): string {
+  if (f.kind === "undo" || f.kind === "restore") return UNDONE[l];
+  if (l === "en" && f.kind === "update" && f.product) return `Done. ${f.product} ${fieldOf(f.field).word.en} updated.`;
+  return COMPLETE[l];
+}
+
+/** Said aloud when a change is ready but not made: it never sounds finished (D-094). The card shows the full question. */
+const READY: Record<L, string> = { en: "It's ready. Please confirm.", hi: "तैयार है, confirm कर दीजिए।", hinglish: "Taiyaar hai, bhaiya. Confirm kar dijiye.", pa: "ਤਿਆਰ ਹੈ ਜੀ, confirm ਕਰ ਦਿਓ।", "pa-en": "Tayyar hai ji, confirm kar deo." };
+export const readySpoken = (l: L) => READY[l];
+
 export function appliedText(l: L, f: ChangeFacts): string {
   const fd = fieldOf(f.field);
   const fw = fd.word[l];
@@ -377,6 +396,6 @@ export const navigateText = (l: L) => ({ en: "Opening that page for you.", hi: "
 export const declinedText = (l: L) => ({ en: `Okay, I left it as it was. ${NOTHING_CHANGED.en}`, hi: `ठीक है, ${NOTHING_CHANGED.hi}`, hinglish: `Theek hai, maine kuch bhi change nahi kiya.`, pa: `ਠੀਕ ਹੈ, ${NOTHING_CHANGED.pa}`, "pa-en": `Theek hai, main kuch vi change nahi kitta.` })[l];
 
 /** A reply with its spoken form: Gnani's language code and voice for this language. */
-export function reply(context: Pick<LanguageContext, "reply">, text: string, working?: string): Reply {
-  return { text, ...(working ? { working } : {}), language: context.reply, speech: GNANI_REPLY_VOICE[context.reply] };
+export function reply(context: Pick<LanguageContext, "reply">, text: string, working?: string, spoken?: string): Reply {
+  return { text, ...(spoken ? { spoken } : {}), ...(working ? { working } : {}), language: context.reply, speech: GNANI_REPLY_VOICE[context.reply] };
 }

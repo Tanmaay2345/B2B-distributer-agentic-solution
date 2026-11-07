@@ -23,7 +23,7 @@ import { NOT_SAVED } from "./voice/codemix";
 import { doubtQuestion, mergeAlternatives, soundAlikeNumbers } from "./voice/number-doubt";
 import type { Carry, Missing } from "./voice/understand";
 import { detectLanguage, type LanguageContext, type ReplyLanguage } from "./voice/language";
-import { answerText, appliedText, approvalText, askText, clarifyText, confirmText, declinedText, factsOf, navigateText, refusalText, reply as replyIn, workingText, type Reply } from "./voice/replies";
+import { answerText, appliedText, approvalText, askText, clarifyText, completionSpoken, confirmText, declinedText, factsOf, navigateText, refusalText, readySpoken, reply as replyIn, workingText, type Reply } from "./voice/replies";
 import type { ProposedAction } from "@/domain/orders";
 import { retailerKey, summariseRetailers, unplacedGroupIds, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
@@ -323,10 +323,9 @@ export interface CommandInput {
    * The line the employee has selected ("this product"); validated against the batch. `carry`: what the previous
    * command was about (names, resolved again); `chosenValue`: a number the employee picked from the ones offered;
    * `lastLanguage`: the language of the previous reply, kept when this command gives no language signal (D-082).
+   * `tapped`: a button sent this, so its words say nothing about the language the person speaks (D-094).
    */
-  context?: { focusedRowId?: string; carry?: Carry; chosenValue?: string; lastLanguage?: ReplyLanguage };
-  /** A reply language the employee chose on screen; otherwise the reply follows the language spoken (D-082). */
-  replyLanguage?: ReplyLanguage;
+  context?: { focusedRowId?: string; carry?: Carry; chosenValue?: string; lastLanguage?: ReplyLanguage; tapped?: boolean };
   /** Voice-first screen (D-079): apply a complete, unambiguous, clearly heard change without asking again. */
   directApply?: boolean;
 }
@@ -563,20 +562,20 @@ export class BatchService {
       retailers: () => this.retailers(actor),
       previewAction: (batchId: string, action: unknown, via: "manual" | "voice" | "text_command" = "manual", requestId?: string) =>
         this.previewAction(actor, batchId, action, via, { requestId }),
-      confirmProposal: async (batchId: string, proposalId: string, opts: { confirmedValue?: string; lastLanguage?: ReplyLanguage; replyLanguage?: ReplyLanguage } = {}) => {
+      confirmProposal: async (batchId: string, proposalId: string, opts: { confirmedValue?: string; lastLanguage?: ReplyLanguage } = {}) => {
         let before: Batch | undefined; // the document as loaded for the decision: names a removed or moved line in the reply
         const decision = await this.confirmProposal(actor, batchId, proposalId, { ...opts, onLoad: (b) => (before = b) });
         return this.decisionWithReply(decision, before!, opts);
       },
       correctProposal: (batchId: string, proposalId: string, value: string) => this.correctProposal(actor, batchId, proposalId, value),
-      rejectProposal: async (batchId: string, proposalId: string, opts: { lastLanguage?: ReplyLanguage; replyLanguage?: ReplyLanguage } = {}) => {
+      rejectProposal: async (batchId: string, proposalId: string, opts: { lastLanguage?: ReplyLanguage } = {}) => {
         let before: Batch | undefined;
         const decision = await this.rejectProposal(actor, batchId, proposalId, (b) => (before = b));
         return this.decisionWithReply(decision, before!, opts);
       },
-      resolveClarification: async (batchId: string, clarificationId: string, candidateId: string, opts?: { prefill?: boolean; lastLanguage?: ReplyLanguage; replyLanguage?: ReplyLanguage }) => {
+      resolveClarification: async (batchId: string, clarificationId: string, candidateId: string, opts?: { prefill?: boolean; lastLanguage?: ReplyLanguage }) => {
         const before = await this.requireBatch(actor, batchId);
-        return this.withReply(await this.resolveClarification(actor, batchId, clarificationId, candidateId, opts), before, { lastLanguage: opts?.lastLanguage, replyLanguage: opts?.replyLanguage });
+        return this.withReply(await this.resolveClarification(actor, batchId, clarificationId, candidateId, opts), before, { lastLanguage: opts?.lastLanguage });
       },
       cancelClarification: (batchId: string, clarificationId: string) => this.cancelClarification(actor, batchId, clarificationId),
       openProposals: (batchId: string) => this.openProposals(actor, batchId),
@@ -1640,32 +1639,36 @@ export class BatchService {
     let before: Batch | undefined; // the document as it was, loaded once by the command: names lines moved or removed
     const outcome = await this.interpretCommandCore(actor, batchId, input, (b) => (before = b));
     if (!before) return outcome;
-    return this.withReply(outcome, before, { lastLanguage: input.context?.lastLanguage, replyLanguage: input.replyLanguage });
+    return this.withReply(outcome, before, { lastLanguage: input.context?.lastLanguage, tapped: input.context?.tapped });
   }
 
   /** The language of a command's words, given the names on its document (D-082). */
-  private languageOf(text: string | null | undefined, review: Batch["review"], opts: { lastLanguage?: ReplyLanguage; replyLanguage?: ReplyLanguage }): LanguageContext {
+  private languageOf(text: string | null | undefined, review: Batch["review"], opts: { lastLanguage?: ReplyLanguage }): LanguageContext {
     const names = review ? [...review.groups.map((g) => g.retailerName.value ?? ""), ...review.rows.map((r) => r.productName.value ?? "")] : [];
-    return detectLanguage(text ?? "", { names, previous: opts.lastLanguage ?? null, chosen: opts.replyLanguage ?? null });
+    return detectLanguage(text ?? "", { names, previous: opts.lastLanguage ?? null });
   }
 
   /** Adds the language and the reply in it to a command's result; the result itself is unchanged (D-082). */
-  private withReply(outcome: ActionOutcome, before: Batch, opts: { lastLanguage?: ReplyLanguage; replyLanguage?: ReplyLanguage }): ActionOutcome {
+  private withReply(outcome: ActionOutcome, before: Batch, opts: { lastLanguage?: ReplyLanguage; tapped?: boolean }): ActionOutcome {
     const said = "transcript" in outcome && outcome.transcript ? outcome.transcript : "proposal" in outcome ? outcome.proposal.transcript : null;
-    const ctx = this.languageOf(said, before.review, opts);
+    // Nothing was spoken on a tap: the conversation keeps its language.
+    const ctx = this.languageOf(opts.tapped ? null : said, before.review, opts);
     const l = ctx.reply;
     const review = before.review ?? null;
     let text: string;
     let working: string | undefined;
+    let spoken: string | undefined;
     switch (outcome.status) {
       case "applied": {
         const facts = factsOf(outcome.proposal, review);
         text = appliedText(l, facts);
         working = workingText(l, facts);
+        spoken = completionSpoken(l, facts);
         break;
       }
       case "proposal_created":
         text = confirmText(l, factsOf(outcome.proposal, review));
+        spoken = readySpoken(l);
         break;
       case "ask":
         text = askText(l, { missing: outcome.missing, product: outcome.carry.product, retailer: outcome.carry.retailer, field: outcome.carry.field, value: outcome.carry.value, options: outcome.options, soundAlike: /^Did you mean/.test(outcome.message) });
@@ -1688,15 +1691,16 @@ export class BatchService {
       default:
         return { ...outcome, language: ctx };
     }
-    return { ...outcome, language: ctx, reply: replyIn(ctx, text, working) };
+    return { ...outcome, language: ctx, reply: replyIn(ctx, text, working, spoken) };
   }
 
   /** A confirmed or declined change, said in the language its command was given in (D-082). */
-  private decisionWithReply(decision: ProposalDecision, before: Batch, opts: { lastLanguage?: ReplyLanguage; replyLanguage?: ReplyLanguage }): ProposalDecision {
+  private decisionWithReply(decision: ProposalDecision, before: Batch, opts: { lastLanguage?: ReplyLanguage }): ProposalDecision {
     if (decision.proposal.via !== "voice" && decision.proposal.via !== "text_command") return decision;
     const ctx = this.languageOf(decision.proposal.transcript, before.review, opts);
-    const text = decision.status === "applied" ? appliedText(ctx.reply, factsOf(decision.proposal, before.review ?? null)) : declinedText(ctx.reply);
-    return { ...decision, language: ctx, reply: replyIn(ctx, text) };
+    if (decision.status !== "applied") return { ...decision, language: ctx, reply: replyIn(ctx, declinedText(ctx.reply)) };
+    const facts = factsOf(decision.proposal, before.review ?? null);
+    return { ...decision, language: ctx, reply: replyIn(ctx, appliedText(ctx.reply, facts), undefined, completionSpoken(ctx.reply, facts)) };
   }
 
   private async interpretCommandCore(actor: Actor, batchId: string, input: CommandInput, onLoad?: (b: Batch) => void): Promise<ActionOutcome> {

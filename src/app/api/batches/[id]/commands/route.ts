@@ -29,12 +29,14 @@ const Body = z
         chosenValue: z.string().regex(/^\d+(?:\.\d+)?$/).max(20).optional(),
         // The previous reply's language, kept when this command gives no language signal (D-082).
         lastLanguage: z.enum(["en", "hi", "hinglish", "pa", "pa-en"]).optional(),
+        // Sent by a button, not spoken: the conversation keeps its language (D-094).
+        tapped: z.boolean().optional(),
       })
       .strict()
       .optional(),
     // Voice-first screen (D-079): a complete, unambiguous, clearly heard change is applied without a second confirmation.
     directApply: z.boolean().optional(),
-    // A reply language chosen on screen; otherwise the reply follows the language spoken (D-082).
+    // `replyLanguage`: sent by tabs opened before D-094. Accepted so they keep working, and never read: the backend decides.
     replyLanguage: z.enum(["en", "hi", "hinglish", "pa", "pa-en"]).optional(),
   })
   .strict()

@@ -520,11 +520,11 @@ describe("voice-first screen (D-078)", () => {
     expect(p.startRecording).not.toHaveBeenCalled();
   });
 
-  it("the language toggle switches the screen", () => {
+  it("there is nothing to choose: no language control of any kind", () => {
     setup({ initialLang: undefined });
-    expect(title()).toBe("Taiyaar — mic dabaiye aur boliye");
-    fireEvent.click(screen.getByRole("button", { name: "English" }));
-    expect(title()).toBe("Ready — tap the microphone and speak");
+    expect(document.querySelector(".chip, .vf-lang, [aria-label='Language']")).toBeNull();
+    for (const name of ["Auto", "English", "हिंदी", "ਪੰਜਾਬੀ", "Hinglish", "Punjabi-English"]) expect(screen.queryByRole("button", { name })).toBeNull();
+    expect(localStorage.getItem("assistant-reply-language")).toBeNull();
   });
 
   it("names the retailer, line and field being changed", () => {
@@ -917,9 +917,10 @@ describe("direct application and questions (D-079)", () => {
 
   it("the next command carries what the conversation was about", async () => {
     const interpret = vi.fn(async (): Promise<Outcome> => applied(colgate32()));
-    setup({ interpret });
+    setup({ interpret, doneMs: 0 });
     await speakCommand();
     await screen.findByText(/^Done! /, undefined, { timeout: 2000 });
+    await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
     await speakCommand();
     await waitFor(() => expect(interpret).toHaveBeenCalledTimes(2));
     expect(interpret.mock.calls[1]).toEqual(["t1", expect.any(String), { carry: { action: "update", retailer: "Raju General Store", product: "Colgate 100g", field: "quantity" } }]);
@@ -1022,28 +1023,16 @@ describe("language of the conversation (D-082)", () => {
     const interpret = vi.fn<(id: string | string[], r?: string, extra?: object) => Promise<Outcome>>()
       .mockResolvedValueOnce(appliedIn("en", "Done! I've updated the quantity."))
       .mockResolvedValueOnce(appliedIn("pa-en", "Ho gaya! Quantity 32 kar ditti hai."));
-    setup({ initialLang: undefined, interpret });
+    setup({ initialLang: undefined, interpret, doneMs: 0 });
     await speakHinglish();
     await screen.findByText("Done! I've updated the quantity.");
     expect(interpret.mock.calls[0][2]).toEqual({ carry: undefined });
+    await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
     await speakCommand();
     await screen.findByText("Ho gaya! Quantity 32 kar ditti hai.");
     expect(interpret.mock.calls[1][2]).toMatchObject({ lastLanguage: "en" });
     expect(interpret.mock.calls[1][2]).not.toHaveProperty("replyLanguage");
-  });
-
-  it("Auto is the default; a language chosen on screen is sent with each command and remembered", async () => {
-    const interpret = vi.fn(async (_id: string | string[], _r?: string, _extra?: object): Promise<Outcome> => appliedIn("hi", "हो गया!"));
-    setup({ initialLang: undefined, interpret });
-    expect(screen.getByRole("button", { name: "Auto" }).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "हिंदी" }));
-    expect(screen.getByRole("button", { name: "हिंदी" }).getAttribute("aria-pressed")).toBe("true");
-    expect(localStorage.getItem("assistant-reply-language")).toBe("hi");
-    expect(title()).toBe("तैयार — mic दबाइए और बोलिए");
-    fireEvent.click(listenButton());
-    fireEvent.click((await screen.findAllByRole("button", { name: "रोकें और भेजें" }))[0]);
-    await waitFor(() => expect(interpret).toHaveBeenCalled());
-    expect(interpret.mock.calls[0][2]).toMatchObject({ replyLanguage: "hi" });
+    expect(interpret.mock.calls[0][2]).not.toHaveProperty("replyLanguage");
   });
 
   it("clarification, a question and a refusal show the server's words in the language of the command", async () => {
@@ -1073,7 +1062,7 @@ describe("language of the conversation (D-082)", () => {
     const p = setup({ initialLang: undefined, interpret: vi.fn(async () => appliedIn("pa", "ਹੋ ਗਿਆ!")) });
     await speakHinglish();
     fireEvent.click(await screen.findByRole("button", { name: "ਵਾਪਸ ਕਰੋ" }));
-    await waitFor(() => expect(p.command).toHaveBeenCalledWith("undo", { lastLanguage: "pa", replyLanguage: "pa" }));
+    await waitFor(() => expect(p.command).toHaveBeenCalledWith("undo", { lastLanguage: "pa" }));
   });
 
   it("says so when the reply was not spoken in its language's voice, and when it could not be spoken", async () => {
@@ -1096,9 +1085,10 @@ describe("language of the conversation (D-082)", () => {
 
   it("a processing error is said in the conversation's language, with the server's words kept under it", async () => {
     const interpret = vi.fn<() => Promise<Outcome>>().mockResolvedValueOnce(appliedIn("pa", "ਹੋ ਗਿਆ! Colgate 100g.")).mockRejectedValueOnce(new ApiError("SPEECH_FAILED", "The speech service is unavailable."));
-    setup({ initialLang: undefined, interpret });
+    setup({ initialLang: undefined, interpret, doneMs: 0 });
     await speakHinglish();
     await screen.findByText("ਹੋ ਗਿਆ! Colgate 100g.");
+    await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
     fireEvent.click(listenButton());
     fireEvent.click((await screen.findAllByRole("button", { name: "ਰੋਕੋ ਅਤੇ ਭੇਜੋ" }))[0]);
     await screen.findByText("ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।");
@@ -1192,7 +1182,7 @@ describe("the tables follow the real state (D-090)", () => {
 });
 
 describe("the words on the button follow the real state (D-091)", () => {
-  const label = () => document.querySelector(".vf-pill-text")!.textContent;
+  const label = () => document.querySelector(".vf-pill-text, .vf-status")!.textContent;
   const held = <T,>() => {
     let release!: (v: T) => void;
     return { promise: new Promise<T>((r) => (release = r)), release: (v: T) => release(v) };
@@ -1221,7 +1211,7 @@ describe("the words on the button follow the real state (D-091)", () => {
     await waitFor(() => expect(label()).toBe("Waiting for your confirmation"));
     fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
     await waitFor(() => expect(label()).toBe(working));
-    expect(document.querySelector(".vf-pill-text")!.textContent).not.toMatch(/Done|undone/);
+    expect(label()).not.toMatch(/Done|undone/);
     await act(async () => saving.release());
     await waitFor(() => expect(label()).toBe(finished));
   };
@@ -1271,8 +1261,8 @@ describe("the words on the button follow the real state (D-091)", () => {
   });
 });
 
-describe("the microphone permission (D-092)", () => {
-  const label = () => document.querySelector(".vf-pill-text")!.textContent;
+describe("the microphone permission (D-092, D-094)", () => {
+  const label = () => document.querySelector(".vf-pill-text, .vf-status")!.textContent;
   /** A browser whose answer the test controls: what it returns is all the screen may believe. */
   const browser = (start: KnownMicPermission, request: () => Promise<void> = async () => {}) => {
     let state = start;
@@ -1306,31 +1296,75 @@ describe("the microphone permission (D-092)", () => {
     expect(pill().getAttribute("aria-label")).toBe("Checking the microphone");
   });
 
-  it("allowing changes the button to Listening and records nothing until it is clicked", async () => {
+  it("the first click: the browser asks, and on a yes recording starts with no second click", async () => {
     const b = browser("prompt");
     const p = setup({ microphone: b.access });
     await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
-    await waitFor(() => expect(label()).toBe("Listening"));
+    await waitFor(() => expect(label()).toBe("Listening..."));
     expect(b.access.request).toHaveBeenCalledTimes(1);
-    expect(p.startRecording).not.toHaveBeenCalled();
+    expect(p.startRecording).toHaveBeenCalledTimes(1);
+    expect(pill().classList.contains("recording")).toBe(true);
     expect(p.transcribe).not.toHaveBeenCalled();
+  });
+
+  it("never says Listening... before the stream is really open", async () => {
+    const b = browser("prompt");
+    let opened!: (r: { stop: () => Promise<Uint8Array>; cancel: () => void }) => void;
+    setup({ microphone: b.access, startRecording: vi.fn(() => new Promise((r) => (opened = r))) as never });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
-    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(opened).toBeTruthy());
+    expect(label()).toBe("Allow microphone");
+    expect(pill().disabled).toBe(true);
+    await act(async () => opened({ stop: async () => wav, cancel: () => {} }));
     await waitFor(() => expect(label()).toBe("Listening..."));
   });
 
-  it("repeated clicks show one browser prompt", async () => {
+  it("repeated clicks show one prompt and open one recording", async () => {
     let answer!: () => void;
     const b = browser("prompt", () => new Promise<void>((r) => (answer = r)));
-    setup({ microphone: b.access });
+    const p = setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    const button = pill();
+    fireEvent.click(button);
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await act(async () => answer());
+    await waitFor(() => expect(label()).toBe("Listening..."));
+    expect(b.access.request).toHaveBeenCalledTimes(1);
+    expect(p.startRecording).toHaveBeenCalledTimes(1);
+  });
+
+  it("repeated clicks while already allowed open one recording", async () => {
+    const p = setup();
+    await waitFor(() => expect(label()).toBe("Listening"));
+    const button = pill();
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(label()).toBe("Listening..."));
+    expect(p.startRecording).toHaveBeenCalledTimes(1);
+  });
+
+  it("allowed, but the microphone then fails to start: an error, never Listening...", async () => {
+    const b = browser("prompt");
+    setup({ microphone: b.access, startRecording: vi.fn(async () => Promise.reject(named("NotReadableError"))) as never });
     await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
+    await waitFor(() => expect(label()).toBe("Couldn't complete that action"));
+    expect(document.querySelector(".vf-pill.recording")).toBeNull();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("leaving the page while the prompt is open starts nothing", async () => {
+    let answer!: () => void;
+    const b = browser("prompt", () => new Promise<void>((r) => (answer = r)));
+    const p = setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
-    fireEvent.click(pill());
+    cleanup();
     await act(async () => answer());
-    await waitFor(() => expect(label()).toBe("Listening"));
-    expect(b.access.request).toHaveBeenCalledTimes(1);
+    expect(p.startRecording).not.toHaveBeenCalled();
   });
 
   it("already allowed: Listening at once, with no prompt", async () => {
@@ -1386,7 +1420,7 @@ describe("the microphone permission (D-092)", () => {
     expect(label()).toBe("Microphone unavailable");
   });
 
-  it("taken away later: back to Allow microphone, and a click asks instead of recording", async () => {
+  it("taken away later: back to Allow microphone, and a click asks before recording", async () => {
     const b = browser("granted");
     const p = setup({ microphone: b.access });
     await waitFor(() => expect(label()).toBe("Listening"));
@@ -1394,7 +1428,7 @@ describe("the microphone permission (D-092)", () => {
     await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
     await waitFor(() => expect(b.access.request).toHaveBeenCalledTimes(1));
-    expect(p.startRecording).not.toHaveBeenCalled();
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
   });
 
   it("taken away while a task runs: the task's own words stay, because that state is still true", async () => {
@@ -1407,5 +1441,111 @@ describe("the microphone permission (D-092)", () => {
     await b.set("prompt");
     expect(label()).toBe("Understanding...");
     await act(async () => answer({ status: "unsupported", reason: "x", transcript: "x" }));
+  });
+});
+
+describe("the agent is the focus once a command is sent (D-094)", () => {
+  const applied = (proposal: Proposal): Outcome => ({ status: "applied", proposal: { ...proposal, status: "applied" } as Proposal, view: {} as never, transcript: "x" });
+  const away = () => document.querySelector(".vf-pill") === null && document.querySelector(".vf-status") !== null;
+  const status = () => document.querySelector(".vf-status")?.textContent;
+  const cardHidden = () => (document.querySelector(".vf-card") as HTMLElement | null)?.hidden;
+  const fixed = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(([words]) => words as string);
+  const line = (text: string, spoken: string, language: "en" | "hinglish" = "hinglish") => ({ text, spoken, language, speech: { language: "hi-en", voice: "Nalini" } });
+  const askedOutcome = (): Outcome => ({ status: "proposal_created", proposal: colgate30({ valueCheck: null } as Partial<Proposal>), reply: line("Kya Colgate 100g ki quantity 30 kar dein?", "Taiyaar hai, bhaiya. Confirm kar dijiye.") });
+  const savedProposal = (proposal: Proposal) => ({ ...proposal, reply: line("Ho gaya! Colgate 100g ki quantity 30 kar di hai.", "Ho gaya, bhaiya.") });
+
+  it("the button goes as soon as the command is sent, and the card steps aside", async () => {
+    let answer!: (o: Outcome) => void;
+    setup({ interpret: vi.fn(() => new Promise<Outcome>((r) => (answer = r))) });
+    expect(document.querySelector(".vf-pill")).toBeTruthy();
+    await speakCommand();
+    await waitFor(() => expect(status()).toBe("Understanding..."));
+    expect(away()).toBe(true);
+    expect(cardHidden()).toBe(true);
+    await act(async () => answer({ status: "unsupported", reason: "x", transcript: "x" }));
+    await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
+  });
+
+  it("while recording the button stays, with the way to send or discard", async () => {
+    setup();
+    fireEvent.click(document.querySelector(".vf-pill")!);
+    await waitFor(() => expect(document.querySelector(".vf-pill.recording")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
+    expect(document.querySelector(".vf-status")).toBeNull();
+  });
+
+  it("a confirmation says it is ready, never that it is done, and stays until confirmed", async () => {
+    const speak = vi.fn(async () => null);
+    let save!: (p: Proposal & { reply: ReturnType<typeof line> }) => void;
+    const onScene = vi.fn();
+    setup({ speak, onScene, interpret: vi.fn(async () => askedOutcome()), decide: vi.fn(() => new Promise<Proposal & { reply: ReturnType<typeof line> }>((r) => (save = r))) as never });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-confirm")).toBeTruthy());
+    await waitFor(() => expect(speak).toHaveBeenCalled());
+    expect(fixed(speak)).toEqual(["Taiyaar hai, bhaiya. Confirm kar dijiye."]);
+    expect(fixed(speak).join(" ")).not.toMatch(/ho gaya|done/i);
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await waitFor(() => expect(status()).toBe("Updating..."));
+    expect(fixed(speak)).toHaveLength(1);
+    await act(async () => save(savedProposal(colgate30({ valueCheck: null } as Partial<Proposal>))));
+    await waitFor(() => expect(fixed(speak)).toEqual(["Taiyaar hai, bhaiya. Confirm kar dijiye.", "Ho gaya, bhaiya."]));
+    expect((onScene.mock.lastCall![0] as VoiceScene).stage).toBe("done");
+  });
+
+  it("a saved change is said in a few words; the full sentence stays on the card", async () => {
+    const speak = vi.fn(async () => null);
+    setup({ speak, interpret: vi.fn(async () => ({ ...applied(colgate30({ valueCheck: null } as Partial<Proposal>)), reply: line("Ho gaya! Colgate 100g ki quantity 30 kar di hai.", "Ho gaya, bhaiya.") })) });
+    await speakCommand();
+    await screen.findByText("Ho gaya! Colgate 100g ki quantity 30 kar di hai.");
+    await waitFor(() => expect(fixed(speak)).toEqual(["Ho gaya, bhaiya."]));
+    expect(document.querySelector(".vf-pill")).toBeNull();
+  });
+
+  it("a failed save never speaks the completion, and can be tried again", async () => {
+    const speak = vi.fn(async () => null);
+    setup({ speak, interpret: vi.fn(async () => askedOutcome()), decide: vi.fn(async () => Promise.reject(Object.assign(new Error("No connection"), { code: "NETWORK" }))) });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-confirm")).toBeTruthy());
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Couldn't complete that action"));
+    await waitFor(() => expect(fixed(speak).length).toBeGreaterThan(1));
+    expect(fixed(speak).join(" ")).not.toMatch(/ho gaya/i);
+    expect(document.querySelector(".agent-done")).toBeNull();
+    expect((document.querySelector(".vf-card") as HTMLElement).hidden).toBe(false);
+    expect(document.querySelector(".vf-confirm .btn.primary")).toBeTruthy();
+  });
+
+  it("declining and an ambiguous command neither say nor show success", async () => {
+    const speak = vi.fn(async () => null);
+    const decide = vi.fn(async () => undefined);
+    setup({ speak, decide, interpret: vi.fn(async () => askedOutcome()) });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-confirm")).toBeTruthy());
+    fireEvent.click(document.querySelector(".vf-confirm .btn:not(.primary)")!);
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Nothing was changed"));
+    expect(fixed(speak).join(" ")).not.toMatch(/ho gaya/i);
+    cleanup();
+
+    const speak2 = vi.fn(async () => null);
+    const p = setup({ speak: speak2, interpret: vi.fn(async () => ({ status: "clarification_required", clarificationId: "c1", slot: "retailer", query: "Raju", reason: "ambiguous", message: "Which one?", candidates: [{ id: "g1", label: "Raju General Store" }] }) as Outcome) });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("I need a little more information"));
+    await waitFor(() => expect(speak2).toHaveBeenCalled());
+    expect(fixed(speak2).join(" ")).not.toMatch(/ho gaya|done/i);
+    expect(p.decide).not.toHaveBeenCalled();
+  });
+
+  it("returns to ready once the reply has been said, and the button comes back", async () => {
+    let finish!: () => void;
+    const onScene = vi.fn();
+    const speak = vi.fn(() => new Promise<null>((r) => (finish = () => r(null))));
+    setup({ doneMs: 0, onScene, speak, interpret: vi.fn(async () => applied(colgate30({ valueCheck: null } as Partial<Proposal>))) });
+    await speakCommand();
+    await waitFor(() => expect(speak).toHaveBeenCalled());
+    await waitFor(() => expect(status()).toBe("Done"));
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    await act(async () => finish());
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Listening"));
+    expect((onScene.mock.lastCall![0] as VoiceScene).stage).toBe("idle");
   });
 });

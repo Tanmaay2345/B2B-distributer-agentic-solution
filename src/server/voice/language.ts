@@ -28,7 +28,7 @@ export interface LanguageContext {
   language: ReplyLanguage;
   /** Every language heard in it, dominant first ("hinglish" → ["hi", "en"]; Hindi and Punjabi together → ["pa", "hi"]). */
   mix: Base[];
-  /** The language the reply is in: the spoken one, unless the person chose one on screen. */
+  /** The language the reply is in: always the one spoken (D-094). The backend decides; nobody picks it on screen. */
   reply: ReplyLanguage;
   /** Script of the command as transcribed, and of the reply. */
   script: Script;
@@ -36,7 +36,7 @@ export interface LanguageContext {
   /** How sure: high (clear grammar or script), medium (one marker), low (no markers: previous or default kept). */
   confidence: "high" | "medium" | "low";
   /** Where the answer came from. */
-  source: "transcript" | "previous" | "default" | "chosen";
+  source: "transcript" | "previous" | "default";
   /** The command as heard. */
   transcript: string;
 }
@@ -90,8 +90,6 @@ export interface DetectInput {
   providerLanguage?: string | null;
   /** The previous command's language: kept when this one gives no signal. */
   previous?: ReplyLanguage | null;
-  /** A language the person chose on screen: the reply uses it, whatever was spoken. */
-  chosen?: ReplyLanguage | null;
 }
 
 const PUNJABI_VERB = /\b(?:kar|kr|card|kard)\s+(?:deo|dyo|diyo)\b|\bkardeo\b|\b\w+kar\s+(?:deo|dyo|diyo)\b/i;
@@ -178,8 +176,7 @@ export function detectLanguage(transcript: string, input: DetectInput = {}): Lan
     }
   }
   const language = languageOf(mix, script);
-  const reply = input.chosen ?? language;
-  return { language, mix, reply, script, replyScript: scriptOf(reply), confidence, source: input.chosen ? "chosen" : "transcript", transcript: transcript.trim() };
+  return { language, mix, reply: language, script, replyScript: scriptOf(language), confidence, source: "transcript", transcript: transcript.trim() };
 }
 
 /** Pure Hindi or Punjabi is answered in its own script; mixed with English in Latin letters, as it was spoken. */
@@ -196,15 +193,14 @@ export const scriptOf = (l: ReplyLanguage): Script => (l === "hi" ? "devanagari"
 /** No language signal: the previous command's language, else Hinglish (the screen's default). */
 function keep(text: string, input: DetectInput): LanguageContext {
   const language = input.previous ?? "hinglish";
-  const reply = input.chosen ?? language;
   return {
     language,
     mix: language === "en" ? ["en"] : language === "hi" ? ["hi"] : language === "pa" ? ["pa"] : language === "pa-en" ? ["pa", "en"] : ["hi", "en"],
-    reply,
+    reply: language,
     script: "roman",
-    replyScript: scriptOf(reply),
+    replyScript: scriptOf(language),
     confidence: "low",
-    source: input.chosen ? "chosen" : input.previous ? "previous" : "default",
+    source: input.previous ? "previous" : "default",
     transcript: text,
   };
 }

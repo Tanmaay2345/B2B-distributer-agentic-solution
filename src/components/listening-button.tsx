@@ -1,13 +1,16 @@
 "use client";
 
+import type { Ref } from "react";
+
 /**
  * The Listening button, from the Figma component set ListeningEars (947:27065). Variant 1 when still; the four variants
  * loop only while the microphone is really recording. The words come from `voiceLabel`, so they say what is really
  * happening; `actionLabel` is what a click would do, when a click is possible.
  */
-export function ListeningButton({ label, recording, held, disabled, unavailable, actionLabel, onClick }: { label: string; recording: boolean; held: boolean; disabled: boolean; unavailable: boolean; actionLabel: string; onClick: () => void }) {
+export function ListeningButton({ ref, label, recording, held, disabled, unavailable, actionLabel, onClick }: { ref?: Ref<HTMLButtonElement>; label: string; recording: boolean; held: boolean; disabled: boolean; unavailable: boolean; actionLabel: string; onClick: () => void }) {
   return (
     <button
+      ref={ref}
       type="button"
       className={["vf-pill", recording ? "recording" : "", held ? "held" : "", unavailable ? "unavailable" : ""].filter(Boolean).join(" ")}
       disabled={disabled}

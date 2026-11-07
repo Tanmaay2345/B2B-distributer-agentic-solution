@@ -8,9 +8,9 @@ import { JsonFileRepository, LocalDocumentStorage } from "../adapters/local";
 import { FixtureExtractor } from "../extractors/fixture";
 import { BatchService, type ActionOutcome } from "../service";
 import { GnaniTextToSpeech, GNANI_TTS_URL } from "./gnani-tts";
-import { GNANI_REPLY_VOICE, readPunjabiSpelling, type ReplyLanguage } from "./language";
+import { GNANI_REPLY_VOICE, readPunjabiSpelling, REPLY_LANGUAGES, type ReplyLanguage } from "./language";
 import { MockSpeechToText, RuleBasedInterpreter } from "./offline";
-import { appliedText, askText, confirmText, declinedText, factsOf, refusalText, workingText, type ChangeFacts } from "./replies";
+import { appliedText, askText, completionSpoken, confirmText, declinedText, factsOf, readySpoken, refusalText, workingText, type ChangeFacts } from "./replies";
 
 /**
  * D-082, the whole path: a recording → speech recognition (mock that "hears" the sentence) → language detection →
@@ -55,9 +55,9 @@ async function setup(fetchFn = vi.fn(async () => audioResponse())) {
   return { a, id: batch.id, fetchFn };
 }
 type Api = Awaited<ReturnType<typeof setup>>["a"];
-const say = async (a: Api, id: string, sentence: string, lastLanguage?: ReplyLanguage, replyLanguage?: ReplyLanguage) => {
+const say = async (a: Api, id: string, sentence: string, lastLanguage?: ReplyLanguage) => {
   const t = await a.transcribe({ audio: textAsWav(sentence), batchId: id });
-  return a.interpretCommand(id, { transcriptionId: t.id, directApply: true, context: lastLanguage ? { lastLanguage } : undefined, replyLanguage });
+  return a.interpretCommand(id, { transcriptionId: t.id, directApply: true, context: lastLanguage ? { lastLanguage } : undefined });
 };
 const qty = async (a: Api, id: string, name: string) => {
   const value = (await a.view(id)).batch.review!.rows.find((r) => r.productName.value === name)?.quantity.value;
@@ -107,14 +107,41 @@ describe("the full pipeline answers in the language of the command", () => {
     expect(add.reply?.text).toBe(`Ho gaya! Annapurna Stores vich ${add.proposal.action.product_name} de 5 packet add kar ditte ne.`);
   });
 
-  it("a language chosen on screen sets the reply; what is done does not change", async () => {
-    const { a, id, fetchFn } = await setup();
-    const o = await say(a, id, "Raju General Store vich Colgate di quantity 32 kar deo", undefined, "en");
-    expect(o.language).toMatchObject({ language: "pa-en", reply: "en", source: "chosen" });
-    expect(o.reply?.text).toMatch(/^Done! /);
-    await a.speak(o.reply!.text, o.reply!.language);
-    expect(sent(fetchFn)).toMatchObject({ language: "en-IN", voice: "Kaveri" });
+  it("a tapped button keeps the conversation's language: its word is not speech (D-094)", async () => {
+    const { a, id } = await setup();
+    await say(a, id, "Raju General Store vich Colgate di quantity 32 kar deo");
+    const undone = await a.interpretCommand(id, { text: "undo", directApply: true, context: { lastLanguage: "pa-en", tapped: true } });
+    expect(undone.language).toMatchObject({ reply: "pa-en", source: "previous" });
+    expect(undone.reply?.spoken).toBe("Undo ho gaya ji.");
   });
+
+  it.each<[string, ReplyLanguage, string]>([
+    ["Change Colgate quantity to 32 for Raju General Store", "en", "Done. Colgate 100g quantity updated."],
+    ["Raju General Store mein Colgate ki quantity battees kar do", "hi", "हो गया, भैया।"],
+    ["Raju General Store mein Colgate ki quantity 32 kar do", "hinglish", "Ho gaya, bhaiya."],
+    ["Raju General Store vich Colgate di quantity battī kar deo", "pa", "ਹੋ ਗਿਆ ਜੀ।"],
+    ["Raju General Store vich Colgate di quantity 32 kar deo", "pa-en", "Ho gaya ji."],
+  ])("once saved, the spoken reply is short and in the language of the command: %s (D-094)", async (sentence, language, spoken) => {
+    const { a, id } = await setup();
+    const o = await say(a, id, sentence);
+    expect(o.status).toBe("applied");
+    expect(o.reply).toMatchObject({ language, spoken });
+    expect(o.reply!.text.length).toBeGreaterThan(spoken.length); // the card keeps the full sentence
+  });
+
+  it("a change waiting for confirmation is never spoken as done, in any language (D-094)", async () => {
+    for (const l of REPLY_LANGUAGES) expect(readySpoken(l)).not.toMatch(/done|ho gaya|हो गया|ਹੋ ਗਿਆ|ho gia/i);
+    const { a, id } = await setup();
+    const o = await say(a, id, "Raju General Store vich Colgate nu hata deo");
+    expect(o.status).toBe("proposal_created");
+    expect(o.reply?.spoken).toBe(readySpoken(o.reply!.language));
+  });
+
+  it("the words of completion exist in every language: Hindi and Punjabi in their own scripts (D-094)", () => {
+    const facts = { kind: "update", product: "Colgate", retailer: "Raju", toRetailer: null, field: "quantity", before: "24", after: "32" } as const;
+    expect(REPLY_LANGUAGES.map((l) => completionSpoken(l, facts))).toEqual(["Done. Colgate quantity updated.", "हो गया, भैया।", "Ho gaya, bhaiya.", "ਹੋ ਗਿਆ ਜੀ।", "Ho gaya ji."]);
+  });
+
 
   it("language never changes the result: the same command in each language applies the same value and audit", async () => {
     const results: { status: string; value: string | null; audit: string[] }[] = [];

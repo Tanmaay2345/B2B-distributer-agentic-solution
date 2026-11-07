@@ -14,7 +14,6 @@ import {
   CONFIRM_FIRST,
   BROWSER_VOICE_LANG,
   HTML_LANG,
-  LANGUAGE_CHOICES,
   SPEECH_NOTES,
   appliedText,
   askText,
@@ -64,6 +63,8 @@ type Answer = Extract<ActionOutcome, { status: "answer" }>;
 /** What the assistant is saying now: shown big on the screen and read aloud. */
 interface Reply {
   text: string;
+  /** Said aloud instead of `text`, when the server gave a shorter line (D-094). */
+  spoken?: string;
   tone?: Tone;
   /** The server's exact words when the reply is a translation that leaves something out. */
   detail?: string | null;
@@ -73,8 +74,7 @@ interface Reply {
   language?: ReplyLanguage;
 }
 /** The conversation's language, sent with each request; the server still detects each command afresh (D-082). */
-export type LanguageExtra = { lastLanguage?: ReplyLanguage; replyLanguage?: ReplyLanguage };
-type LanguageChoice = "auto" | ReplyLanguage;
+export type LanguageExtra = { lastLanguage?: ReplyLanguage };
 /** The language of the words just transcribed: a problem before the server's reply is still said in it. */
 export type HeardLanguage = { language: ReplyLanguage; confidence: "high" | "medium" | "low" };
 
@@ -86,8 +86,9 @@ const errorText = (e: ApiError) => [e.message, recoveryHint(e.code)].filter(Bool
 const TRANSIENT = new Set(["NETWORK", "SPEECH_FAILED", "RATE_LIMITED", "INTERNAL", "SERVICE_UNAVAILABLE"]);
 /** The shared microphone messages offer typing instead, which this screen does not have. */
 const noTyping = (message: string) => message.replace(/,? or type the command instead/i, "").replace(/\s*Type the command instead\./i, "");
-const REPLY_KEY = "assistant-reply-language";
 const MUTE_KEY = "assistant-muted";
+/** How long the saved change stays on screen at least: `voice-reveal` in globals.css. */
+const DONE_MS = 5000;
 function saved(key: string): string | null {
   try {
     return localStorage.getItem(key);
@@ -102,7 +103,6 @@ function save(key: string, value: string) {
     // The choice then lasts for this page only.
   }
 }
-const savedChoice = (): LanguageChoice => LANGUAGE_CHOICES.find(([v]) => v === saved(REPLY_KEY))?.[0] ?? "auto";
 
 export function ConversationPanel({
   review,
@@ -129,6 +129,7 @@ export function ConversationPanel({
   onScene,
   microphone = browserMicrophone,
   endpoint,
+  doneMs = DONE_MS,
 }: {
   review: ReviewState;
   issues: Issue[];
@@ -170,15 +171,13 @@ export function ConversationPanel({
   onScene?: (scene: VoiceScene) => void;
   /** End-of-speech thresholds (D-080); the defaults keep natural pauses of 2–5 s open. */
   endpoint?: Partial<EndpointConfig>;
+  /** How long a saved change stays on screen at least. */
+  doneMs?: number;
 }) {
-  /** Auto follows each command's language; otherwise every reply is in the language chosen here. */
-  const [choice, setChoiceState] = useState<LanguageChoice>(savedChoice);
-  const choiceRef = useRef(choice);
-  choiceRef.current = choice;
   /** The language of the latest reply: what a command with no language signal ("Colgate 32") keeps. */
   const [lastReply, setLastReply] = useState<ReplyLanguage | null>(null);
   const lastLanguage = useRef<ReplyLanguage | null>(null);
-  const replyLang: ReplyLanguage = choice !== "auto" ? choice : (lastReply ?? (initialLang === "english" ? "en" : "hinglish"));
+  const replyLang: ReplyLanguage = lastReply ?? (initialLang === "english" ? "en" : "hinglish");
   const lang: Lang = screenLang(replyLang);
   useEffect(() => onLangChange?.(lang), [lang, onLangChange]);
   const say_ = sayIn(replyLang);
@@ -241,22 +240,16 @@ export function ConversationPanel({
   const speechGen = useRef(0);
   const player = useRef<{ audio: HTMLAudioElement | null; done: () => void } | null>(null);
 
-  const setChoice = (c: LanguageChoice) => {
-    setChoiceState(c);
-    save(REPLY_KEY, c);
-  };
   const noteLanguage = (l: ReplyLanguage) => {
     lastLanguage.current = l;
     setLastReply(l);
   };
   /** Words with a clear language are the conversation's language from now on, unless one is fixed with the toggle. */
   const noteHeard = (heard?: HeardLanguage) => {
-    if (heard && heard.confidence !== "low" && choiceRef.current === "auto") noteLanguage(heard.language);
+    if (heard && heard.confidence !== "low") noteLanguage(heard.language);
   };
   const languageExtra = (): LanguageExtra | undefined => {
-    const chosen = choiceRef.current === "auto" ? undefined : choiceRef.current;
-    const last = lastLanguage.current ?? undefined;
-    return chosen || last ? { ...(last ? { lastLanguage: last } : {}), ...(chosen ? { replyLanguage: chosen } : {}) } : undefined;
+    return lastLanguage.current ? { lastLanguage: lastLanguage.current } : undefined;
   };
 
   function stopSpeaking() {
@@ -283,12 +276,17 @@ export function ConversationPanel({
     const t = setInterval(() => setSeconds((s) => s + 1), 1000);
     return () => clearInterval(t);
   }, [phase]);
-  // The success screen returns to ready by itself.
+  // The success screen returns to ready by itself, as soon as the reply has been said and the table's reveal has played.
+  const doneSince = useRef(0);
+  useEffect(() => {
+    if (phase !== "done") return;
+    doneSince.current = Date.now();
+  }, [phase]);
   useEffect(() => {
     if (phase !== "done" || speaking) return;
-    const t = setTimeout(() => setPhase((p) => (p === "done" ? "ready" : p)), 5000);
+    const t = setTimeout(() => setPhase((p) => (p === "done" ? "ready" : p)), Math.max(0, doneMs - (Date.now() - doneSince.current)));
     return () => clearTimeout(t);
-  }, [phase, speaking]);
+  }, [phase, speaking, doneMs]);
 
   /** Reads one reply aloud in its language: the speech service first, the browser's voice if it is off or fails. */
   function readAloud(words: string, language?: ReplyLanguage) {
@@ -334,8 +332,7 @@ export function ConversationPanel({
   const tell = (r: Reply) => {
     setReply(r);
     setVoiceNote(null);
-    const chosen = choiceRef.current === "auto" ? undefined : choiceRef.current;
-    readAloud(r.text, r.language ?? chosen ?? lastLanguage.current ?? undefined);
+    readAloud(r.spoken ?? r.text, r.language ?? lastLanguage.current ?? undefined);
   };
 
   const setWaiting = (w: Waiting | null) => {
@@ -367,7 +364,7 @@ export function ConversationPanel({
         setLastApplied(o.proposal);
         // The server has already saved it: there is nothing left to wait for, so nothing pretends to.
         if (doneTimer.current) clearTimeout(doneTimer.current);
-        tell({ text: server?.text ?? appliedText(o.proposal, r, lang), tone: "ok", language });
+        tell({ text: server?.text ?? appliedText(o.proposal, r, lang), spoken: server?.spoken, tone: "ok", language });
         setPhase("done");
         return;
       }
@@ -382,7 +379,7 @@ export function ConversationPanel({
         currentReview.current = r;
         setCurrent(o.proposal);
         setDirect(false);
-        tell({ text: server?.text ?? `${workingOn(o.proposal, r, lang)} ${CONFIRM_FIRST[lang]}`, tone: "working", language });
+        tell({ text: server?.text ?? `${workingOn(o.proposal, r, lang)} ${CONFIRM_FIRST[lang]}`, spoken: server?.spoken, tone: "working", language });
         setWaiting(o);
         setPhase("confirming");
         return;
@@ -447,7 +444,7 @@ export function ConversationPanel({
 
   /** A failure in the conversation's language; the server's exact words stay as a detail where it is translated. */
   const errorReply = (err: ApiError): Reply => {
-    const l = choiceRef.current !== "auto" ? choiceRef.current : (lastLanguage.current ?? replyLang); // this render may predate the words just heard
+    const l = lastLanguage.current ?? replyLang; // this render may predate the words just heard
     return { text: sayIn(l).error(errorText(err)), tone: "error", detail: errorDetailShown(l) ? errorText(err) : null };
   };
 
@@ -514,19 +511,36 @@ export function ConversationPanel({
     setPhase("error");
   }
 
-  /** The button before permission (D-092): the browser's own prompt, and no recording, whatever the answer. */
+  /**
+   * The button before permission (D-094): the browser's own prompt, and on a yes recording starts with no second click.
+   * "Listening..." still comes only from `startListening`, once a microphone stream is really open.
+   */
+  const askingMic = useRef(false);
+  const [askingNow, setAskingNow] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   async function askForMicrophone() {
+    if (askingMic.current || opening.current || recorder.current) return; // the prompt is open: a second click does nothing
     if (mic.state === "denied") return micRefused(say_.micRequired, say_.micHelp); // the browser would refuse without asking
+    askingMic.current = true;
+    setAskingNow(true);
     micProblem.current = false;
-    const error = await mic.request();
-    if (!error) {
-      setReply(null);
-      setPhase("ready");
-      return;
+    try {
+      const error = await mic.request();
+      if (!mounted.current) return; // left the page while the prompt was open: nothing may start recording
+      if (!error) return await startListening();
+      const name = (error as { name?: string }).name;
+      if (name === "NotAllowedError" || name === "SecurityError") micRefused(say_.micRequired, say_.micHelp);
+      else micRefused(say_.micFailed(noTyping(startFailureMessage(error))));
+    } finally {
+      askingMic.current = false;
+      if (mounted.current) setAskingNow(false);
     }
-    const name = (error as { name?: string }).name;
-    if (name === "NotAllowedError" || name === "SecurityError") micRefused(say_.micRequired, say_.micHelp);
-    else micRefused(say_.micFailed(noTyping(startFailureMessage(error))));
   }
 
   function discard() {
@@ -717,7 +731,7 @@ export function ConversationPanel({
       setWaiting(null);
       if (confirm) {
         setCurrent(applied);
-        tell({ text: server?.text ?? doneText(applied, before, lang), tone: "ok", language: server?.language });
+        tell({ text: server?.text ?? doneText(applied, before, lang), spoken: server?.spoken, tone: "ok", language: server?.language });
         setPhase("done");
       } else {
         onFocus(null);
@@ -745,11 +759,10 @@ export function ConversationPanel({
     setAsked(null);
     setRetry(null);
     setPhase("thinking");
-    // A tapped button says nothing about language: the reply stays in the conversation's.
+    // A tapped button says nothing about language: the server keeps the conversation's (D-094).
     const language = languageExtra();
-    const stay = language ? { ...language, replyLanguage: language.replyLanguage ?? language.lastLanguage } : undefined;
     try {
-      respond(await command(text, extra || stay ? { ...extra, ...stay } : undefined));
+      respond(await command(text, extra || language ? { ...extra, ...language } : undefined));
     } catch (e) {
       failed(e, () => void sendCommand(text, extra));
     }
@@ -822,8 +835,20 @@ export function ConversationPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the scene's content is the dependency
   }, [sceneKey]);
 
-  const label = voiceLabel({ phase, task: scene.task, voiceEnabled, replyTone: reply?.tone, microphone: mic.state });
-  const micAllowed = mic.state === "granted";
+  // While the prompt is open and the stream is opening, the button keeps saying what it was asked to do.
+  const label = voiceLabel({ phase, task: scene.task, voiceEnabled, replyTone: reply?.tone, microphone: askingNow ? "prompt" : mic.state });
+  const micAllowed = mic.state === "granted" && !askingNow;
+  // Once the command has been sent the agent is the focus (D-094): the button goes, the status takes its place, and the
+  // card steps aside while the work runs. It stays hidden through the spoken reply, then the screen is ready again.
+  const agentWorking = phase === "transcribing" || phase === "thinking" || phase === "applying";
+  const buttonAway = voiceEnabled && (agentWorking || phase === "done");
+  const pill = useRef<HTMLButtonElement>(null);
+  const wasAway = useRef(false);
+  useEffect(() => {
+    // The button had the keyboard focus when it left: give it back, rather than dropping it on the page.
+    if (wasAway.current && !buttonAway && document.activeElement === document.body) pill.current?.focus({ preventScroll: true });
+    wasAway.current = buttonAway;
+  }, [buttonAway]);
   // Waiting for speech it sits over the tables, as designed. While the agent works it docks by the card, because the line
   // it is working on is scrolled to the middle of the screen.
   const centred = phase === "ready" || phase === "listening";
@@ -832,11 +857,6 @@ export function ConversationPanel({
     <section className={`vf vf-${phase}${speaking ? " is-speaking" : ""}`} aria-labelledby="voice-h" lang={HTML_LANG[replyLang]}>
       <h2 id="voice-h" className="visually-hidden">Voice Assistant</h2>
       <div className="vf-tools">
-        <span className="vf-lang" role="group" aria-label="Language">
-          {LANGUAGE_CHOICES.map(([value, label]) => (
-            <button key={value} type="button" className={`chip${choice === value ? " on" : ""}`} aria-pressed={choice === value} onClick={() => setChoice(value)}>{label}</button>
-          ))}
-        </span>
         {canSpeak && (
           <button
             type="button"
@@ -859,17 +879,22 @@ export function ConversationPanel({
       {!hasCard && <p className="visually-hidden vf-title" role="status" aria-live="polite">{title}</p>}
 
       <div className={`vf-dock${centred ? " centred" : ""}`}>
-        <ListeningButton
-          label={label}
-          recording={listening}
-          held={Boolean(paused)}
-          disabled={listening ? false : !micUsable || mic.state === "checking"}
-          unavailable={!voiceEnabled}
-          actionLabel={!micAllowed ? "" : listening ? say_.stop : say_.speak}
-          onClick={() => void (listening ? stopListening() : micAllowed ? startListening() : askForMicrophone())}
-        />
+        {buttonAway ? (
+          <p className="agent-status vf-status" role="status" aria-live="polite">{label}</p>
+        ) : (
+          <ListeningButton
+            ref={pill}
+            label={label}
+            recording={listening}
+            held={Boolean(paused)}
+            disabled={listening ? false : !micUsable || mic.state === "checking" || askingNow}
+            unavailable={!voiceEnabled}
+            actionLabel={!micAllowed ? "" : listening ? say_.stop : say_.speak}
+            onClick={() => void (listening ? stopListening() : micAllowed ? startListening() : askForMicrophone())}
+          />
+        )}
         {hasCard && (
-        <div className="vf-card">
+        <div className="vf-card" hidden={agentWorking}>
           <p className="vf-title" role="status" aria-live="polite">
             {title}
             {listening && <span className="vf-time"> {seconds}s / {MAX_RECORDING_MS / 1000}s</span>}

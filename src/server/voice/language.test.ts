@@ -58,9 +58,23 @@ describe("language detection", () => {
     expect(of("Colgate di quantity battī kar deo", "en").language).toBe("pa");
   });
 
-  it("a language chosen on screen sets the reply, and the spoken language is still recorded", () => {
-    const c = detectLanguage("Colgate di quantity battī kar deo", { names: NAMES, chosen: "en" });
-    expect(c).toMatchObject({ language: "pa", reply: "en", replyScript: "roman", source: "chosen" });
+  it("the reply is always the language spoken: nothing can choose another one (D-094)", () => {
+    const c = detectLanguage("Colgate di quantity battī kar deo", { names: NAMES, chosen: "en" } as never);
+    expect(c).toMatchObject({ language: "pa", reply: "pa", replyScript: "gurmukhi", source: "transcript" });
+  });
+
+  it("Hindi, Punjabi and English in one sentence: answered in the dominant language mixed with English (D-094)", () => {
+    const punjabi = detectLanguage("Colgate di quantity vich update kar deo tusi hun mujhe please", { names: NAMES });
+    expect(punjabi.mix).toEqual(["pa", "hi", "en"]);
+    expect(punjabi.reply).toBe("pa-en");
+    const hindi = detectLanguage("Colgate ki quantity update kar do mujhe abhi chahiye vich please", { names: NAMES });
+    expect(hindi.mix).toEqual(["hi", "pa", "en"]);
+    expect(hindi.reply).toBe("hinglish");
+  });
+
+  it("a language it does not know is not guessed: the previous one is kept, else the default", () => {
+    expect(detectLanguage("கோல்கேட் அளவு மாற்று", { names: NAMES })).toMatchObject({ reply: "hinglish", confidence: "low", source: "default" });
+    expect(detectLanguage("கோல்கேட் அளவு மாற்று", { names: NAMES, previous: "pa" })).toMatchObject({ reply: "pa", confidence: "low", source: "previous" });
   });
 
   it("every reply language has a documented Gnani language code and voice", () => {

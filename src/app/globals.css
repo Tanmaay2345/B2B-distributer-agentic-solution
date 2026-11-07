@@ -342,14 +342,12 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .convo-top .badge { font-size: 13px; vertical-align: middle; margin-left: 6px; }
 .convo-top { position: relative; }
 .convo-top .page-title { flex-wrap: wrap; gap: 6px 8px; overflow-wrap: anywhere; }
-.chip.on { border-color: var(--accent); background: var(--ok-bg); color: var(--accent-ink); font-weight: 500; }
 .chip { border: 1px solid var(--border-strong); background: var(--surface); border-radius: 999px; padding: 4px 10px; font-size: 13px; cursor: pointer; color: var(--text); }
 .chip:hover:not(:disabled) { border-color: var(--accent); background: var(--ok-bg); }
 .convo-dot { width: 10px; height: 10px; border-radius: 50%; background: #9aa5b1; flex: none; display: inline-block; }
 
 /* Voice-first assistant (D-078): one state at a time around a microphone orb; no text box and no chat log. */
 .vf { display: contents; }
-.vf-lang { margin-left: auto; display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
 .vf-voice-note { margin: 0; }
 .vf-mute { padding: 2px 8px; min-height: 30px; font-size: 16px; line-height: 1; }
 .vf-title { margin: 0; text-align: center; font-size: 17px; font-weight: 600; color: var(--text); min-height: 1.4em; }
@@ -492,7 +490,6 @@ table.grid td.num, table.grid th.num { text-align: right; }
    from voiceScene(), which reads the real conversation state; none of this runs on its own timer. */
 .main:has(.vf-tools) { position: relative; }
 .vf-tools { position: absolute; top: 16px; right: 16px; z-index: 31; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px 8px; max-width: min(460px, calc(100vw - 32px)); }
-.vf-tools .vf-lang { margin-left: 0; }
 /* ListeningEars 947:27065: four variants, each held 0.8 s then smart-animated over 1.022 s with Gentle. The easing is the
    same curve as --fb-gentle; 0.8 + 1.022 = 25% of the 7.288 s loop. Geometry is the variant's, rotated into the button. */
 .vf-dock { position: fixed; z-index: 30; left: 261px; right: 0; bottom: 16px; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
@@ -537,7 +534,10 @@ table.grid td.num, table.grid th.num { text-align: right; }
 @keyframes ear-f { 12.5% { transform: scaleY(1.006); } 25% { transform: scaleY(1.049); } 37.5% { transform: scaleY(1.102); } 50% { transform: scaleY(1.135); } 62.5% { transform: scaleY(1.128); } 75% { transform: scaleY(1.086); } 87.5% { transform: scaleY(1.033); } }
 /* Everything the design has no frame for (a question, a confirmation, a failure) sits here, off the table. */
 .vf-card { box-sizing: border-box; width: min(560px, calc(100% - 32px)); max-height: 46vh; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1); }
+.vf-card[hidden] { display: none; }
 .vf-card .vf-title { text-align: left; }
+/* Where the button was, while the agent works (D-094): it says what is happening without competing with the tables. */
+.vf-status { margin: 0; padding: 8px 16px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1); animation: vf-pill-text 220ms ease-out; }
 .vf-card .vf-controls:empty { display: none; }
 @media (max-width: 900px) {
   .vf-dock { left: 16px; right: 16px; flex-direction: column-reverse; }

@@ -545,14 +545,6 @@ export function focusLabel(proposal: Proposal, review: ReviewState | null, lang:
 }
 
 /** The assistant's reply languages (D-082). The screen's own wording exists in the languages below; the rest stays Hinglish. */
-export const LANGUAGE_CHOICES: readonly (readonly ["auto" | ReplyLanguage, string])[] = [
-  ["auto", "Auto"],
-  ["en", "English"],
-  ["hi", "हिंदी"],
-  ["pa", "ਪੰਜਾਬੀ"],
-  ["hinglish", "Hinglish"],
-  ["pa-en", "Punjabi-English"],
-];
 /** Which of the two full sets of screen words a reply language uses. */
 export const screenLang = (l: ReplyLanguage): Lang => (l === "en" ? "english" : "hinglish");
 export const HTML_LANG: Record<ReplyLanguage, string> = { en: "en", hi: "hi", hinglish: "hi-Latn", pa: "pa", "pa-en": "pa-Latn" };
