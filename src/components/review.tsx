@@ -488,7 +488,10 @@ export function AgentPanel({
   onRequestCorrection,
   correcting,
   blockedReason,
+  assistant,
 }: {
+  /** The voice assistant in this section (Retailers, D-097): a button, then the same panel as the Voice Assistant page. */
+  assistant?: { open: boolean; canClose: boolean; onToggle: () => void; panel: React.ReactNode };
   proposed: ProposedAction;
   busy: boolean;
   /** When set, approval waits (e.g. a proposed change is still undecided); shown to the user. */
@@ -499,8 +502,16 @@ export function AgentPanel({
   correcting: boolean;
 }) {
   return (
-    <section className="panel agent" aria-labelledby="agent-h" aria-live="polite">
-      <h2 id="agent-h">Assistant</h2>
+    <section className="panel agent" aria-labelledby="agent-h" aria-live={assistant?.open ? undefined : "polite"}>
+      <div className="agent-head">
+        <h2 id="agent-h">Assistant</h2>
+        {assistant && (
+          <button type="button" className="btn" aria-expanded={assistant.open} disabled={assistant.open && !assistant.canClose} onClick={assistant.onToggle}>
+            {assistant.open ? "Close assistant" : "Assistant"}
+          </button>
+        )}
+      </div>
+      {assistant?.open && assistant.panel}
       <div className="msg">{proposed.message}</div>
       {correcting && (
         <div className="msg">

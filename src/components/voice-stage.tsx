@@ -13,9 +13,10 @@ const inside = (root: HTMLElement, el: HTMLElement | null) => (el && root.contai
  * The retailer tables as the agent's stage (Figma 950:1747). The tables stay the existing `ReviewEditor`: this says which
  * cells are changing (D-093), which lines are, and places the indicator on the exact cell the task is about. A cell on a
  * phone can be scrolled out of its table, where the indicator is hidden rather than pointing at something else. There
- * are no words for finishing (D-095): the cell's reveal and the spoken reply say it.
+ * are no words for finishing (D-095): the cell's reveal and the spoken reply say it. `embedded`: on a page that keeps its
+ * own look (Retailers, D-097), the tables stay as they were and only the agent's marks appear.
  */
-export function VoiceStage({ scene, review, ...editor }: { scene: VoiceScene } & ComponentProps<typeof ReviewEditor>) {
+export function VoiceStage({ scene, review, embedded = false, ...editor }: { scene: VoiceScene; embedded?: boolean } & ComponentProps<typeof ReviewEditor>) {
   const root = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState<{ x: number; y: number; toX: number; toY: number } | null>(null);
   const { stage, task, rowId, cells, toGroupId } = scene;
@@ -56,11 +57,16 @@ export function VoiceStage({ scene, review, ...editor }: { scene: VoiceScene } &
     if (finished && joined) document.getElementById(joined)?.scrollIntoView?.({ block: "start", behavior: "smooth" });
   }, [finished, joined]);
 
+  // Embedded, the button is below the tables: once a command is sent the agent's work is what there is to see (D-097).
+  useEffect(() => {
+    if (embedded && stage === "hearing") root.current?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+  }, [embedded, stage]);
+
   const onTarget = stage === "confirm" || stage === "applying";
-  const classes = ["agent-stage", "voice", `voice-${stage}`, task ? `task-${task}` : "", working ? "" : "applying", stage === "hearing" ? "intro" : ""];
+  const classes = ["agent-stage", "voice", embedded ? "embedded" : "", `voice-${stage}`, task ? `task-${task}` : "", working ? "" : "applying", stage === "hearing" ? "intro" : ""];
   const cursor = at && { "--agent-x": `${at.x}px`, "--agent-y": `${at.y}px`, "--agent-to-x": `${at.toX}px`, "--agent-to-y": `${at.toY}px` } as React.CSSProperties;
   return (
-    <div ref={root} className={classes.filter(Boolean).join(" ")} data-single={review.groups.length === 1 ? "" : undefined} data-voice-stage={stage} data-voice-task={task ?? undefined} aria-busy={working || stage === "applying"}>
+    <div ref={root} className={classes.filter(Boolean).join(" ")} data-single={!embedded && review.groups.length === 1 ? "" : undefined} data-voice-stage={stage} data-voice-task={task ?? undefined} aria-busy={working || stage === "applying"}>
       <AgentCells.Provider value={agentCellsFor(scene)}>
         <ReviewEditor review={review} agentRows={agentRowsFor(scene, review)} {...editor} />
       </AgentCells.Provider>

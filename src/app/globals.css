@@ -271,6 +271,11 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .quantity-option.selected { border-color: var(--accent); background: var(--ok-bg); }
 .quantity-option:disabled { cursor: default; }
 .quantity-option:disabled:not(.selected) { opacity: 0.5; }
+/* Which line (D-098): the same choices, one under the other, each naming the product and its retailer. Every valid line stays. */
+.quantity-options.lines { grid-template-columns: 1fr; max-height: 50vh; overflow-y: auto; padding: 2px; }
+.quantity-options.lines .quantity-option { min-height: 72px; padding: 8px 16px; font-size: 18px; text-align: left; display: flex; flex-direction: column; justify-content: center; gap: 2px; }
+.choice-name { font-size: 20px; font-weight: 600; }
+.choice-place { font-size: 15px; font-weight: 400; }
 .quantity-state { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 28px; }
 .quantity-state p { margin: 0; }
 .quantity-error { color: var(--danger); font-size: 14px; }
@@ -387,6 +392,8 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .vf-confirm table.grid { width: 100%; table-layout: fixed; font-size: 13px; }
 .vf-confirm table.grid :is(th, td) { overflow-wrap: anywhere; white-space: normal; padding: 4px 6px; }
 .vf-confirm .actions .btn { min-height: 44px; }
+/* The decision stays in reach however long the card is: the number pad scrolls behind it (D-097). */
+.vf-card .vf-confirm .actions { position: sticky; bottom: -12px; z-index: 1; padding: 8px 0 4px; background: var(--surface); }
 .vf-numbers { display: flex; flex-wrap: wrap; gap: 8px; }
 .vf-numbers .btn.key { min-width: 72px; min-height: 52px; font-size: 22px; font-weight: 600; justify-content: center; }
 .vf-empty { max-width: 640px; }
@@ -557,11 +564,19 @@ table.grid td.num, table.grid th.num { text-align: right; }
   .vf-dock.centred .vf-pill { position: relative; left: auto; top: auto; transform: none; }
   .vf-tools { position: static; justify-content: flex-start; margin: 8px 0; max-width: none; }
 }
-.convo-tables [id] { scroll-margin-top: 96px; }
+.convo-tables [id], .agent-stage [id] { scroll-margin-top: 96px; }
+/* The Assistant button on Retailers (D-097): the same voice, kept to its section until the agent is at work, when it docks
+   as it does on the Voice Assistant page so the question stays in view while the tables scroll. Tables keep their look. */
+.agent-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.agent-head h2 { margin: 0; }
+.vf-inline { margin-bottom: 12px; }
+.vf-inline .vf-tools { position: static; justify-content: flex-end; max-width: none; margin-bottom: 8px; }
+.vf-inline .vf-dock.centred { position: static; left: auto; right: auto; bottom: auto; }
+.vf-inline .vf-dock.centred .vf-pill { position: relative; left: auto; top: auto; transform: none; }
 /* One retailer: the page title already names it, as in the design. */
 .voice[data-single] .group-head { display: none; }
-.voice .group { border-left: 0; padding-left: 0; }
-.voice .group-body { padding-left: 0; }
+.voice:not(.embedded) .group { border-left: 0; padding-left: 0; }
+.voice:not(.embedded) .group-body { padding-left: 0; }
 /* The design's band widths (frames 03, 05, 07) for rows that have no widths of their own. */
 .voice tr[data-agent]:nth-child(4n+1) { --b1: 55%; --b2: 99%; --b3: 99%; }
 .voice tr[data-agent]:nth-child(4n+2) { --b1: 43%; --b2: 9%; --b3: 90%; }

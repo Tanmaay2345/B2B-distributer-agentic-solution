@@ -17,6 +17,8 @@ export type Lang = "hinglish" | "english";
 /** The two-choice dialog's words (D-096): in English as designed, and in the language of the conversation otherwise. */
 export interface QuantityWords {
   title: string;
+  /** The same dialog, when the question is which line. */
+  whichLine: string;
   back: string;
   speak: string;
   listening: string;
@@ -24,6 +26,8 @@ export interface QuantityWords {
   saving: string;
   notHeard: string;
   saveFailed: string;
+  /** A which-line answer that did not reach the server. Nothing was saved or being saved, so it does not say so. */
+  lineFailed: string;
 }
 
 /** Where the assistant is working: the retailer (and, when known, the line and field) a proposal targets. */
@@ -363,7 +367,7 @@ export const SAY = {
     voiceOff: "Is installation par awaaz se command band hai. Retailers page par tables khud edit kijiye.",
     micHelp: "Browser ke address bar mein microphone allow kijiye, phir dobara koshish kijiye.",
     micRequired: "Voice commands ke liye microphone ki permission zaroori hai.",
-    quantity: { title: "Kaunsi quantity?", back: "Wapas jaiye", speak: "Bolkar bataiye", listening: "Sun rahe hain… number boliye", checking: "Dekh rahe hain…", saving: "Save ho raha hai…", notHeard: "Samajh nahi aaya. Phir se boliye ya ek number chuniye.", saveFailed: "Save nahi hua. Number chunkar phir koshish kijiye." },
+    quantity: { lineFailed: "Yeh ho nahi paya. Phir se chuniye.", title: "Kaunsi quantity?", whichLine: "Kaunsa product?", back: "Wapas jaiye", speak: "Bolkar bataiye", listening: "Sun rahe hain… number boliye", checking: "Dekh rahe hain…", saving: "Save ho raha hai…", notHeard: "Samajh nahi aaya. Phir se boliye ya ek number chuniye.", saveFailed: "Save nahi hua. Number chunkar phir koshish kijiye." },
     steps: { heard: "Suna", understood: "Samjha", found: "Table mein mila", confirm: "Aapke confirm ka intezaar", saved: "Save ho gaya" },
     undo: "Undo kijiye",
     orSay: "Ya mic dabakar boliye",
@@ -419,7 +423,7 @@ export const SAY = {
     voiceOff: "Voice commands are turned off on this installation. Edit the tables yourself on the Retailers page.",
     micHelp: "Allow the microphone for this site in the browser's address bar, then try again.",
     micRequired: "Microphone permission is required to use voice commands.",
-    quantity: { title: "Which quantity did you mean?", back: "Go back", speak: "Say it instead", listening: "Listening… say the number", checking: "Checking…", saving: "Saving…", notHeard: "I didn't catch that. Say it again or tap a number.", saveFailed: "That did not save. Tap a number to try again." },
+    quantity: { lineFailed: "That didn't go through. Please choose again.", title: "Which quantity did you mean?", whichLine: "Which one did you mean?", back: "Go back", speak: "Say it instead", listening: "Listening… say the number", checking: "Checking…", saving: "Saving…", notHeard: "I didn't catch that. Say it again or tap a number.", saveFailed: "That did not save. Tap a number to try again." },
     steps: { heard: "Heard", understood: "Understood", found: "Found in the table", confirm: "Waiting for your confirmation", saved: "Saved" },
     undo: "Undo",
     orSay: "Or tap the microphone and say it",
@@ -580,7 +584,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone बीच में बंद हो गया, इसलिए recording नहीं भेजी गई। दोबारा कोशिश कीजिए।",
     micHelp: "Browser के address bar में microphone allow कीजिए, फिर दोबारा कोशिश कीजिए।",
     micRequired: "Voice commands के लिए microphone की permission ज़रूरी है।",
-    quantity: { title: "कौन सी quantity?", back: "वापस जाइए", speak: "बोलकर बताइए", listening: "सुन रहे हैं… number बोलिए", checking: "देख रहे हैं…", saving: "Save हो रहा है…", notHeard: "समझ नहीं आया। फिर से बोलिए या एक number चुनिए।", saveFailed: "Save नहीं हुआ। Number चुनकर फिर कोशिश कीजिए।" },
+    quantity: { lineFailed: "यह नहीं हो पाया। फिर से चुनिए।", title: "कौन सी quantity?", whichLine: "कौन सा product?", back: "वापस जाइए", speak: "बोलकर बताइए", listening: "सुन रहे हैं… number बोलिए", checking: "देख रहे हैं…", saving: "Save हो रहा है…", notHeard: "समझ नहीं आया। फिर से बोलिए या एक number चुनिए।", saveFailed: "Save नहीं हुआ। Number चुनकर फिर कोशिश कीजिए।" },
     micFailed: (e) => `Microphone शुरू नहीं हो पाया: ${e}`,
     error: () => "कुछ गड़बड़ हो गई।",
     notRead: (name) => `"${name}" अभी read नहीं हुआ है।`,
@@ -607,7 +611,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone ਵਿੱਚੋਂ ਬੰਦ ਹੋ ਗਿਆ, ਇਸ ਲਈ recording ਨਹੀਂ ਭੇਜੀ ਗਈ। ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
     micHelp: "Browser ਦੇ address bar ਵਿੱਚ microphone allow ਕਰੋ, ਫਿਰ ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
     micRequired: "Voice commands ਲਈ microphone ਦੀ permission ਜ਼ਰੂਰੀ ਹੈ।",
-    quantity: { title: "ਕਿਹੜੀ quantity?", back: "ਵਾਪਸ ਜਾਓ", speak: "ਬੋਲ ਕੇ ਦੱਸੋ", listening: "ਸੁਣ ਰਹੇ ਹਾਂ… number ਬੋਲੋ", checking: "ਵੇਖ ਰਹੇ ਹਾਂ…", saving: "Save ਹੋ ਰਿਹਾ ਹੈ…", notHeard: "ਸਮਝ ਨਹੀਂ ਆਇਆ। ਫਿਰ ਬੋਲੋ ਜਾਂ ਇੱਕ number ਚੁਣੋ।", saveFailed: "Save ਨਹੀਂ ਹੋਇਆ। Number ਚੁਣ ਕੇ ਫਿਰ ਕੋਸ਼ਿਸ਼ ਕਰੋ।" },
+    quantity: { lineFailed: "ਇਹ ਨਹੀਂ ਹੋ ਸਕਿਆ। ਫਿਰ ਚੁਣੋ।", title: "ਕਿਹੜੀ quantity?", whichLine: "ਕਿਹੜਾ product?", back: "ਵਾਪਸ ਜਾਓ", speak: "ਬੋਲ ਕੇ ਦੱਸੋ", listening: "ਸੁਣ ਰਹੇ ਹਾਂ… number ਬੋਲੋ", checking: "ਵੇਖ ਰਹੇ ਹਾਂ…", saving: "Save ਹੋ ਰਿਹਾ ਹੈ…", notHeard: "ਸਮਝ ਨਹੀਂ ਆਇਆ। ਫਿਰ ਬੋਲੋ ਜਾਂ ਇੱਕ number ਚੁਣੋ।", saveFailed: "Save ਨਹੀਂ ਹੋਇਆ। Number ਚੁਣ ਕੇ ਫਿਰ ਕੋਸ਼ਿਸ਼ ਕਰੋ।" },
     micFailed: (e) => `Microphone ਸ਼ੁਰੂ ਨਹੀਂ ਹੋ ਸਕਿਆ: ${e}`,
     error: () => "ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।",
     notRead: (name) => `"${name}" ਅਜੇ read ਨਹੀਂ ਹੋਇਆ।`,
@@ -634,7 +638,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone vichon band ho gaya, is layi recording nahi bheji gayi. Dubara koshish karo.",
     micHelp: "Browser de address bar vich microphone allow karo, pher dubara koshish karo.",
     micRequired: "Voice commands layi microphone di permission zaroori hai.",
-    quantity: { title: "Kehdi quantity?", back: "Wapas jao", speak: "Bol ke dasso", listening: "Sun rahe haan… number bolo", checking: "Vekh rahe haan…", saving: "Save ho reha hai…", notHeard: "Samajh nahi aaya. Phir bolo ja ikk number chuno.", saveFailed: "Save nahi hoya. Number chun ke phir koshish karo." },
+    quantity: { lineFailed: "Eh nahi ho sakeya. Phir chuno.", title: "Kehdi quantity?", whichLine: "Kehda product?", back: "Wapas jao", speak: "Bol ke dasso", listening: "Sun rahe haan… number bolo", checking: "Vekh rahe haan…", saving: "Save ho reha hai…", notHeard: "Samajh nahi aaya. Phir bolo ja ikk number chuno.", saveFailed: "Save nahi hoya. Number chun ke phir koshish karo." },
     micFailed: (e) => `Microphone shuru nahi ho sakya: ${e}`,
     error: () => "Kuch gadbad ho gayi.",
     notRead: (name) => `"${name}" aje read nahi hoya.`,

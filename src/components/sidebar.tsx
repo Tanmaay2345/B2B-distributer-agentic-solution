@@ -10,9 +10,9 @@ const ITEMS: { label: string; icon: string; href?: string; match?: (path: string
   // Order keeps the draft orders (D-062).
   { label: "Retailers", icon: "/figma/shop.png", href: RETAILERS_HREF, match: (p) => p.startsWith(RETAILERS_HREF) || p.startsWith("/records/") || p.startsWith("/batches/") },
   { label: "Upload Doc", icon: "/figma/document.png", href: UPLOAD_HREF, match: (p) => p === "/" },
+  { label: "Voice Assistant", icon: "/figma/micro.png", href: "/assistant", match: (p) => p.startsWith("/assistant") },
   { label: "Documents", icon: "/figma/folder.png", href: DOCUMENTS_HREF, match: (p) => p.startsWith(DOCUMENTS_HREF) || p === "/records" },
   { label: "Order", icon: "/figma/purchase-order.png", href: "/orders", match: (p) => p.startsWith("/orders") },
-  { label: "Voice Assistant", icon: "/figma/micro.png", href: "/assistant", match: (p) => p.startsWith("/assistant") },
 ];
 
 /** Shows on the link itself the moment it is clicked, for as long as the screen is really on its way (D-087). */

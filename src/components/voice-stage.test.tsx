@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReviewState } from "@/domain/types";
 import { IDLE_SCENE, type VoiceScene } from "./voice-scene";
 import { VoiceStage } from "./voice-stage";
@@ -73,5 +73,24 @@ describe("the tables as the agent's stage", () => {
 
   it("one retailer: the page title names it, so the table's own heading steps back", () => {
     expect(show({}).querySelector(".agent-stage")!.hasAttribute("data-single")).toBe(true);
+  });
+});
+
+describe("embedded in another page (D-097)", () => {
+  const scrolled = vi.fn();
+  const stage = (scene: Partial<VoiceScene>) => <VoiceStage embedded scene={{ ...IDLE_SCENE, ...scene }} review={review} issues={[]} disabled run={async () => undefined} />;
+
+  it("keeps the page's look: a single retailer keeps its heading", () => {
+    const { container } = render(stage({}));
+    expect(container.querySelector(".agent-stage")!.classList.contains("embedded")).toBe(true);
+    expect(container.querySelector(".agent-stage")!.hasAttribute("data-single")).toBe(false);
+  });
+
+  it("brings the tables into view once a command is sent, and not before", () => {
+    Element.prototype.scrollIntoView = scrolled;
+    const { rerender } = render(stage({ stage: "listening" }));
+    expect(scrolled).not.toHaveBeenCalled();
+    rerender(stage({ stage: "hearing" }));
+    expect(scrolled).toHaveBeenCalledTimes(1);
   });
 });

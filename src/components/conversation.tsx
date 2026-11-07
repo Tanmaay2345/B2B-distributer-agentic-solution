@@ -10,7 +10,7 @@ import type { Reply as ServerReply } from "@/server/voice/replies";
 import type { Carry } from "@/server/voice/understand";
 import { newRequestId, type ApiError } from "./api";
 import { ProposalCard } from "./assistant";
-import { QuantityDialog } from "./quantity-dialog";
+import { ChoiceDialog } from "./choice-dialog";
 import {
   CONFIRM_FIRST,
   BROWSER_VOICE_LANG,
@@ -134,6 +134,7 @@ export function ConversationPanel({
   microphone = browserMicrophone,
   endpoint,
   doneMs = DONE_MS,
+  inline = false,
 }: {
   review: ReviewState;
   issues: Issue[];
@@ -177,6 +178,8 @@ export function ConversationPanel({
   endpoint?: Partial<EndpointConfig>;
   /** How long a saved change stays on screen at least. */
   doneMs?: number;
+  /** Inside another section (Retailers, D-097): the button sits there until the agent is at work, then docks as usual. */
+  inline?: boolean;
 }) {
   /** The language of the latest reply: what a command with no language signal ("Colgate 32") keeps. */
   const [lastReply, setLastReply] = useState<ReplyLanguage | null>(null);
@@ -214,8 +217,8 @@ export function ConversationPanel({
   const [asked, setAsked] = useState<{ options?: string[]; carry: Carry; chooseQuantity?: boolean; quantityFor?: string } | null>(null);
   /** Why the two choices are still open: an answer that settled nothing, or a save that failed (D-096). */
   const [quantityError, setQuantityError] = useState<string | null>(null);
-  /** The number being saved; while set, nothing else can be chosen. */
-  const [chosenQuantity, setChosenQuantity] = useState<string | null>(null);
+  /** The answer being worked on; while set, nothing else can be chosen. */
+  const [chosenAnswer, setChosenAnswer] = useState<string | null>(null);
   const choosing = useRef(false);
   /** One request id per number per question: trying again after a lost answer cannot save twice. */
   const choiceIds = useRef(new Map<string, string>());
@@ -227,6 +230,11 @@ export function ConversationPanel({
   const quantityOpen = (phase === "asking" || answering) && Boolean(asked?.chooseQuantity) && Boolean(command);
   const quantityOpenRef = useRef(quantityOpen);
   quantityOpenRef.current = quantityOpen;
+  // Which line, on Retailers (D-098): the same dialog, for as long as the server's question stands.
+  const lineQuestion = inline && phase === "choosing" && waiting?.status === "clarification_required" && waiting.slot === "product" && waiting.clarificationId && waiting.candidates.length >= 2 ? waiting : null;
+  const lineOpenRef = useRef(false);
+  lineOpenRef.current = Boolean(lineQuestion);
+  const dialogOpen = quantityOpen || Boolean(lineQuestion);
   /** What the conversation is about (the server's names), sent with the next command so it can leave parts out. */
   const carry = useRef<Carry | undefined>(undefined);
   const doneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -381,6 +389,7 @@ export function ConversationPanel({
         currentReview.current = r;
         setCurrent(o.proposal);
         setDirect(true);
+        setWaiting(null); // an answered question that saved its change (D-099)
         setLastApplied(o.proposal);
         // The server has already saved it: there is nothing left to wait for, so nothing pretends to.
         if (doneTimer.current) clearTimeout(doneTimer.current);
@@ -487,7 +496,7 @@ export function ConversationPanel({
   /** Set before the first await: the microphone takes a moment to open, and a second click must not open another. */
   const opening = useRef(false);
   async function startListening() {
-    if (recorder.current || opening.current) return;
+    if (recorder.current || opening.current || lineOpenRef.current) return; // nothing starts behind a question
     opening.current = true;
     // Answering the two choices (D-096): the question stays, and a short answer needs neither the long pause nor checking.
     const answer = quantityOpenRef.current;
@@ -774,6 +783,7 @@ export function ConversationPanel({
       setWaiting(null);
       if (confirm) {
         setCurrent(applied);
+        setLastApplied(applied); // a confirmed change can be undone like one applied at once
         tell({ text: server?.text ?? doneText(applied, before, lang), spoken: server?.spoken, tone: "ok", language: server?.language });
         setPhase("done");
       } else {
@@ -827,7 +837,7 @@ export function ConversationPanel({
     const question = asked;
     if (!question || !command || choosing.current) return;
     choosing.current = true;
-    setChosenQuantity(value);
+    setChosenAnswer(value);
     setQuantityError(null);
     stopSpeaking();
     if (recorder.current) abandonListening();
@@ -842,7 +852,36 @@ export function ConversationPanel({
       backToChoices(err.code === "VALIDATION_FAILED" ? err.message : say_.quantity.saveFailed);
     } finally {
       choosing.current = false;
-      setChosenQuantity(null);
+      setChosenAnswer(null);
+    }
+  }
+
+  /**
+   * Which line (D-098). When the answer leaves nothing in doubt the server saves the change and only then is success
+   * shown (D-099). A retry is safe, because the server claims an answer once and replays it.
+   */
+  async function chooseLine(clarificationId: string, candidateId: string) {
+    if (choosing.current) return;
+    choosing.current = true;
+    setChosenAnswer(candidateId);
+    setQuantityError(null);
+    stopSpeaking();
+    try {
+      const language = languageExtra();
+      respond(await (language ? resolveClarification(clarificationId, candidateId, language) : resolveClarification(clarificationId, candidateId)));
+    } catch (e) {
+      const err = e as ApiError;
+      // The question itself has ended (it expired, or the document changed): say so, and the button comes back.
+      if (err.code === "CLARIFICATION_CLOSED" || err.code === "STALE_CLARIFICATION") {
+        setWaiting(null);
+        failed(e, () => void startListening());
+      } else {
+        readAloud(sayIn(lastLanguage.current ?? replyLang).quantity.lineFailed, lastLanguage.current ?? undefined);
+        setQuantityError(say_.quantity.lineFailed);
+      }
+    } finally {
+      choosing.current = false;
+      setChosenAnswer(null);
     }
   }
 
@@ -918,7 +957,10 @@ export function ConversationPanel({
   const crumbs = current && (decisionOpen || phase === "applying" || phase === "done") ? focusLabel(current, currentReview.current ?? review, lang) : [];
   // The tables follow this state and nothing else (D-090).
   const found = phase === "info" && reply?.items?.some((i) => i.target?.rowId) ? reply.items.flatMap((i) => (i.target ? [i.target] : [])) : null;
-  const scene = voiceScene({ phase: quantityOpen ? "asking" : phase, proposal: current, review: currentReview.current ?? review, found, direct, failed: reply?.tone === "error" });
+  // On Retailers the agent goes back to work behind a dialog while an answer is checked (D-098), and waits while it is open.
+  const answerInWork = chosenAnswer !== null || phase === "transcribing" || phase === "thinking";
+  const scenePhase: VoiceState = !dialogOpen ? phase : inline && answerInWork ? "thinking" : "asking";
+  const scene = voiceScene({ phase: scenePhase, proposal: current, review: currentReview.current ?? review, found, direct, failed: reply?.tone === "error" });
   const sceneKey = JSON.stringify(scene);
   useEffect(() => {
     onScene?.(scene);
@@ -932,11 +974,11 @@ export function ConversationPanel({
   // card steps aside while the work runs. It stays hidden through the spoken reply, then the screen is ready again.
   const agentWorking = phase === "transcribing" || phase === "thinking" || phase === "applying";
   // The quantity dialog (D-095) has the screen to itself: no button, no card, and no recording can start behind it.
-  const buttonAway = voiceEnabled && (agentWorking || phase === "done" || quantityOpen);
+  const buttonAway = voiceEnabled && (agentWorking || phase === "done" || dialogOpen);
   // Listening for the answer starts by itself once the question has been said, and at most twice: the person has just
   // spoken to the assistant and it has asked them something. Silence sends nothing.
   useEffect(() => {
-    if (!listenAfterSpeech || !quantityOpen || phase !== "asking" || speaking || chosenQuantity !== null) return;
+    if (!listenAfterSpeech || !quantityOpen || phase !== "asking" || speaking || chosenAnswer !== null) return;
     if (mic.state !== "granted" || answerTries.current >= MAX_ANSWER_TRIES) return;
     answerTries.current += 1;
     void startListening();
@@ -954,7 +996,7 @@ export function ConversationPanel({
   const centred = phase === "ready" || phase === "listening";
   const hasCard = !voiceEnabled || phase !== "ready" || Boolean(reply) || speaking || Boolean(voiceNote);
   return (
-    <section className={`vf vf-${phase}${speaking ? " is-speaking" : ""}`} aria-labelledby="voice-h" lang={HTML_LANG[replyLang]}>
+    <section className={`vf vf-${phase}${speaking ? " is-speaking" : ""}${inline ? " vf-inline" : ""}`} aria-labelledby="voice-h" lang={HTML_LANG[replyLang]}>
       <h2 id="voice-h" className="visually-hidden">Voice Assistant</h2>
       <div className="vf-tools">
         {canSpeak && (
@@ -979,7 +1021,7 @@ export function ConversationPanel({
       {!hasCard && <p className="visually-hidden vf-title" role="status" aria-live="polite">{title}</p>}
 
       <div className={`vf-dock${centred ? " centred" : ""}`}>
-        {quantityOpen ? null : buttonAway ? (
+        {dialogOpen ? null : buttonAway ? (
           // Once saved, the table and the spoken reply say so (D-095): this stays for screen readers only.
           <p className={`${phase === "done" ? "visually-hidden " : ""}agent-status vf-status`} role="status" aria-live="polite">{label}</p>
         ) : (
@@ -995,7 +1037,7 @@ export function ConversationPanel({
           />
         )}
         {hasCard && (
-        <div className="vf-card" hidden={agentWorking || quantityOpen}>
+        <div className="vf-card" hidden={agentWorking || dialogOpen}>
           <p className="vf-title" role="status" aria-live="polite">
             {title}
             {listening && <span className="vf-time"> {seconds}s / {MAX_RECORDING_MS / 1000}s</span>}
@@ -1090,7 +1132,7 @@ export function ConversationPanel({
               />
             </div>
           )}
-          {waiting?.status === "clarification_required" && waiting.clarificationId && (
+          {waiting?.status === "clarification_required" && waiting.clarificationId && !lineQuestion && (
             <div className="vf-confirm">
               <div className="actions" role="group" aria-label="Choose one">
                 {waiting.candidates.map((c) => (
@@ -1122,17 +1164,31 @@ export function ConversationPanel({
         )}
       </div>
       {quantityOpen && asked?.options && (
-        <QuantityDialog
+        <ChoiceDialog
           words={say_.quantity}
+          title={say_.quantity.title}
           about={asked.quantityFor ?? [asked.carry.product, asked.carry.retailer].filter(Boolean).join(" · ")}
-          options={[asked.options[0], asked.options[1]]}
-          chosen={chosenQuantity}
-          busy={chosenQuantity !== null || phase === "transcribing" || phase === "thinking"}
+          options={asked.options.map((n) => ({ value: n, label: n }))}
+          chosen={chosenAnswer}
+          busy={chosenAnswer !== null || phase === "transcribing" || phase === "thinking"}
           listening={listening}
           error={quantityError}
           onChoose={(value) => void chooseQuantity(value)}
           onListen={mic.state === "granted" && voiceEnabled ? () => void startListening() : undefined}
           onCancel={cancelQuantity}
+        />
+      )}
+      {lineQuestion && (
+        <ChoiceDialog
+          words={say_.quantity}
+          title={say_.quantity.whichLine}
+          lines
+          options={lineQuestion.candidates.map((c) => ({ value: c.id, label: c.label }))}
+          chosen={chosenAnswer}
+          busy={chosenAnswer !== null}
+          error={quantityError}
+          onChoose={(id) => void chooseLine(lineQuestion.clarificationId!, id)}
+          onCancel={() => void cancelQuestion(lineQuestion.clarificationId!)}
         />
       )}
     </section>

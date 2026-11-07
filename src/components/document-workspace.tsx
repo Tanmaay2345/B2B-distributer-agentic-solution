@@ -82,9 +82,12 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
   const [speechOutput, setSpeechOutput] = useState<string>("browser");
   /** Whether speech recognition is on here (null until known): the voice screen needs it to listen. */
   const [voiceEnabled, setVoiceEnabled] = useState<boolean | null>(null);
+  /** The Assistant button on Retailers (D-097): the same voice mode as the Voice Assistant, over the same tables, except that here nothing saves without a confirmation. */
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const voiceOn = mode === "conversation" || assistantOpen;
   const [convoLang, setConvoLang] = useState<Lang>("hinglish");
   useEffect(() => {
-    if (mode !== "conversation") return;
+    if (!voiceOn) return;
     api<{ speechOutput?: string; enabled?: boolean }>("/api/voice/transcriptions").then(
       (v) => {
         setSpeechOutput(v.speechOutput ?? "browser");
@@ -95,7 +98,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
         setVoiceEnabled(true); // unknown: let the microphone try; a refusal is shown with retry
       },
     );
-  }, [mode]);
+  }, [voiceOn]);
   /** Reply text, in its language → audio from the server's speech service; null (browser voice) when it is off or fails. */
   const speakReply = async (text: string, language?: ReplyLanguage) => {
     const r = await fetch("/api/voice/speech", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, ...(language ? { language } : {}) }) });
@@ -112,8 +115,8 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
     const el = heading?.getClientRects?.().length ? heading : line; // one retailer's heading is hidden
     // On the Voice Assistant the button and card are docked low, so the line goes to the top, where they cannot cover it.
     // On a phone the table scrolls sideways, so the cell itself is brought into view.
-    el?.scrollIntoView?.({ block: mode === "conversation" ? "start" : "center", inline: mode === "conversation" ? "center" : "nearest", behavior: "smooth" });
-  }, [focus, mode]);
+    el?.scrollIntoView?.({ block: voiceOn ? "start" : "center", inline: voiceOn ? "center" : "nearest", behavior: "smooth" });
+  }, [focus, voiceOn]);
   // The "working on" marker stays while the sweep plays on the saved change, then clears.
   useEffect(() => {
     if (!applied) return;
@@ -327,13 +330,14 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
     }
     return o;
   };
-  const conversation = mode === "conversation";
+  const conversation = voiceOn;
   const interpret = (transcriptionId: string | string[], requestId = newRequestId(), extra?: { carry?: Carry; offered?: string[] } & LanguageExtra) =>
     postJson<ActionOutcome>(`${base}/commands`, {
       // A command spoken with pauses arrives in parts (D-081): all of them, read as one sentence.
       ...(Array.isArray(transcriptionId) ? { transcriptionIds: transcriptionId } : { transcriptionId }),
       requestId,
       ...(conversation ? { directApply: true } : {}),
+      ...(assistantOpen ? { confirmFirst: true } : {}),
       ...(commandContext() || extra?.carry || extra?.lastLanguage || extra?.offered
         ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}), ...(extra?.lastLanguage ? { lastLanguage: extra.lastLanguage } : {}), ...(extra?.offered ? { offered: extra.offered } : {}) } }
         : {}),
@@ -341,11 +345,11 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
   const voiceCommand = (text: string, extra?: { carry?: Carry; chosenValue?: string; requestId?: string } & LanguageExtra) => {
     const { requestId = newRequestId(), ...rest } = extra ?? {};
     const context = { ...rest, tapped: true }; // this path is only ever a button: nothing was spoken
-    return postJson<ActionOutcome>(`${base}/commands`, { text, requestId, directApply: true, context: { ...commandContext(), ...context } }).then(settleApplied);
+    return postJson<ActionOutcome>(`${base}/commands`, { text, requestId, directApply: true, ...(assistantOpen ? { confirmFirst: true } : {}), context: { ...commandContext(), ...context } }).then(settleApplied);
   };
   const resolveClarification = async (clarificationId: string, candidateId: string, language?: LanguageExtra) => {
     try {
-      return await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId, ...(mode === "conversation" ? { directApply: true } : {}), ...language });
+      return settleApplied(await postJson<ActionOutcome>(`${base}/clarifications/${clarificationId}/resolve`, { candidateId, ...(voiceOn ? { directApply: true } : {}), ...(assistantOpen ? { applyResolved: true } : {}), ...language }));
     } catch (e) {
       if (RELOAD_CODES.has((e as ApiError).code)) await load();
       throw e;
@@ -446,6 +450,55 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
     appliedKey: applied?.revision ?? 0,
   };
 
+  /**
+   * The voice assistant, used by the Voice Assistant page and by the Assistant button on Retailers (D-097): one set of
+   * tables and one panel, so both have the same pipeline, safeguards and animation.
+   */
+  const voiceTables = (fullPage: boolean) =>
+    batch.review && (
+      <VoiceStage
+        scene={scene}
+        embedded={!fullPage}
+        review={batch.review}
+        issues={issues}
+        disabled={busy || (!fullPage && scene.stage !== "idle")}
+        run={runOp}
+        feedback={{ pending: feedbackCells([pending, ...restored].filter((p) => p?.id !== applied?.proposalId && p?.id !== assistantProposal?.id), batch.review, { itemCell: false }), applied: new Map(), appliedKey: 0, attention: attentionCells(attention, batch.review) }}
+        activeGroupId={focus?.groupId ?? null}
+        attentionGroupIds={new Set(attention.filter((a) => !a.rowId && a.field === "retailerName" && a.groupId).map((a) => a.groupId!))}
+        workingText={WORKING_ON[convoLang]}
+        readOnly={fullPage}
+      />
+    );
+  const voicePanel = (inline: boolean) =>
+    batch.review && (
+      <ConversationPanel
+        inline={inline}
+        review={batch.review}
+        issues={issues}
+        disabled={busy || voiceEnabled === null}
+        voiceEnabled={voiceEnabled !== false}
+        transcribe={transcribe}
+        interpret={interpret}
+        command={voiceCommand}
+        decide={decideCommand}
+        resolveClarification={resolveClarification}
+        cancelClarification={cancelClarification}
+        onScene={setScene}
+        onFocus={setFocus}
+        onAttention={setAttention}
+        onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
+        onPendingChange={setCommandPending}
+        onProposalChange={(p) => {
+          setAssistantProposal(p);
+          loadProposals();
+        }}
+        closedProposalIds={closedProposals.map((p) => p.id)}
+        speak={speechOutput === "browser" ? undefined : speakReply}
+        onLangChange={setConvoLang}
+      />
+    );
+
   /** Document name, status and processing steps (above the content, or below the table while reviewing). */
   const docHeader = (asHeading: boolean) => (
     <>
@@ -541,48 +594,14 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
           <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} numberPad />
           <section className="convo-tables" aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
             <h2 id="review-h" tabIndex={-1} className="visually-hidden">Retailer tables</h2>
-            <VoiceStage
-              scene={scene}
-              review={batch.review}
-              issues={issues}
-              disabled={busy}
-              run={runOp}
-              feedback={{ pending: feedbackCells([pending, ...restored].filter((p) => p?.id !== applied?.proposalId && p?.id !== assistantProposal?.id), batch.review, { itemCell: false }), applied: new Map(), appliedKey: 0, attention: attentionCells(attention, batch.review) }}
-              activeGroupId={focus?.groupId ?? null}
-              attentionGroupIds={new Set(attention.filter((a) => !a.rowId && a.field === "retailerName" && a.groupId).map((a) => a.groupId!))}
-              workingText={WORKING_ON[convoLang]}
-              readOnly
-            />
+            {voiceTables(true)}
             <p className="small muted">
               Changes here are made by voice and saved only after you confirm. To correct a value by hand, <Link href={documentHref(id)}>open it in Retailers</Link>.{" "}
               <span className="tag manual">EDITED</span> = changed by you, <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
             </p>
             {demoNotice}
           </section>
-          <ConversationPanel
-            review={batch.review}
-            issues={issues}
-            disabled={busy || voiceEnabled === null}
-            voiceEnabled={voiceEnabled !== false}
-            transcribe={transcribe}
-            interpret={interpret}
-            command={voiceCommand}
-            decide={decideCommand}
-            resolveClarification={resolveClarification}
-            cancelClarification={cancelClarification}
-            onScene={setScene}
-            onFocus={setFocus}
-            onAttention={setAttention}
-            onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))}
-            onPendingChange={setCommandPending}
-            onProposalChange={(p) => {
-              setAssistantProposal(p);
-              loadProposals();
-            }}
-            closedProposalIds={closedProposals.map((p) => p.id)}
-            speak={speechOutput === "browser" ? undefined : speakReply}
-            onLangChange={setConvoLang}
-          />
+          {voicePanel(false)}
           {/* Approval stays a separate, explicit button; the assistant never approves (D-075). */}
           <AgentPanel
             proposed={proposed}
@@ -616,7 +635,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
           {/* [Figma 442:2] The review screen starts with the retailer title and its item table (D-041). */}
           <section aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
             <h2 id="review-h" tabIndex={-1} className="visually-hidden">Review extracted information</h2>
-            <ReviewEditor review={batch.review} issues={issues} disabled={busy} run={runOp} feedback={feedback} />
+            {assistantOpen ? voiceTables(false) : <ReviewEditor review={batch.review} issues={issues} disabled={busy} run={runOp} feedback={feedback} />}
             <p className="small muted">
               Click a value to correct it. Values without a tag were read from the document; <span className="tag manual">EDITED</span> = set
               by you, <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
@@ -625,6 +644,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
           {/* Below the tables while reviewing, so the screen starts with the retailer title as in Figma 442:2 (D-060). */}
           {demoNotice}
           <AgentPanel
+            assistant={{ open: assistantOpen, canClose: scene.stage === "idle", onToggle: () => setAssistantOpen((open) => !open), panel: voicePanel(true) }}
             proposed={proposed}
             busy={busy}
             blockedReason={undecided ? "Decide on the proposed changes below before approving." : undefined}

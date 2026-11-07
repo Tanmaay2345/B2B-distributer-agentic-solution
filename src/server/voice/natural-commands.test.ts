@@ -1,14 +1,14 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtractionOutput } from "@/domain/extraction";
 import { textAsWav } from "@/lib/wav";
 import { JsonFileRepository, LocalDocumentStorage } from "../adapters/local";
 import { FixtureExtractor } from "../extractors/fixture";
 import { BatchService, ServiceError, type ActionOutcome } from "../service";
 import { matchOffered } from "./number-doubt";
-import { findNumbers } from "./numbers";
+import { findNumbers, HINDI_NUMBERS, NUMBER_WORDS } from "./numbers";
 import { MockSpeechToText, RuleBasedInterpreter, splitJoinedCaseWords } from "./offline";
 import { understandCommand, words } from "./understand";
 
@@ -216,11 +216,20 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
-async function setup() {
+/** The same product, the same size, at two retailers: only the retailer tells the lines apart (D-098). */
+const TWO_COLGATES: ExtractionOutput = {
+  ...SLIP,
+  retailer_groups: [
+    { retailer_name: f("Raju General Store"), delivery_date_or_instructions: f(null), rows: [row("Colgate 100g", "24")] },
+    { retailer_name: f("Annapurna Stores"), delivery_date_or_instructions: f(null), rows: [row("Colgate 100g", "24"), row("Surf Excel 1kg", "4", "packet")] },
+  ],
+};
+
+async function setup(slip: ExtractionOutput = SLIP) {
   const core = new BatchService({
     storage: new LocalDocumentStorage(path.join(dir, "docs")),
     repo: new JsonFileRepository(path.join(dir, "db.json")),
-    extractor: new FixtureExtractor(SLIP),
+    extractor: new FixtureExtractor(slip),
     speech: new MockSpeechToText({}, { echo: true }),
     interpreter: new RuleBasedInterpreter(),
     now: () => new Date("2026-11-05T09:00:00Z"),
@@ -363,6 +372,162 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
     expect(added.chooseQuantity).toBeUndefined();
   });
 
+  describe("Retailers: a settled quantity saves at once; anything else still asks (D-097, D-099)", () => {
+    const say = async (a: Api, id: string, words: string, context?: object) => {
+      const t = await a.transcribe({ audio: textAsWav(words), batchId: id });
+      return a.interpretCommand(id, { transcriptionId: t.id, directApply: true, confirmFirst: true, context });
+    };
+
+    const tap = (a: Api, id: string, carry: object, value: string) => a.interpretCommand(id, { text: value, directApply: true, confirmFirst: true, context: { carry, chosenValue: value, tapped: true } });
+    const ask = (a: Api, id: string) => a.interpretCommand(id, { text: "Colgate ki quantity 22 kar do", directApply: true, confirmFirst: true });
+    const answer = (a: Api, id: string, clarificationId: string, candidateId: string) => a.resolveClarification(id, clarificationId, candidateId, { prefill: true, applyResolved: true });
+    const changed = (before: unknown[][], after: unknown[][]) => after.filter((row, n) => JSON.stringify(row) !== JSON.stringify(before[n])).map((row) => [row[0], row[1]]);
+    const saves = async (a: Api, id: string) => (await a.audit(id)).filter((e) => e.action === "set_row_field").length;
+
+    it("a clear product and quantity saves at once, audited, with the success reply", async () => {
+      const { a, id } = await setup();
+      const o = await say(a, id, "Raju General Store mein Colgate ki quantity 32 kar do");
+      if (o.status !== "applied") throw new Error(o.status);
+      expect(o.reply?.spoken).toBe("Ho gaya, bhaiya.");
+      expect(await qty(a, id, "Colgate 100g")).toBe(32);
+      expect(await saves(a, id)).toBe(1);
+      expect((await a.openProposals(id)).proposals).toEqual([]);
+    });
+
+    it.each([[0], [1]])("the same product at two retailers: choice %i saves that row at once, and nothing before it", async (i) => {
+      const { a, id } = await setup(TWO_COLGATES);
+      const before = await lines(a, id);
+      const o = await ask(a, id);
+      if (o.status !== "clarification_required") throw new Error(o.status);
+      expect(o.candidates).toHaveLength(2);
+      for (const c of o.candidates) expect(c.label).toMatch(/^Colgate .* — \S/); // product and retailer, both named
+      expect(await lines(a, id)).toEqual(before);
+      const chosen = o.candidates[i];
+      const answered = await answer(a, id, o.clarificationId!, chosen.id);
+      if (answered.status !== "applied") throw new Error(answered.status);
+      expect(answered.reply?.spoken).toBe("Ho gaya, bhaiya.");
+      expect(answered.view.batch.revision).toBe((await a.view(id)).batch.revision);
+      expect(changed(before, await lines(a, id))).toEqual([[chosen.id, 22]]);
+      expect((await a.openProposals(id)).proposals).toEqual([]);
+    });
+
+    it("a doubtful number, tapped or said, saves at once; unclear or another number saves nothing", async () => {
+      const { a, id } = await setup();
+      const o = (await say(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+      expect(o).toMatchObject({ status: "ask", chooseQuantity: true, options: ["30", "13"] });
+      for (const words of ["99 kar do", "pata nahi", "30 ya 13"]) {
+        expect((await say(a, id, words, { carry: o.carry, offered: o.options })).status).toBe("ask");
+        expect(await qty(a, id, "Colgate 100g")).toBe(24);
+      }
+      expect((await say(a, id, "tees kar do", { carry: o.carry, offered: o.options })).status).toBe("applied");
+      expect(await qty(a, id, "Colgate 100g")).toBe(30);
+      const tapped = await tap(a, id, o.carry, "13");
+      expect(tapped.status).toBe("applied");
+      expect(await qty(a, id, "Colgate 100g")).toBe(13);
+    });
+
+    it("a doubtful number and two retailers: both are answered before anything is saved, then it saves at once", async () => {
+      const { a, id } = await setup(TWO_COLGATES);
+      const before = await lines(a, id);
+      const o = (await say(a, id, "Colgate ki quantity 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+      expect(o).toMatchObject({ status: "ask", chooseQuantity: true, options: ["30", "13"] });
+      const number = await tap(a, id, o.carry, "13");
+      if (number.status !== "clarification_required") throw new Error(number.status);
+      expect(await lines(a, id)).toEqual(before);
+      const line = await answer(a, id, number.clarificationId!, number.candidates[1].id);
+      expect(line.status).toBe("applied");
+      expect(changed(before, await lines(a, id))).toEqual([[number.candidates[1].id, 13]]);
+    });
+
+    it("answering twice, or sending the same command again, saves once", async () => {
+      const { a, id } = await setup(TWO_COLGATES);
+      const o = await ask(a, id);
+      if (o.status !== "clarification_required") throw new Error(o.status);
+      const first = await answer(a, id, o.clarificationId!, o.candidates[0].id);
+      const again = await answer(a, id, o.clarificationId!, o.candidates[0].id);
+      if (first.status !== "applied" || again.status !== "applied") throw new Error("expected both applied");
+      expect(again.proposal.id).toBe(first.proposal.id);
+      expect(await saves(a, id)).toBe(1);
+      await expect(answer(a, id, o.clarificationId!, o.candidates[1].id)).rejects.toMatchObject({ code: "CLARIFICATION_CLOSED" });
+      const send = () => a.interpretCommand(id, { text: "Raju General Store mein Colgate ki quantity 41 kar do", requestId: "same-request-1", directApply: true, confirmFirst: true });
+      const [one, two] = [await send(), await send()];
+      expect([one.status, two.status]).toEqual(["applied", "applied"]);
+      expect(await saves(a, id)).toBe(2);
+    });
+
+    it("a failed save shows no success, leaves the value, and a retry saves once", async () => {
+      const { a, id } = await setup(TWO_COLGATES);
+      const before = await lines(a, id);
+      const o = await ask(a, id);
+      if (o.status !== "clarification_required") throw new Error(o.status);
+      const down = vi.spyOn(JsonFileRepository.prototype, "saveBatch").mockRejectedValueOnce(new Error("database unavailable"));
+      await expect(answer(a, id, o.clarificationId!, o.candidates[0].id)).rejects.toThrow("database unavailable");
+      down.mockRestore();
+      expect(await lines(a, id)).toEqual(before);
+      expect(await saves(a, id)).toBe(0);
+      expect((await answer(a, id, o.clarificationId!, o.candidates[0].id)).status).toBe("applied");
+      expect(await saves(a, id)).toBe(1);
+    });
+
+    it("a quantity the server refuses is not saved", async () => {
+      const { a, id } = await setup();
+      const before = await lines(a, id);
+      await expect(a.interpretCommand(id, { text: "Raju General Store mein Colgate ki quantity 100001 kar do", directApply: true, confirmFirst: true })).rejects.toBeInstanceOf(ServiceError);
+      expect(await lines(a, id)).toEqual(before);
+    });
+
+    it("an uncertain command stays uncertain after its question: the answer does not save it", async () => {
+      const { a, id } = await setup(TWO_COLGATES);
+      const before = await lines(a, id);
+      const read = vi.spyOn(RuleBasedInterpreter.prototype, "interpret").mockResolvedValueOnce({ kind: "action", certain: false, action: { action: "update_order_line", product: "Colgate 100g", field: "quantity", new_value: "22", new_status: "present" } } as never);
+      const o = await ask(a, id);
+      read.mockRestore();
+      if (o.status !== "clarification_required") throw new Error(o.status);
+      expect(o.message).not.toContain("Check this change");
+      const answered = await answer(a, id, o.clarificationId!, o.candidates[0].id);
+      expect(answered.status).toBe("proposal_created");
+      expect(await lines(a, id)).toEqual(before);
+    });
+
+    it("other changes still wait: a removal and an undo", async () => {
+      const { a, id } = await setup();
+      const gone = await say(a, id, "Raju General Store se Dettol hata do");
+      expect(gone.status).toBe("proposal_created");
+      if (gone.status === "proposal_created") await a.rejectProposal(id, gone.proposal.id);
+    });
+
+    it("a saved change can be undone, and both are in the audit trail", async () => {
+      const { a, id } = await setup(TWO_COLGATES);
+      const o = await ask(a, id);
+      if (o.status !== "clarification_required") throw new Error(o.status);
+      const chosen = o.candidates[1].id;
+      await answer(a, id, o.clarificationId!, chosen);
+      const undo = await a.interpretCommand(id, { text: "undo", directApply: true, confirmFirst: true, context: { tapped: true, lastLanguage: "hinglish" } });
+      if (undo.status !== "proposal_created") throw new Error(undo.status);
+      expect(undo.reply?.spoken).toBe("Taiyaar hai, bhaiya. Confirm kar dijiye.");
+      const done = await a.confirmProposal(id, undo.proposal.id, { lastLanguage: "hinglish" });
+      expect(done.reply?.spoken).toBe("Undo ho gaya, bhaiya."); // the word on the button is not English speech
+      expect((await lines(a, id)).find((row) => row[0] === chosen)?.[1]).toBe(24);
+      const trail = (await a.audit(id)).map((e) => e.action);
+      expect(trail.filter((x) => x === "set_row_field")).toHaveLength(1);
+      expect(trail.at(-1)).toBe("restore_field");
+    });
+
+    it("without applyResolved (the Voice Assistant page) an answer still only prepares the change", async () => {
+      const { a, id } = await setup(TWO_COLGATES);
+      const o = await a.interpretCommand(id, { text: "Colgate ki quantity 22 kar do", directApply: true });
+      if (o.status !== "clarification_required") throw new Error(o.status);
+      const before = await lines(a, id);
+      expect((await a.resolveClarification(id, o.clarificationId!, o.candidates[0].id, { prefill: true })).status).toBe("proposal_created");
+      expect(await lines(a, id)).toEqual(before);
+    });
+
+    it("the Voice Assistant page, which does not send it, still applies a clear change at once", async () => {
+      const { a, id } = await setup();
+      expect((await speak(a, id, "Raju General Store mein Colgate ki quantity 32 kar do")).status).toBe("applied");
+    });
+  });
+
   it("reads an answer without guessing (D-096)", () => {
     expect(matchOffered("32 kar do", ["30", "32"])).toBe("32");
     expect(matchOffered("battees kar do", ["30", "32"])).toBe("32");
@@ -483,5 +648,48 @@ describe("is the command complete yet? (D-081: send as soon as the person has fi
     });
     const colleague = core.forActor({ userId: "ravi", orgId: "org-a" });
     await expect(colleague.interpretCommand(id, { transcriptionIds: [p1.id], directApply: true })).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+});
+
+describe("Hindi number words as Gnani really writes them (live test, 2026-11-07)", () => {
+  const values = (text: string) => findNumbers(words(text)).map((n) => n.value);
+
+  it("no spelling belongs to two numbers", () => {
+    const all = Object.values(NUMBER_WORDS).flat();
+    expect(new Set(all).size).toBe(all.length);
+    expect(Object.keys(HINDI_NUMBERS)).toHaveLength(all.length);
+  });
+
+  it.each([["batais", 32], ["pachchis", 25], ["battais", 32], ["pacchees", 25], ["chhatis", 36], ["chalees", 40], ["pachchas", 50], ["bayalees", 42], ["unatees", 29]])("reads %s as %i", (word, value) => {
+    expect(values(`Colgate ki quantity ${word} kar do`)).toEqual([value]);
+  });
+
+  it("the exact sentences Gnani returned now carry their number, with no doubt", () => {
+    for (const [text, value] of [["Raju, general store mein Colgate ki quantity batais kar do.", 32], ["Raju, general store mein Colgate ki quantity pachchis kar do.", 25]] as const) {
+      const [n] = findNumbers(words(text));
+      expect(n).toMatchObject({ value, alternatives: [] });
+    }
+  });
+
+  it("through the real command path they become the right change", async () => {
+    const { a, id } = await setup();
+    expect((await speak(a, id, "Raju, general store mein Colgate ki quantity batais kar do.")).status).toBe("applied");
+    expect(await qty(a, id, "Colgate 100g")).toBe(32);
+    expect((await speak(a, id, "Raju, general store mein Colgate ki quantity pachchis kar do.")).status).toBe("applied");
+    expect(await qty(a, id, "Colgate 100g")).toBe(25);
+  });
+
+  it("ordinary words are still not numbers", () => {
+    for (const word of ["chali", "chalo", "chal", "batao", "bataya", "batai", "satai", "chapati", "pacchi", "batee"]) expect(values(`Colgate ${word} gayi`)).toEqual([]);
+  });
+
+  it("the sound-alike numbers gained no new spellings, so their doubt is unchanged", () => {
+    for (const n of [7, 13, 17, 30, 60, 70]) expect(NUMBER_WORDS[n].length).toBeLessThanOrEqual(5);
+    expect(findNumbers(["tease"])[0]?.alternatives ?? ["13"]).toEqual(["13"]);
+  });
+
+  it("a spoken answer to two choices uses the same spellings", () => {
+    expect(matchOffered("batais kar do", ["30", "32"])).toBe("32");
+    expect(matchOffered("pachchis", ["25", "52"])).toBe("25");
   });
 });

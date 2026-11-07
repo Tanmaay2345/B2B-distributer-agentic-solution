@@ -1546,7 +1546,39 @@ describe("the agent is the focus once a command is sent (D-094)", () => {
     expect(document.querySelector(".vf-pill")).toBeNull();
     await act(async () => finish());
     await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Listening"));
-    expect((onScene.mock.lastCall![0] as VoiceScene).stage).toBe("idle");
+    await waitFor(() => expect((onScene.mock.lastCall![0] as VoiceScene).stage).toBe("idle"));
+  });
+});
+
+describe("undo after a confirmed change (D-097)", () => {
+  const proposal = () => colgate30({ valueCheck: null } as Partial<Proposal>);
+  const ask = async (decide: ReturnType<typeof vi.fn>) => {
+    const p = setup({ interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal: proposal() })), decide: decide as never });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-confirm")).toBeTruthy());
+    return p;
+  };
+
+  it("a confirmed change offers Undo, as one applied at once does", async () => {
+    const p = await ask(vi.fn(async () => proposal()));
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    fireEvent.click(undo);
+    await waitFor(() => expect(p.command).toHaveBeenCalledWith("undo", undefined));
+  });
+
+  it("a declined change offers no Undo: nothing was changed", async () => {
+    await ask(vi.fn(async () => undefined));
+    fireEvent.click(document.querySelector(".vf-confirm .btn:not(.primary)")!);
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Nothing was changed"));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("a failed save offers no Undo either", async () => {
+    await ask(vi.fn(async () => Promise.reject(Object.assign(new Error("No connection"), { code: "NETWORK" }))));
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Couldn't complete that action"));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   });
 });
 
@@ -1751,5 +1783,152 @@ describe("two possible quantities (D-096)", () => {
     setup({ initialLang: undefined, interpret: vi.fn(async () => asked(hinglish)), command: vi.fn(async () => saved()) });
     await speakCommand("Rokiye aur bhejiye");
     expect(await screen.findByRole("heading", { name: "Kaunsi quantity?" })).toBeTruthy();
+  });
+});
+
+describe("which line, on Retailers (D-098)", () => {
+  const carry = { action: "update" as const, product: "colgate", field: "quantity" as const };
+  const line = (id: string, label: string) => ({ id, label });
+  const question = (candidates = [line("raju", "Colgate — Raju General Store"), line("anna", "Colgate — Annapurna Stores")]): Outcome => ({ status: "clarification_required", clarificationId: "c1", slot: "product", query: "colgate", reason: "ambiguous", message: "More than one matches.", candidates, understood: "x", transcript: "x", carry, reply: { text: "Colgate kaunsa?", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } }) as unknown as Outcome;
+  const proposal = (rowId: string): Outcome => ({ status: "proposal_created", proposal: colgate30({ valueCheck: { field: "quantity", value: "12", before: "24", mustRetype: false }, preview: { ...colgate30().preview, changes: [{ target: { kind: "row", id: rowId, field: "quantity" }, label: "quantity", before: { status: "present", value: "24", raw: null }, after: { status: "present", value: "12", raw: null } }] } } as Partial<Proposal>) });
+  const dialog = () => screen.queryByRole("dialog");
+  const options = () => [...document.querySelectorAll<HTMLButtonElement>(".quantity-option")];
+  const open = async (o: Partial<Parameters<typeof ConversationPanel>[0]> = {}) => {
+    const p = setup({ inline: true, interpret: vi.fn(async () => question()), resolveClarification: vi.fn(async () => proposal("r1")), speak: vi.fn(async () => null), ...o });
+    await speakCommand();
+    await screen.findByRole("dialog");
+    return p;
+  };
+
+  it("shows exactly the two lines, each with its product and retailer, and nothing else to fill in", async () => {
+    await open();
+    expect(options().map((b) => b.getAttribute("aria-label"))).toEqual(["Colgate — Raju General Store", "Colgate — Annapurna Stores"]);
+    expect(options()[0].textContent).toContain("Raju General Store");
+    expect(dialog()!.querySelector("input, textarea, select, .number-pad")).toBeNull();
+    expect(screen.queryByText("None of these")).toBeNull();
+  });
+
+  it.each([[0, "raju"], [1, "anna"]])("choice %i answers for that line, with one tap", async (i, id) => {
+    const p = await open();
+    fireEvent.click(options()[i as number]);
+    await waitFor(() => expect(p.resolveClarification).toHaveBeenCalledTimes(1));
+    expect((p.resolveClarification as ReturnType<typeof vi.fn>).mock.calls[0].slice(0, 2)).toEqual(["c1", id]);
+  });
+
+  it("something left in doubt after the answer still waits for its confirmation", async () => {
+    const p = await open();
+    fireEvent.click(options()[0]);
+    await waitFor(() => expect(document.querySelector(".vf-confirm .btn.primary")).toBeTruthy());
+    expect(dialog()).toBeNull();
+    expect(p.decide).not.toHaveBeenCalled();
+    expect(document.querySelector(".vf-pill")).toBeTruthy();
+  });
+
+  const savedLine = (): Outcome => ({ status: "applied", proposal: { ...colgate30({ valueCheck: null } as Partial<Proposal>), status: "applied" } as Proposal, view: {} as never, transcript: "x", reply: { text: "Ho gaya!", spoken: "Ho gaya, bhaiya.", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } } as Outcome);
+  const heard = (p: { speak?: unknown }) => (p.speak as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+
+  it("an answer that settles it saves: no confirmation, and success only after the server has saved (D-099)", async () => {
+    let finish!: (o: Outcome) => void;
+    const scenes: VoiceScene[] = [];
+    const p = await open({ resolveClarification: vi.fn(() => new Promise<Outcome>((r) => (finish = r))), onScene: (s: VoiceScene) => scenes.push(s), doneMs: 0 });
+    fireEvent.click(options()[1]);
+    await waitFor(() => expect(document.querySelector(".quantity-option.selected")).toBeTruthy());
+    expect(heard(p).join(" ")).not.toMatch(/ho gaya/i);
+    expect(scenes.some((s) => s.stage === "done")).toBe(false);
+    finish(savedLine());
+    await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(heard(p).join(" ")).toMatch(/ho gaya/i));
+    expect(document.querySelector(".vf-confirm .btn.primary")).toBeNull();
+    expect(screen.queryByText(/Haan, change|Nahi, rehne/)).toBeNull();
+    await waitFor(() => expect(scenes.some((s) => s.stage === "done")).toBe(true));
+    await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
+    expect(p.decide).not.toHaveBeenCalled();
+  });
+
+  it("a failed save says no success, stays open, and the button stays away (D-099)", async () => {
+    const p = await open({ resolveClarification: vi.fn(async () => { throw Object.assign(new Error("down"), { code: "INTERNAL" }); }) });
+    fireEvent.click(options()[0]);
+    await waitFor(() => expect(document.querySelector(".quantity-error")).toBeTruthy());
+    expect(dialog()).toBeTruthy();
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(heard(p).join(" ")).not.toMatch(/ho gaya/i);
+  });
+
+  it("three matches show all three: valid lines are never hidden", async () => {
+    const three = [line("a", "Colgate 100g — Raju General Store"), line("b", "Colgate 200g — Raju General Store"), line("c", "Colgate 100g — Annapurna Stores")];
+    await open({ interpret: vi.fn(async () => question(three)) });
+    expect(options()).toHaveLength(3);
+  });
+
+  it("the button goes while it is open, and nothing can start behind it", async () => {
+    const p = await open();
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(document.querySelector(".vf-status")).toBeNull();
+    expect((document.querySelector(".vf-card") as HTMLElement).hidden).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(p.startRecording).toHaveBeenCalledTimes(1); // the command itself: no automatic listening for a line
+  });
+
+  it("two quick taps answer once, and the other line is held", async () => {
+    let answer!: (o: Outcome) => void;
+    const p = await open({ resolveClarification: vi.fn(() => new Promise<Outcome>((r) => (answer = r))) });
+    const [first, second] = options();
+    fireEvent.click(first);
+    fireEvent.click(first);
+    fireEvent.click(second);
+    await waitFor(() => expect(first.disabled).toBe(true));
+    expect(p.resolveClarification).toHaveBeenCalledTimes(1);
+    expect(first.classList.contains("selected")).toBe(true);
+    expect(second.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Wapas jaiye" }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => answer(proposal("r1")));
+  });
+
+  it("going back drops the question, changes nothing and returns the button", async () => {
+    const p = await open();
+    fireEvent.click(screen.getByRole("button", { name: "Wapas jaiye" }));
+    await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
+    expect(p.cancelClarification).toHaveBeenCalledWith("c1");
+    expect(p.resolveClarification).not.toHaveBeenCalled();
+  });
+
+  it("a lost answer keeps it open to try again; an ended question closes and the button returns", async () => {
+    const resolve = vi.fn<() => Promise<Outcome>>().mockRejectedValueOnce(Object.assign(new Error("x"), { code: "NETWORK" })).mockRejectedValueOnce(Object.assign(new Error("This question expired."), { code: "CLARIFICATION_CLOSED" }));
+    await open({ resolveClarification: resolve as never });
+    fireEvent.click(options()[0]);
+    await screen.findByRole("alert").catch(() => undefined);
+    await waitFor(() => expect(document.querySelector(".quantity-error")).toBeTruthy());
+    expect(dialog()).toBeTruthy();
+    fireEvent.click(options()[0]);
+    await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
+  });
+
+  it("on the Voice Assistant page the card stays as it was", async () => {
+    setup({ interpret: vi.fn(async () => question()) });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-confirm")).toBeTruthy());
+    expect(dialog()).toBeNull();
+    expect(screen.getByRole("button", { name: "Colgate — Raju General Store" })).toBeTruthy();
+  });
+
+  it("a number already filled in has no keys to add to it: Confirm sends exactly that number", async () => {
+    const decide = vi.fn(async () => undefined);
+    await open({ decide: decide as never });
+    fireEvent.click(options()[0]);
+    await waitFor(() => expect(document.querySelector(".vf-confirm .btn.primary")).toBeTruthy());
+    expect(document.querySelector(".number-pad")).toBeNull();
+    fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await waitFor(() => expect(decide).toHaveBeenCalled());
+    expect((decide.mock.calls[0] as unknown[])[2]).toBe("12");
+  });
+
+  it("a number that must be entered from nothing still has its pad, and it starts empty", async () => {
+    const mustType = colgate30({ valueCheck: { field: "quantity", value: "30", before: "24", mustRetype: true } } as Partial<Proposal>);
+    setup({ interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal: mustType })) });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".number-pad")).toBeTruthy());
+    expect(document.querySelector(".number-pad-value")!.textContent).toBe("–");
   });
 });

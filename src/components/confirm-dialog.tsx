@@ -7,7 +7,7 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
  * browser's native confirm, which is not styleable, not testable and showed past-tense
  * wording). Accessible: role="alertdialog", labelled, focus starts on Cancel (the safe
  * choice), Escape cancels, Tab stays inside the dialog, focus returns afterwards. A question that is not a warning
- * (`title`, `focusField`, no `onConfirm`) uses the same dialog: see QuantityDialog.
+ * (`title`, `focusField`, no `onConfirm`) uses the same dialog: see ChoiceDialog.
  */
 export function ConfirmDialog({
   question,
@@ -72,9 +72,9 @@ export function ConfirmDialog({
 
   return (
     <div className="dialog-backdrop">
-      <div ref={boxRef} className="dialog" role={focusField ? "dialog" : "alertdialog"} aria-modal="true" aria-labelledby={titleId} aria-describedby={descId} onKeyDown={onKeyDown}>
+      <div ref={boxRef} className="dialog" role={focusField ? "dialog" : "alertdialog"} aria-modal="true" aria-labelledby={titleId} aria-describedby={question ? descId : undefined} onKeyDown={onKeyDown}>
         <h2 id={titleId}>{title}</h2>
-        <p id={descId} className="dialog-question">{question}</p>
+        {question && <p id={descId} className="dialog-question">{question}</p>}
         {details.length > 0 && (
           <ul className="small muted">
             {details.map((d) => (

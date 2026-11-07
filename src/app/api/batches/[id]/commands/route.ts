@@ -38,6 +38,8 @@ const Body = z
       .optional(),
     // Voice-first screen (D-079): a complete, unambiguous, clearly heard change is applied without a second confirmation.
     directApply: z.boolean().optional(),
+    // Retailers (D-097): read the same way, but never saved without the employee's confirmation.
+    confirmFirst: z.boolean().optional(),
     // `replyLanguage`: sent by tabs opened before D-094. Accepted so they keep working, and never read: the backend decides.
     replyLanguage: z.enum(["en", "hi", "hinglish", "pa", "pa-en"]).optional(),
   })

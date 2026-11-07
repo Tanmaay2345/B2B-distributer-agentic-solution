@@ -342,6 +342,12 @@ export interface CommandInput {
   context?: { focusedRowId?: string; carry?: Carry; chosenValue?: string; lastLanguage?: ReplyLanguage; tapped?: boolean; offered?: string[] };
   /** Voice-first screen (D-079): apply a complete, unambiguous, clearly heard change without asking again. */
   directApply?: boolean;
+  /**
+   * The same reading as `directApply`, but only a quantity change with nothing left in doubt is saved at once (D-099);
+   * anything else waits for the employee to confirm (Retailers, D-097). Doubt is still
+   * asked about and the number still shown filled in; only the last step, saving by itself, is withheld.
+   */
+  confirmFirst?: boolean;
 }
 
 /** Corrections a user can undo by voice, by the audit action that recorded them. */
@@ -420,6 +426,14 @@ function tryAgainIn(seconds: number): string {
  * A spoken number is never prefilled: it must be typed (D-052); a typed command's number may be,
  * unless the interpreter had a doubt. The quantity of an added line is checked the same way.
  */
+/** Kept with a question whose command was not certain, so answering it does not make the change certain (D-099). */
+const UNSURE = "Check this change before applying.";
+
+/** A quantity, on one line, whose number is settled: the only change the Retailers assistant saves without asking (D-099). */
+function isSettledQuantity(p: Proposal): boolean {
+  return p.action.action === "update_order_line" && p.action.field === "quantity" && p.valueCheck?.field === "quantity" && !p.valueCheck.mustRetype;
+}
+
 function valueCheckOf(batch: Batch, ops: { op: string }[], via: ChangeVia, doubtful: boolean): Proposal["valueCheck"] {
   if (via !== "voice" && via !== "text_command") return null;
   const mustRetype = via === "voice" || doubtful;
@@ -609,7 +623,7 @@ export class BatchService {
         const decision = await this.rejectProposal(actor, batchId, proposalId, (b) => (before = b));
         return this.decisionWithReply(decision, before!, opts);
       },
-      resolveClarification: async (batchId: string, clarificationId: string, candidateId: string, opts?: { prefill?: boolean; lastLanguage?: ReplyLanguage }) => {
+      resolveClarification: async (batchId: string, clarificationId: string, candidateId: string, opts?: { prefill?: boolean; applyResolved?: boolean; lastLanguage?: ReplyLanguage }) => {
         const before = await this.requireBatch(actor, batchId);
         return this.withReply(await this.resolveClarification(actor, batchId, clarificationId, candidateId, opts), before, { lastLanguage: opts?.lastLanguage });
       },
@@ -1117,7 +1131,7 @@ export class BatchService {
     batchId: string,
     rawAction: unknown,
     via: ChangeVia,
-    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; alternatives?: string[]; corrected?: boolean; prefill?: boolean; batch?: Batch },
+    extra: { requestId?: string; transcript?: string | null; transcriptionId?: string | null; requestFingerprint?: string; notes?: string[]; alternatives?: string[]; corrected?: boolean; prefill?: boolean; batch?: Batch; unsure?: boolean },
   ): Promise<ActionOutcome> {
     const parsed = ActionSchema.safeParse(rawAction);
     if (!parsed.success) {
@@ -1164,7 +1178,7 @@ export class BatchService {
         slot: plan.slot,
         query: plan.query,
         candidates: plan.candidates,
-        message,
+        message: extra.unsure ? `${message}\n${UNSURE}` : message,
         understood: base.understood,
         transcript,
         transcriptionId: extra.transcriptionId ?? null,
@@ -1336,10 +1350,10 @@ export class BatchService {
    * question expired, was cancelled or answered differently, or the document changed.
    * A retried identical answer returns the same result without creating anything new.
    */
-  async resolveClarification(actor: Actor, batchId: string, clarificationId: string, candidateId: string, opts: { prefill?: boolean } = {}): Promise<ActionOutcome> {
+  async resolveClarification(actor: Actor, batchId: string, clarificationId: string, candidateId: string, opts: { prefill?: boolean; applyResolved?: boolean } = {}): Promise<ActionOutcome> {
     const batch = await this.requireBatch(actor, batchId);
     const c = await this.requireClarification(actor, batchId, clarificationId);
-    if (c.status === "resolved") return this.replayClarification(c, candidateId);
+    if (c.status === "resolved") return this.replayClarification(actor, batchId, c, candidateId, opts);
     if (c.status !== "pending") throw new ServiceError("CLARIFICATION_CLOSED", `This question was ${c.status}. Type the instruction again.`);
     if (!c.candidates.some((x) => x.id === candidateId)) {
       throw new ServiceError("VALIDATION_FAILED", "Choose one of the offered options.", { fieldErrors: { candidateId: "Not one of the offered options" } });
@@ -1359,7 +1373,7 @@ export class BatchService {
     const claimed: Clarification = { ...c, status: "resolved", decidedAt: at, resolution: { candidateId, proposalId: null, clarificationId: null } };
     if (!(await this.deps.repo.saveClarification(claimed, "pending", [this.clarificationEvent(batch, actor.userId, claimed, "clarification_answered")]))) {
       const latest = await this.deps.repo.getClarification(clarificationId);
-      if (latest?.status === "resolved") return this.replayClarification(latest, candidateId);
+      if (latest?.status === "resolved") return this.replayClarification(actor, batchId, latest, candidateId, opts);
       throw new ServiceError("CLARIFICATION_CLOSED", `This question was ${latest?.status ?? "closed"}. Type the instruction again.`);
     }
     // A line chosen from a misheard-spelling suggestion (D-051) keeps the doubt: the number must be typed again.
@@ -1376,7 +1390,25 @@ export class BatchService {
       clarificationId: outcome.status === "clarification_required" ? outcome.clarificationId : null,
     };
     await this.deps.repo.saveClarification({ ...claimed, resolution }, "resolved");
-    return outcome;
+    return opts.applyResolved ? this.applySettled(actor, batchId, claimed, outcome) : outcome;
+  }
+
+  /**
+   * On Retailers an answer that leaves nothing in doubt saves the change (D-099), through the same confirmation as a
+   * tap, so its validation, audit and undo are the same. Anything still uncertain stays waiting for the employee.
+   */
+  private async applySettled(actor: Actor, batchId: string, c: Clarification, outcome: ActionOutcome): Promise<ActionOutcome> {
+    if (outcome.status !== "proposal_created" || outcome.proposal.status !== "pending") return outcome;
+    const { proposal } = outcome;
+    if (c.message.split("\n").includes(UNSURE) || !isSettledQuantity(proposal) || proposal.reasons.some((r) => r.startsWith(NOT_SAVED))) return outcome;
+    try {
+      const decision = await this.confirmProposal(actor, batchId, proposal.id, { confirmedValue: proposal.valueCheck?.value });
+      return { status: "applied", proposal: decision.proposal, view: decision.view, transcript: c.transcript ?? "" };
+    } catch (error) {
+      // The document changed in between: the change stays waiting for the employee, as for a command applied at once.
+      if (error instanceof ServiceError && (error.code === "CONFLICT" || error.code === "STALE_REVISION")) return outcome;
+      throw error;
+    }
   }
 
   /** Cancels an open clarification; repeating it is an idempotent success. Nothing else changes. */
@@ -1395,12 +1427,14 @@ export class BatchService {
   }
 
   /** Returns what an earlier identical answer produced; a different answer is refused. */
-  private async replayClarification(c: Clarification, candidateId: string): Promise<ActionOutcome> {
+  private async replayClarification(actor: Actor, batchId: string, c: Clarification, candidateId: string, opts: { applyResolved?: boolean } = {}): Promise<ActionOutcome> {
     const r = c.resolution;
     if (!r || r.candidateId !== candidateId) throw new ServiceError("CLARIFICATION_CLOSED", "This question was already answered. Type the instruction again to change it.");
     if (r.proposalId) {
       const proposal = await this.deps.repo.getProposal(r.proposalId);
-      if (proposal) return { status: "proposal_created", proposal };
+      if (proposal && !opts.applyResolved) return { status: "proposal_created", proposal };
+      if (proposal?.status === "applied") return { status: "applied", proposal, view: await this.viewOf(await this.requireBatch(actor, batchId)), transcript: c.transcript ?? "" };
+      if (proposal) return this.applySettled(actor, batchId, c, { status: "proposal_created", proposal }); // a save that failed is tried again
     }
     if (r.clarificationId) {
       const next = await this.deps.repo.getClarification(r.clarificationId);
@@ -1739,7 +1773,9 @@ export class BatchService {
   /** A confirmed or declined change, said in the language its command was given in (D-082). */
   private decisionWithReply(decision: ProposalDecision, before: Batch, opts: { lastLanguage?: ReplyLanguage }): ProposalDecision {
     if (decision.proposal.via !== "voice" && decision.proposal.via !== "text_command") return decision;
-    const ctx = this.languageOf(decision.proposal.transcript, before.review, opts);
+    // Words sent by a button ("undo") are not speech: the conversation keeps its language, as when they were sent (D-094).
+    const tapped = decision.proposal.via === "text_command" && opts.lastLanguage;
+    const ctx = this.languageOf(tapped ? null : decision.proposal.transcript, before.review, opts);
     if (decision.status !== "applied") return { ...decision, language: ctx, reply: replyIn(ctx, declinedText(ctx.reply)) };
     const facts = factsOf(decision.proposal, before.review ?? null);
     return { ...decision, language: ctx, reply: replyIn(ctx, appliedText(ctx.reply, facts), undefined, completionSpoken(ctx.reply, facts)) };
@@ -1899,7 +1935,7 @@ export class BatchService {
         }
         let outcome: ActionOutcome;
         try {
-          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes, alternatives, prefill: input.directApply, batch });
+          outcome = await this.previewAction(actor, batchId, action, via, { requestId: input.requestId, transcript: text, transcriptionId, requestFingerprint: fp, notes, alternatives, prefill: input.directApply, batch, unsure: input.confirmFirst && !certain });
         } catch (error) {
           if (error instanceof ServiceError && (error.code === "VALIDATION_FAILED" || error.code === "REVERT_NOT_POSSIBLE")) await reject("invalid", error.message);
           throw error;
@@ -1912,7 +1948,8 @@ export class BatchService {
         const resolvedCarry = carryFromProposal(outcome.proposal, review) ?? nextCarry;
         // Applied at once only when the whole command was clear: a value change, an addition or an undo. Removing or
         // moving a line still asks once (one tap); nothing is ever approved or populated here.
-        const direct = input.directApply && certain && ["update_order_line", "add_order_line", "revert_change"].includes(outcome.proposal.action.action);
+        // On Retailers only a settled quantity change is (D-099).
+        const direct = input.directApply && certain && ["update_order_line", "add_order_line", "revert_change"].includes(outcome.proposal.action.action) && (!input.confirmFirst || isSettledQuantity(outcome.proposal));
         if (!direct || outcome.proposal.status !== "pending") return { ...outcome, ...(resolvedCarry ? { carry: resolvedCarry } : {}) };
         try {
           const decision = await this.confirmProposal(actor, batchId, outcome.proposal.id, { confirmedValue: outcome.proposal.valueCheck?.value });

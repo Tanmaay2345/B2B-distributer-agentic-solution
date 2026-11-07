@@ -39,7 +39,7 @@ describe("sidebar", () => {
     expect(current.map((a) => a.textContent)).toEqual([active]);
   });
 
-  it("lists Retailers, Upload Doc, Documents, Order, Voice Assistant — in that order, nothing else", async () => {
+  it("lists Retailers, Upload Doc, Voice Assistant, Documents, Order — in that order, nothing else", async () => {
     pathname = "/";
     const { Sidebar } = await import("./sidebar");
     render(<Sidebar />);
@@ -48,9 +48,9 @@ describe("sidebar", () => {
       ["Distributer Workspace", "/"],
       ["Retailers", RETAILERS_HREF],
       ["Upload Doc", UPLOAD_HREF],
+      ["Voice Assistant", "/assistant"],
       ["Documents", DOCUMENTS_HREF],
       ["Order", "/orders"],
-      ["Voice Assistant", "/assistant"],
     ]);
   });
 });

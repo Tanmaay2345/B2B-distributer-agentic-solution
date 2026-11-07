@@ -29,7 +29,8 @@ async function fromDevices(): Promise<KnownMicPermission> {
   return devices?.some((d) => d.kind === "audioinput" && d.label) ? "granted" : "prompt";
 }
 
-const queryPermission = () => navigator.permissions.query({ name: "microphone" as PermissionName });
+// Async, so a browser with no Permissions API answers with a rejection both callers handle, not an error while rendering.
+const queryPermission = async () => navigator.permissions.query({ name: "microphone" as PermissionName });
 
 export const browserMicrophone: MicrophoneAccess = {
   async current() {

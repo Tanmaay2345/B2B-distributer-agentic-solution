@@ -106,6 +106,9 @@ export function ProposalCard({
   const check = proposal.valueCheck;
   // A possibly misheard number is not pre-filled: the employee types it (D-033).
   const [value, setValue] = useState(check && !check.mustRetype ? check.value : "");
+  // Voice-first: a number already filled in is decided by Confirm or Decline. Keys here would add to it: a filled-in 12 and
+  // two presses saved 1255 in a live test (D-098). The pad is only for a number that has to be entered from nothing.
+  const showValue = Boolean(check) && !(numberPad && check && !check.mustRetype);
   return (
     <div className="proposal" role="region" aria-label={label}>
       {showTranscript && proposal.transcript && (
@@ -135,7 +138,7 @@ export function ProposalCard({
           {proposal.reasons.map((r) => <li key={r}>{r}</li>)}
         </ul>
       )}
-      {check && (
+      {check && showValue && (
         <p className="value-check">
           <label htmlFor={`value-${proposal.id}`}>
             {valueCheckLabel(check, lang)}
