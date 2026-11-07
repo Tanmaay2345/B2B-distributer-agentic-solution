@@ -263,6 +263,13 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .dialog h2 { margin: 0 0 8px; font-size: 18px; }
 .dialog-question { font-size: 16px; margin: 0 0 8px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+/* The quantity question (D-095): a step in the conversation, so nothing in it is drawn as a warning. */
+.quantity-field { display: flex; flex-direction: column; gap: 4px; margin: 12px 0 0; }
+.quantity-field label { font-weight: 500; }
+.quantity-field input { box-sizing: border-box; width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--border-strong); border-radius: 8px; font: inherit; font-size: 20px; }
+.quantity-field input[aria-invalid="true"] { border-color: var(--danger); }
+.quantity-error { margin: 0; color: var(--danger); font-size: 14px; }
+.quantity-heard { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .btn.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
 .btn.danger-solid:hover:not(:disabled) { background: #8f1c13; }
 
@@ -537,7 +544,7 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .vf-card[hidden] { display: none; }
 .vf-card .vf-title { text-align: left; }
 /* Where the button was, while the agent works (D-094): it says what is happening without competing with the tables. */
-.vf-status { margin: 0; padding: 8px 16px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1); animation: vf-pill-text 220ms ease-out; }
+.vf-status:not(.visually-hidden) { margin: 0; padding: 8px 16px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1); animation: vf-pill-text 220ms ease-out; }
 .vf-card .vf-controls:empty { display: none; }
 @media (max-width: 900px) {
   .vf-dock { left: 16px; right: 16px; flex-direction: column-reverse; }

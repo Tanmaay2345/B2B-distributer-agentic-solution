@@ -6,7 +6,8 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
  * In-page confirmation for changes that remove or move order data (replaces the
  * browser's native confirm, which is not styleable, not testable and showed past-tense
  * wording). Accessible: role="alertdialog", labelled, focus starts on Cancel (the safe
- * choice), Escape cancels, Tab stays inside the dialog, focus returns afterwards.
+ * choice), Escape cancels, Tab stays inside the dialog, focus returns afterwards. A question that is not a warning
+ * (`title`, `confirmClass`, `focusField`) uses the same dialog: see QuantityDialog.
  */
 export function ConfirmDialog({
   question,
@@ -15,6 +16,10 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   busy,
   confirmDisabled = false,
+  title = "Confirm change",
+  confirmClass = "danger-solid",
+  focusField = false,
+  footnote,
   onConfirm,
   onCancel,
   children,
@@ -27,6 +32,12 @@ export function ConfirmDialog({
   busy: boolean;
   /** Keeps the confirm button disabled (e.g. until a required value is entered). */
   confirmDisabled?: boolean;
+  title?: string;
+  confirmClass?: string;
+  /** Starts on the dialog's own field rather than on Cancel: for a question that is answered by typing. */
+  focusField?: boolean;
+  /** Replaces the closing line; `null` leaves it out. */
+  footnote?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
   /** Extra content between the question and the buttons (e.g. a value the employee must check). */
@@ -40,8 +51,10 @@ export function ConfirmDialog({
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    cancelRef.current?.focus();
+    (focusField ? boxRef.current?.querySelector("input") : null)?.focus();
+    if (!focusField) cancelRef.current?.focus();
     return () => previous?.focus?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, as the dialog opens
   }, []);
 
   function onKeyDown(e: React.KeyboardEvent) {
@@ -60,8 +73,8 @@ export function ConfirmDialog({
 
   return (
     <div className="dialog-backdrop">
-      <div ref={boxRef} className="dialog" role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descId} onKeyDown={onKeyDown}>
-        <h2 id={titleId}>Confirm change</h2>
+      <div ref={boxRef} className="dialog" role={focusField ? "dialog" : "alertdialog"} aria-modal="true" aria-labelledby={titleId} aria-describedby={descId} onKeyDown={onKeyDown}>
+        <h2 id={titleId}>{title}</h2>
         <p id={descId} className="dialog-question">{question}</p>
         {details.length > 0 && (
           <ul className="small muted">
@@ -71,12 +84,12 @@ export function ConfirmDialog({
           </ul>
         )}
         {children}
-        <p className="small muted">Nothing changes unless you choose “{confirmLabel}”.</p>
+        {footnote === undefined ? <p className="small muted">Nothing changes unless you choose “{confirmLabel}”.</p> : footnote}
         <div className="dialog-actions">
           <button ref={cancelRef} className="btn" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </button>
-          <button ref={confirmRef} className="btn danger-solid" onClick={onConfirm} disabled={busy || confirmDisabled}>
+          <button ref={confirmRef} className={`btn ${confirmClass}`} onClick={onConfirm} disabled={busy || confirmDisabled}>
             {busy ? "Working…" : confirmLabel}
           </button>
         </div>

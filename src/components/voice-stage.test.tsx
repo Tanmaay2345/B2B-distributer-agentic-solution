@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ReviewState } from "@/domain/types";
 import { IDLE_SCENE, type VoiceScene } from "./voice-scene";
@@ -40,9 +40,15 @@ describe("the tables as the agent's stage", () => {
 
   it("a confirmed change: says so, and only the changed cell is marked", () => {
     const c = show({ stage: "done", task: "update", rowId: "r1", cells: [{ id: "f-r1-quantity", transition: { before: "2", after: "4" } }] });
-    expect(screen.getByText("Its Done")).toBeTruthy();
     expect(states(c)).toEqual([null, null]);
     expect([...c.querySelectorAll("[data-agent-cell]")].map((e) => e.id)).toEqual(["f-r1-quantity"]);
+  });
+
+  it("finishing has no words: the changed cell and the spoken reply say it (D-095)", () => {
+    const c = show({ stage: "done", task: "update", rowId: "r1", cells: [{ id: "f-r1-quantity", transition: { before: "2", after: "4" } }] });
+    expect(c.querySelector(".agent-done")).toBeNull();
+    expect(c.textContent).not.toMatch(/it'?s done/i);
+    expect(c.querySelector('[data-agent-cell="saved"]')).toBeTruthy();
   });
 
   it("a change applied straight from the blurred tables sharpens them", () => {

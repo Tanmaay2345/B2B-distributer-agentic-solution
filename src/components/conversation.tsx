@@ -10,6 +10,7 @@ import type { Reply as ServerReply } from "@/server/voice/replies";
 import type { Carry } from "@/server/voice/understand";
 import { newRequestId, type ApiError } from "./api";
 import { ProposalCard } from "./assistant";
+import { QuantityDialog } from "./quantity-dialog";
 import {
   CONFIRM_FIRST,
   BROWSER_VOICE_LANG,
@@ -207,7 +208,12 @@ export function ConversationPanel({
   /** The last change applied by voice, for the Undo button. */
   const [lastApplied, setLastApplied] = useState<Proposal | null>(null);
   /** A question about one part of a command (D-079), with the numbers to choose from when the number is in doubt. */
-  const [asked, setAsked] = useState<{ options?: string[]; carry: Carry } | null>(null);
+  const [asked, setAsked] = useState<{ options?: string[]; carry: Carry; enterQuantity?: boolean; quantityFor?: string } | null>(null);
+  /** The server's refusal of a typed quantity, shown in the dialog that is reopened for it (D-095). */
+  const [quantityError, setQuantityError] = useState<string | null>(null);
+  const quantityOpen = phase === "asking" && Boolean(asked?.enterQuantity) && Boolean(command);
+  const quantityOpenRef = useRef(quantityOpen);
+  quantityOpenRef.current = quantityOpen;
   /** What the conversation is about (the server's names), sent with the next command so it can leave parts out. */
   const carry = useRef<Carry | undefined>(undefined);
   const doneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -369,8 +375,8 @@ export function ConversationPanel({
         return;
       }
       case "ask": {
-        setAsked({ options: o.options, carry: o.carry });
-        tell({ text: server?.text ?? askText(o.missing, o.message, o.carry, o.options, lang), tone: "warn", language });
+        setAsked({ options: o.options, carry: o.carry, enterQuantity: o.enterQuantity, quantityFor: o.quantityFor });
+        tell({ text: server?.text ?? askText(o.missing, o.message, o.carry, o.options, lang), spoken: server?.spoken, tone: "warn", language });
         setPhase("asking");
         return;
       }
@@ -459,7 +465,7 @@ export function ConversationPanel({
   /** Set before the first await: the microphone takes a moment to open, and a second click must not open another. */
   const opening = useRef(false);
   async function startListening() {
-    if (recorder.current || opening.current) return;
+    if (recorder.current || opening.current || quantityOpenRef.current) return;
     opening.current = true;
     stopSpeaking(); // the employee may speak over a reply
     if (doneTimer.current) clearTimeout(doneTimer.current);
@@ -753,7 +759,7 @@ export function ConversationPanel({
   }
 
   /** A command without a recording: a number chosen on screen, or "undo" (D-079). */
-  async function sendCommand(text: string, extra?: { carry?: Carry; chosenValue?: string }) {
+  async function sendCommand(text: string, extra?: { carry?: Carry; chosenValue?: string }, refused?: (e: ApiError) => boolean) {
     if (!command) return;
     stopSpeaking();
     setAsked(null);
@@ -764,8 +770,37 @@ export function ConversationPanel({
     try {
       respond(await command(text, extra || language ? { ...extra, ...language } : undefined));
     } catch (e) {
-      failed(e, () => void sendCommand(text, extra));
+      if (refused?.(e as ApiError)) return;
+      failed(e, () => void sendCommand(text, extra, refused));
     }
+  }
+
+  /**
+   * A typed quantity is the answer to the server's question: the same request as a number chosen on screen, so it is
+   * validated, audited and saved as any other change. If the server refuses the number, the question is asked again.
+   */
+  function confirmQuantity(value: string) {
+    const question = asked;
+    if (!question) return;
+    setQuantityError(null);
+    void sendCommand(value, { carry: question.carry, chosenValue: value }, (e) => {
+      if (e.code !== "VALIDATION_FAILED") return false;
+      setAsked(question);
+      setQuantityError(e.message);
+      setPhase("asking");
+      return true;
+    });
+  }
+
+  /** Going back drops the whole question: nothing was changed, and the next command starts afresh. */
+  function cancelQuantity() {
+    stopSpeaking();
+    carry.current = undefined;
+    setAsked(null);
+    setQuantityError(null);
+    setReply(null);
+    setHeard(null);
+    setPhase("ready");
   }
 
   async function choose(clarificationId: string, candidateId: string) {
@@ -841,7 +876,8 @@ export function ConversationPanel({
   // Once the command has been sent the agent is the focus (D-094): the button goes, the status takes its place, and the
   // card steps aside while the work runs. It stays hidden through the spoken reply, then the screen is ready again.
   const agentWorking = phase === "transcribing" || phase === "thinking" || phase === "applying";
-  const buttonAway = voiceEnabled && (agentWorking || phase === "done");
+  // The quantity dialog (D-095) has the screen to itself: no button, no card, and no recording can start behind it.
+  const buttonAway = voiceEnabled && (agentWorking || phase === "done" || quantityOpen);
   const pill = useRef<HTMLButtonElement>(null);
   const wasAway = useRef(false);
   useEffect(() => {
@@ -879,8 +915,9 @@ export function ConversationPanel({
       {!hasCard && <p className="visually-hidden vf-title" role="status" aria-live="polite">{title}</p>}
 
       <div className={`vf-dock${centred ? " centred" : ""}`}>
-        {buttonAway ? (
-          <p className="agent-status vf-status" role="status" aria-live="polite">{label}</p>
+        {quantityOpen ? null : buttonAway ? (
+          // Once saved, the table and the spoken reply say so (D-095): this stays for screen readers only.
+          <p className={`${phase === "done" ? "visually-hidden " : ""}agent-status vf-status`} role="status" aria-live="polite">{label}</p>
         ) : (
           <ListeningButton
             ref={pill}
@@ -894,7 +931,7 @@ export function ConversationPanel({
           />
         )}
         {hasCard && (
-        <div className="vf-card" hidden={agentWorking}>
+        <div className="vf-card" hidden={agentWorking || quantityOpen}>
           <p className="vf-title" role="status" aria-live="polite">
             {title}
             {listening && <span className="vf-time"> {seconds}s / {MAX_RECORDING_MS / 1000}s</span>}
@@ -1004,7 +1041,7 @@ export function ConversationPanel({
               <p className="small muted">{say_.chooseHint}</p>
             </div>
           )}
-          {phase === "asking" && asked?.options && asked.options.length > 0 && (
+          {phase === "asking" && !quantityOpen && asked?.options && asked.options.length > 0 && (
             <div className="vf-confirm">
               <div className="actions vf-numbers" role="group" aria-label="Choose the number">
                 {asked.options.map((v) => (
@@ -1020,6 +1057,16 @@ export function ConversationPanel({
         </div>
         )}
       </div>
+      {quantityOpen && asked && (
+        <QuantityDialog
+          words={say_.quantity}
+          about={asked.quantityFor ?? [asked.carry.product, asked.carry.retailer].filter(Boolean).join(" · ")}
+          heard={asked.options}
+          error={quantityError}
+          onConfirm={confirmQuantity}
+          onCancel={cancelQuantity}
+        />
+      )}
     </section>
   );
 }

@@ -1,10 +1,24 @@
 import { z } from "zod";
-import { emptyField, numberField, snapshot, textField, unitField, withOriginal } from "./fields";
+import { emptyField, numberField, parsePlainNumber, snapshot, textField, unitField, withOriginal } from "./fields";
 import { PRESENCE_STATES, type EditLogEntry, type Field, type FieldSnapshot, type GroupFieldKey, type Presence, type ProductRow, type ReviewState, type RowFieldKey } from "./types";
 
 /** Hard limits for every change path (manual, voice, actions, restore) — P-016. */
 export const MAX_QUANTITY = 100_000;
 export const MAX_RATE = 10_000_000;
+
+/**
+ * A quantity typed by the employee, checked before it is sent (D-095). The server applies the same limits again when the
+ * change is validated, so this only spares a request and says what is wrong; it allows nothing the server would refuse.
+ */
+export type QuantityEntry = { ok: true; value: string } | { ok: false; reason: "empty" | "invalid" | "zero" | "too_large" };
+export function checkQuantityEntry(text: string): QuantityEntry {
+  if (text.trim() === "") return { ok: false, reason: "empty" };
+  const n = parsePlainNumber(text);
+  if (n === null || !Number.isFinite(n)) return { ok: false, reason: "invalid" };
+  if (n <= 0) return { ok: false, reason: "zero" };
+  if (n > MAX_QUANTITY) return { ok: false, reason: "too_large" };
+  return { ok: true, value: String(n) };
+}
 
 /**
  * Corrections the accountant (and, later, a voice/chat agent) can make during

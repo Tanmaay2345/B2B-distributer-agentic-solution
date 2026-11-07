@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { planAction, type DataAction, type Proposal } from "@/domain/actions";
 import { numberField, textField, unitField } from "@/domain/fields";
@@ -69,7 +69,7 @@ describe("the animation is on the exact field the server named", () => {
       expect(done.querySelector("[data-agent-cell]")!.getAttribute("data-agent-cell")).toBe("saved");
       expect(done.querySelector("[data-agent-cell] .agent-next")!.textContent).toBe(after);
       expect(done.querySelectorAll("tr[data-agent]")).toHaveLength(0);
-      expect(screen.getByText("Its Done")).toBeTruthy();
+      expect(done.querySelector(".agent-done")).toBeNull();
     });
   }
 

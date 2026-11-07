@@ -137,6 +137,10 @@ export function completionSpoken(l: L, f: ChangeFacts): string {
   return COMPLETE[l];
 }
 
+/** Said aloud as the quantity dialog opens (D-095): the question is on screen, and nothing about it sounds like an error. */
+const NO_QUANTITY: Record<L, string> = { en: "I didn't catch the quantity.", hi: "Quantity साफ़ सुनाई नहीं दी।", hinglish: "Quantity sunai nahi di, bhaiya.", pa: "Quantity ਸਾਫ਼ ਸੁਣਾਈ ਨਹੀਂ ਦਿੱਤੀ।", "pa-en": "Quantity saaf sunai nahi ditti." };
+export const noQuantitySpoken = (l: L) => NO_QUANTITY[l];
+
 /** Said aloud when a change is ready but not made: it never sounds finished (D-094). The card shows the full question. */
 const READY: Record<L, string> = { en: "It's ready. Please confirm.", hi: "तैयार है, confirm कर दीजिए।", hinglish: "Taiyaar hai, bhaiya. Confirm kar dijiye.", pa: "ਤਿਆਰ ਹੈ ਜੀ, confirm ਕਰ ਦਿਓ।", "pa-en": "Tayyar hai ji, confirm kar deo." };
 export const readySpoken = (l: L) => READY[l];

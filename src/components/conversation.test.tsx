@@ -1105,7 +1105,7 @@ describe("the tables follow the real state (D-090)", () => {
     setup({ onScene, initialLang: "english", interpret: vi.fn(() => new Promise<Outcome>((r) => (answer = r))) });
     await speakCommand();
     await waitFor(() => expect(title()).toBe("Working out what you asked…"));
-    expect(stages(onScene)).toEqual(["idle", "listening", "hearing", "understanding"]);
+    await waitFor(() => expect(stages(onScene)).toEqual(["idle", "listening", "hearing", "understanding"])); // the tables follow one tick later
     await act(async () => answer({ status: "applied", proposal: { ...colgate30(), status: "applied" } as Proposal, view: {} as never, transcript: "x" }));
     await waitFor(() => expect(stages(onScene).at(-1)).toBe("done:update"));
     expect(stages(onScene)).not.toContain("applying:update");
@@ -1547,5 +1547,146 @@ describe("the agent is the focus once a command is sent (D-094)", () => {
     await act(async () => finish());
     await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Listening"));
     expect((onScene.mock.lastCall![0] as VoiceScene).stage).toBe("idle");
+  });
+});
+
+describe("a quantity that was not read with confidence (D-095)", () => {
+  const carry = { action: "update" as const, retailer: "Raju General Store", product: "Colgate 100g", field: "quantity" as const };
+  const asked = (extra: object = {}): Outcome => ({ status: "ask", missing: "which_number", message: "Did you mean 30 or 13?", options: ["30", "13"], carry: { ...carry, product: "colgate", retailer: "raju general store" }, quantityFor: "Colgate 100g · Raju General Store", transcript: "x", enterQuantity: true, reply: { text: "I heard 30 — did you mean 30 or 13?", spoken: "I didn't catch the quantity.", language: "en", speech: { language: "en-IN", voice: "Kaveri" } }, ...extra }) as Outcome;
+  const saved = (): Outcome => ({ status: "applied", proposal: { ...colgate30({ valueCheck: null } as Partial<Proposal>), status: "applied" } as Proposal, view: {} as never, transcript: "x", reply: { text: "Ho gaya! Colgate 100g ki quantity 32 kar di hai.", spoken: "Ho gaya, bhaiya.", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } }) as Outcome;
+  const dialog = () => screen.queryByRole("dialog");
+  const input = () => screen.getByLabelText("Quantity") as HTMLInputElement;
+  const words = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(([w]) => w as string);
+  const type = (v: string) => fireEvent.change(input(), { target: { value: v } });
+  const confirm = () => fireEvent.click(screen.getByRole("button", { name: "Confirm quantity" }));
+  const open = async (o: Partial<Parameters<typeof ConversationPanel>[0]> = {}) => {
+    const p = setup({ interpret: vi.fn(async () => asked()), command: vi.fn(async () => saved()), speak: vi.fn(async () => null), ...o });
+    await speakCommand();
+    await screen.findByRole("dialog");
+    return p;
+  };
+
+  it("opens the dialog as the server asks, in the designed words, with nothing filled in or sent", async () => {
+    const p = await open();
+    expect(screen.getByRole("heading", { name: "I didn't catch the quantity" })).toBeTruthy();
+    expect(screen.getByText("Please enter the quantity you want to update.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Go back" })).toBeTruthy();
+    expect(screen.getByText("Colgate 100g · Raju General Store")).toBeTruthy();
+    expect(input().value).toBe("");
+    expect(document.activeElement).toBe(input());
+    expect(p.command).not.toHaveBeenCalled();
+    await waitFor(() => expect(words(p.speak as never)).toEqual(["I didn't catch the quantity."]));
+  });
+
+  it("the button goes, the card steps aside, and no recording can start while it is open", async () => {
+    const p = await open();
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(document.querySelector(".vf-status")).toBeNull();
+    expect((document.querySelector(".vf-card") as HTMLElement).hidden).toBe(true);
+    expect(document.querySelector(".vf-numbers")).toBeNull();
+    expect(p.startRecording).toHaveBeenCalledTimes(1); // only the command itself
+  });
+
+  it("only with the server's say-so: an ordinary question stays a question", async () => {
+    setup({ interpret: vi.fn(async () => asked({ enterQuantity: undefined })), command: vi.fn(async () => saved()) });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-numbers")).toBeTruthy());
+    expect(dialog()).toBeNull();
+    expect(document.querySelector(".vf-pill")).toBeTruthy();
+  });
+
+  it.each([
+    ["", "Enter the quantity."],
+    ["   ", "Enter the quantity."],
+    ["abc", "Enter a number, for example 32."],
+    ["-5", "Enter a number, for example 32."],
+    ["1e3", "Enter a number, for example 32."],
+    ["0", "The quantity must be more than zero."],
+    ["0.0", "The quantity must be more than zero."],
+    ["100001", "The quantity can be at most 100000."],
+  ])("refuses %j and sends nothing", async (value, message) => {
+    const p = await open();
+    type(value);
+    confirm();
+    expect(screen.getByRole("alert").textContent).toBe(message);
+    expect(input().getAttribute("aria-invalid")).toBe("true");
+    expect(dialog()).toBeTruthy();
+    expect(p.command).not.toHaveBeenCalled();
+  });
+
+  it("the message clears as soon as the number is corrected", async () => {
+    await open();
+    confirm();
+    expect(screen.getByRole("alert")).toBeTruthy();
+    type("3");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a number that was heard only fills the field: nothing is sent until it is confirmed", async () => {
+    const p = await open();
+    fireEvent.click(screen.getByRole("button", { name: "13" }));
+    expect(input().value).toBe("13");
+    expect(p.command).not.toHaveBeenCalled();
+  });
+
+  it("going back closes it, changes nothing, restores the button and forgets the question", async () => {
+    const p = await open();
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Listening"));
+    expect(dialog()).toBeNull();
+    expect(p.command).not.toHaveBeenCalled();
+    fireEvent.click(document.querySelector(".vf-pill")!);
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+  });
+
+  it("Escape is the same as going back", async () => {
+    await open();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(document.querySelector(".vf-pill")).toBeTruthy();
+  });
+
+  it("the typed number answers the server's question for the same line, and success is said once it is saved", async () => {
+    let save!: (o: Outcome) => void;
+    const p = await open({ command: vi.fn(() => new Promise<Outcome>((r) => (save = r))) });
+    (p.speak as ReturnType<typeof vi.fn>).mockClear();
+    type("1,200");
+    fireEvent.keyDown(input(), { key: "Enter" });
+    await waitFor(() => expect(p.command).toHaveBeenCalledWith("1200", { carry: { ...carry, product: "colgate", retailer: "raju general store" }, chosenValue: "1200", lastLanguage: "en" }));
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(document.querySelector(".vf-pill")).toBeNull(); // the agent is at work
+    expect(words(p.speak as never).join(" ")).not.toMatch(/ho gaya/i);
+    await act(async () => save(saved()));
+    await waitFor(() => expect(words(p.speak as never)).toEqual(["Ho gaya, bhaiya."]));
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(document.querySelector(".agent-done")).toBeNull();
+  });
+
+  it("a failed save never says success, and can be tried again", async () => {
+    const p = await open({ command: vi.fn(async () => Promise.reject(Object.assign(new Error("No connection"), { code: "NETWORK" }))) });
+    type("32");
+    confirm();
+    await waitFor(() => expect(document.querySelector(".vf-pill-text")?.textContent).toBe("Couldn't complete that action"));
+    expect(words(p.speak as never).join(" ")).not.toMatch(/ho gaya/i);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(dialog()).toBeNull();
+  });
+
+  it("if the server refuses the number, the question comes back with its reason", async () => {
+    const p = await open({ command: vi.fn(async () => Promise.reject(Object.assign(new Error("Quantity must be greater than zero."), { code: "VALIDATION_FAILED" }))) });
+    type("32");
+    confirm();
+    await screen.findByRole("dialog");
+    expect(screen.getByRole("alert").textContent).toBe("Quantity must be greater than zero.");
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(words(p.speak as never).join(" ")).not.toMatch(/ho gaya/i);
+  });
+
+  it("follows the language of the conversation", async () => {
+    const hinglish = { reply: { text: "Maine 30 suna — 30 ya 13?", spoken: "Quantity sunai nahi di, bhaiya.", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } };
+    setup({ initialLang: undefined, interpret: vi.fn(async () => asked(hinglish)), command: vi.fn(async () => saved()) });
+    await speakCommand("Rokiye aur bhejiye");
+    expect(await screen.findByRole("heading", { name: "Quantity samajh nahi aayi" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Quantity confirm kijiye" })).toBeTruthy();
   });
 });

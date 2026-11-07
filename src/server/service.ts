@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { ActionSchema, describeAction, planAction, withChosenTarget, type Action, type Clarification, type DataAction, type Proposal, type Transcription } from "@/domain/actions";
+import { ActionSchema, describeAction, planAction, resolveLine, resolveRetailer, withChosenTarget, type Action, type Clarification, type DataAction, type Proposal, type Transcription } from "@/domain/actions";
 import {
   BatchError,
   applyEdit,
@@ -23,7 +23,7 @@ import { NOT_SAVED } from "./voice/codemix";
 import { doubtQuestion, mergeAlternatives, soundAlikeNumbers } from "./voice/number-doubt";
 import type { Carry, Missing } from "./voice/understand";
 import { detectLanguage, type LanguageContext, type ReplyLanguage } from "./voice/language";
-import { answerText, appliedText, approvalText, askText, clarifyText, completionSpoken, confirmText, declinedText, factsOf, navigateText, refusalText, readySpoken, reply as replyIn, workingText, type Reply } from "./voice/replies";
+import { answerText, appliedText, approvalText, askText, clarifyText, completionSpoken, confirmText, declinedText, factsOf, navigateText, noQuantitySpoken, refusalText, readySpoken, reply as replyIn, workingText, type Reply } from "./voice/replies";
 import type { ProposedAction } from "@/domain/orders";
 import { retailerKey, summariseRetailers, unplacedGroupIds, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
@@ -232,7 +232,18 @@ type ActionOutcomeBase =
    * One part of a change is missing or unclear (D-079): the question is about exactly that part. `options` are the
    * numbers to choose from when the number itself is in doubt; `carry` is sent back with the answer.
    */
-  | { status: "ask"; missing: Missing; message: string; options?: string[]; carry: Carry; transcript: string | null }
+  | {
+      status: "ask";
+      missing: Missing;
+      message: string;
+      options?: string[];
+      carry: Carry;
+      transcript: string | null;
+      /** The quantity of one known line could not be read with confidence: the screen asks for it to be typed (D-095). */
+      enterQuantity?: boolean;
+      /** The line that question is about, as stored, when the words heard name exactly one. */
+      quantityFor?: string;
+    }
   | {
       status: "clarification_required";
       slot: "retailer" | "product" | "to_retailer";
@@ -468,6 +479,27 @@ function carryFromProposal(proposal: Proposal, review: NonNullable<Batch["review
 }
 
 /** A number picked on screen, completing the previous command (D-079). */
+/**
+ * Whether a question can be answered by typing a quantity (D-095): it is about the quantity, and `fromChosenValue` can
+ * complete it. A new line with no unit yet cannot, and would otherwise be read as an update; a rate keeps its choices.
+ */
+function asksForQuantity(missing: Missing, carry: Carry): boolean {
+  if (missing !== "which_number" && missing !== "value") return false;
+  if ((carry.field ?? "quantity") !== "quantity" || !carry.product) return false;
+  return carry.action !== "add" || Boolean(carry.retailer && carry.unit);
+}
+
+/** "Colgate 100g · Raju General Store", through the same matching a change uses: what is shown is the line it would reach. */
+function storedLine(review: ReviewState, carry: Carry): string | null {
+  const retailer = carry.retailer ? resolveRetailer(review, carry.retailer) : null;
+  if (retailer && retailer.kind !== "resolved") return null;
+  const line = carry.product ? resolveLine(review, carry.product, retailer?.id ?? null) : null;
+  if (!line || line.kind !== "resolved") return null;
+  const groupId = review.rows.find((r) => r.id === line.id)?.groupId;
+  const store = review.groups.find((g) => g.id === groupId)?.retailerName.value;
+  return store ? `${line.label} · ${store}` : line.label;
+}
+
 function fromChosenValue(value: string, carry: Carry): Interpretation {
   if (carry.action === "add" && carry.retailer && carry.product && carry.unit) {
     return { kind: "action", action: { action: "add_order_line", retailer: carry.retailer, product_name: carry.product, quantity: value, unit: carry.unit }, certain: true, carry };
@@ -1672,6 +1704,10 @@ export class BatchService {
         break;
       case "ask":
         text = askText(l, { missing: outcome.missing, product: outcome.carry.product, retailer: outcome.carry.retailer, field: outcome.carry.field, value: outcome.carry.value, options: outcome.options, soundAlike: /^Did you mean/.test(outcome.message) });
+        if (asksForQuantity(outcome.missing, outcome.carry)) {
+          const quantityFor = review ? storedLine(review, outcome.carry) : null;
+          return { ...outcome, enterQuantity: true, ...(quantityFor ? { quantityFor } : {}), language: ctx, reply: replyIn(ctx, text, undefined, noQuantitySpoken(l)) };
+        }
         break;
       case "clarification_required":
         text = clarifyText(l, { query: outcome.query, slot: outcome.slot, reason: outcome.reason, choose: Boolean(outcome.clarificationId && outcome.candidates.length) });

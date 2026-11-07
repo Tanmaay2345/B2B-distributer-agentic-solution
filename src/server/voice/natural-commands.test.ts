@@ -282,6 +282,45 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
     expect(await qty(a, id, "Colgate 100g")).toBe(13);
   });
 
+  it("a doubtful quantity asks to be typed, changes nothing, and the typed number changes only that line (D-095)", async () => {
+    const { a, id } = await setup();
+    const before = (await a.view(id)).batch.review!.rows.map((r) => [r.id, r.quantity.value, r.rate.value, r.unit.value]);
+    const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    expect(o).toMatchObject({ status: "ask", enterQuantity: true, quantityFor: "Colgate 100g · Raju General Store" });
+    expect(o.reply?.spoken).toBe("Quantity sunai nahi di, bhaiya.");
+    expect(o.reply?.spoken).not.toMatch(/ho gaya/i);
+    expect((await a.view(id)).batch.review!.rows.map((r) => [r.id, r.quantity.value, r.rate.value, r.unit.value])).toEqual(before);
+
+    const typed = await a.interpretCommand(id, { text: "27", directApply: true, context: { carry: o.carry, chosenValue: "27", lastLanguage: "hinglish", tapped: true } });
+    expect(typed.status).toBe("applied");
+    expect(typed.reply?.spoken).toBe("Ho gaya, bhaiya.");
+    const after = (await a.view(id)).batch.review!.rows.map((r) => [r.id, r.quantity.value, r.rate.value, r.unit.value]);
+    const changed = after.filter((row, i) => JSON.stringify(row) !== JSON.stringify(before[i]));
+    expect(changed).toHaveLength(1);
+    expect(changed[0][1]).toBe(27);
+    expect(await qty(a, id, "Colgate 100g")).toBe(27);
+  });
+
+  it("a typed quantity meets the same rules as any other, and leaves an audit trail (D-095)", async () => {
+    const { a, id } = await setup();
+    const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    for (const value of ["0", "100001"]) await expect(a.interpretCommand(id, { text: value, directApply: true, context: { carry: o.carry, chosenValue: value } })).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+    expect(await qty(a, id, "Colgate 100g")).toBe(24);
+    await a.interpretCommand(id, { text: "27", directApply: true, context: { carry: o.carry, chosenValue: "27" } });
+    const audit = await a.audit(id);
+    expect(audit.some((e) => e.action === "set_row_field" && (e.after as { value?: string } | null)?.value === "27")).toBe(true);
+  });
+
+  it("only a quantity it can complete is typed: a rate and a new line with no unit stay questions (D-095)", async () => {
+    const { a, id } = await setup();
+    const rate = (await speak(a, id, "Raju General Store mein Colgate ka rate kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    expect(rate).toMatchObject({ status: "ask", missing: "value" });
+    expect(rate.enterQuantity).toBeUndefined();
+    const added = (await speak(a, id, "Raju General Store mein Vim Bar add kar do")) as Extract<ActionOutcome, { status: "ask" }>;
+    expect(added.status).toBe("ask");
+    expect(added.enterQuantity).toBeUndefined();
+  });
+
   it("saying the number again (a clear Hindi word) completes the same command", async () => {
     const { a, id } = await setup();
     const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;

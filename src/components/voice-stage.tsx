@@ -6,18 +6,18 @@ import { AgentCells, ReviewEditor, fieldAnchor } from "./review";
 import { agentCellsFor, agentRowsFor, type VoiceScene } from "./voice-scene";
 
 const CURSOR_WIDTH = 42;
-const DONE_WIDTH = 110;
 const rowElement = (root: HTMLElement, id: string) => [...root.querySelectorAll<HTMLElement>("tr[data-row-id]")].find((r) => r.dataset.rowId === id) ?? null;
 const inside = (root: HTMLElement, el: HTMLElement | null) => (el && root.contains(el) ? el : null);
 
 /**
  * The retailer tables as the agent's stage (Figma 950:1747). The tables stay the existing `ReviewEditor`: this says which
  * cells are changing (D-093), which lines are, and places the indicator on the exact cell the task is about. A cell on a
- * phone can be scrolled out of its table, where the indicator is hidden rather than pointing at something else.
+ * phone can be scrolled out of its table, where the indicator is hidden rather than pointing at something else. There
+ * are no words for finishing (D-095): the cell's reveal and the spoken reply say it.
  */
 export function VoiceStage({ scene, review, ...editor }: { scene: VoiceScene } & ComponentProps<typeof ReviewEditor>) {
   const root = useRef<HTMLDivElement>(null);
-  const [at, setAt] = useState<{ left: number; top: number; x: number; y: number; toX: number; toY: number } | null>(null);
+  const [at, setAt] = useState<{ x: number; y: number; toX: number; toY: number } | null>(null);
   const { stage, task, rowId, cells, toGroupId } = scene;
   const working = stage === "hearing" || stage === "understanding";
   const finished = stage === "done";
@@ -28,8 +28,7 @@ export function VoiceStage({ scene, review, ...editor }: { scene: VoiceScene } &
     if (!el) return;
     const measure = () => {
       const target = inside(el, targetId ? document.getElementById(targetId) : null) ?? (rowId ? rowElement(el, rowId)?.querySelector("td") ?? null : null);
-      // A removed line is gone once saved: "Its Done" stays where the line was.
-      if (!target) return setAt((was) => (finished ? was : null));
+      if (!target) return setAt(null);
       const a = el.getBoundingClientRect();
       const b = target.getBoundingClientRect();
       const scroller = target.closest(".table-scroll")?.getBoundingClientRect();
@@ -39,7 +38,7 @@ export function VoiceStage({ scene, review, ...editor }: { scene: VoiceScene } &
       const x = room ? b.right - a.left + 4 : a.width - CURSOR_WIDTH;
       const y = room ? b.top - a.top : b.bottom - a.top;
       const to = toGroupId ? inside(el, document.getElementById(fieldAnchor(toGroupId, "retailerName")))?.getBoundingClientRect() : null;
-      setAt({ left: Math.max(0, Math.min(b.left - a.left, a.width - DONE_WIDTH)), top: b.top - a.top, x, y, toX: to ? to.right - a.left + 4 : x, toY: to ? to.top - a.top : y });
+      setAt({ x, y, toX: to ? to.right - a.left + 4 : x, toY: to ? to.top - a.top : y });
     };
     measure();
     if (targetId === null && rowId === null) return;
@@ -49,7 +48,7 @@ export function VoiceStage({ scene, review, ...editor }: { scene: VoiceScene } &
       el.removeEventListener("scroll", measure, true);
       window.removeEventListener("resize", measure);
     };
-  }, [targetId, rowId, toGroupId, stage, finished, review]);
+  }, [targetId, rowId, toGroupId, stage, review]);
 
   // A saved move leaves the line under another retailer, which may be elsewhere on the page: its heading, then the line below it.
   const joined = task === "move" ? cells.findLast((c) => !c.leaving)?.id : null;
@@ -67,7 +66,6 @@ export function VoiceStage({ scene, review, ...editor }: { scene: VoiceScene } &
       </AgentCells.Provider>
       {working && <AgentCursor />}
       {onTarget && cursor && <AgentCursor style={cursor} />}
-      {finished && <p className="agent-done" style={at ? { top: Math.max(0, at.top - 30), left: at.left } : undefined}>Its Done</p>}
     </div>
   );
 }
