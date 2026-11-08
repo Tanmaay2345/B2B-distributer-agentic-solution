@@ -313,7 +313,7 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
     const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
     const tapped = await a.interpretCommand(id, { text: "13", requestId: "tap-00001", directApply: true, context: { carry: o.carry, chosenValue: "13", lastLanguage: "hinglish", tapped: true } });
     expect(tapped.status).toBe("applied");
-    expect(tapped.reply?.spoken).toBe("Ho gaya, bhaiya.");
+    expect(tapped.reply?.spoken).toBe("Ho gaya, bhaiya. Colgate 100g ki quantity update kar di hai. Aur kuch change karna hai?");
     const after = await lines(a, id);
     const changed = after.filter((row, i) => JSON.stringify(row) !== JSON.stringify(before[i]));
     expect(changed).toHaveLength(1);
@@ -339,7 +339,7 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
     const o = (await speak(a, id, "Raju General Store mein Colgate 30 kar do")) as Extract<ActionOutcome, { status: "ask" }>;
     const said = await answer(a, id, "tees kar do", o);
     expect(said.status).toBe("applied");
-    expect(said.reply?.spoken).toBe("हो गया, भैया।"); // pure Hindi grammar: the same words, in its own script
+    expect(said.reply?.spoken).toBe("हो गया, भैया। Colgate 100g की quantity update कर दी है। और कुछ change करना है?"); // pure Hindi grammar: the same words, in its own script
     expect(await qty(a, id, "Colgate 100g")).toBe(30);
   });
 
@@ -388,7 +388,7 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
       const { a, id } = await setup();
       const o = await say(a, id, "Raju General Store mein Colgate ki quantity 32 kar do");
       if (o.status !== "applied") throw new Error(o.status);
-      expect(o.reply?.spoken).toBe("Ho gaya, bhaiya.");
+      expect(o.reply?.spoken).toBe("Ho gaya, bhaiya. Colgate 100g ki quantity update kar di hai. Aur kuch change karna hai?");
       expect(await qty(a, id, "Colgate 100g")).toBe(32);
       expect(await saves(a, id)).toBe(1);
       expect((await a.openProposals(id)).proposals).toEqual([]);
@@ -405,7 +405,7 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
       const chosen = o.candidates[i];
       const answered = await answer(a, id, o.clarificationId!, chosen.id);
       if (answered.status !== "applied") throw new Error(answered.status);
-      expect(answered.reply?.spoken).toBe("Ho gaya, bhaiya.");
+      expect(answered.reply?.spoken).toMatch(/^Ho gaya, bhaiya\. Colgate .* ki quantity update kar di hai\. Aur kuch change karna hai\?$/);
       expect(answered.view.batch.revision).toBe((await a.view(id)).batch.revision);
       expect(changed(before, await lines(a, id))).toEqual([[chosen.id, 22]]);
       expect((await a.openProposals(id)).proposals).toEqual([]);
@@ -437,6 +437,14 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
       const line = await answer(a, id, number.clarificationId!, number.candidates[1].id);
       expect(line.status).toBe("applied");
       expect(changed(before, await lines(a, id))).toEqual([[number.candidates[1].id, 13]]);
+    });
+
+    it.each(["Gate ka quantity bara kar do", "quantity bara kar do", "Colgate ki quantity bara kar do"])("a new turn with nothing carried over cannot fall on a line by itself: '%s' (D-103)", async (words) => {
+      const { a, id } = await setup(TWO_COLGATES);
+      const before = await lines(a, id);
+      const o = await a.interpretCommand(id, { text: words, directApply: true, confirmFirst: true });
+      expect(o.status).not.toBe("applied");
+      expect(await lines(a, id)).toEqual(before);
     });
 
     it("answering twice, or sending the same command again, saves once", async () => {
@@ -506,7 +514,7 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
       if (undo.status !== "proposal_created") throw new Error(undo.status);
       expect(undo.reply?.spoken).toBe("Taiyaar hai, bhaiya. Confirm kar dijiye.");
       const done = await a.confirmProposal(id, undo.proposal.id, { lastLanguage: "hinglish" });
-      expect(done.reply?.spoken).toBe("Undo ho gaya, bhaiya."); // the word on the button is not English speech
+      expect(done.reply?.spoken).toBe("Undo ho gaya, bhaiya. Aur kuch change karna hai?"); // the word on the button is not English speech
       expect((await lines(a, id)).find((row) => row[0] === chosen)?.[1]).toBe(24);
       const trail = (await a.audit(id)).map((e) => e.action);
       expect(trail.filter((x) => x === "set_row_field")).toHaveLength(1);

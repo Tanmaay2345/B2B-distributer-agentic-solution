@@ -15,10 +15,12 @@ import {
   CONFIRM_FIRST,
   BROWSER_VOICE_LANG,
   HTML_LANG,
+  SESSION_WORDS,
   SPEECH_NOTES,
   appliedText,
   askText,
   errorDetailShown,
+  isEndPhrase,
   phaseWordsIn,
   sayIn,
   screenLang,
@@ -90,9 +92,22 @@ const noTyping = (message: string) => message.replace(/,? or type the command in
 const MUTE_KEY = "assistant-muted";
 /** Listening for the answer to two choices (D-096): one short phrase, so it ends soon after it, and it gives up sooner. */
 const ANSWER_ENDPOINT: Partial<EndpointConfig> = { endOfSpeechMs: 1400, noSpeechTimeoutMs: 7000, maxRecordingMs: 10000 };
+/** Listening for the two-choice answer starts by itself this many times per question, so the microphone does not stay open. */
 const MAX_ANSWER_TRIES = 2;
+/** Turns in a row that came to nothing before the conversation stops itself: a noisy room must not transcribe for ever. */
+const MAX_UNCLEAR_TURNS = 3;
+/** The pause between the last word said and the next recording, so the end of the reply is not recorded (D-101). */
+const AFTER_SPEECH_MS = 200;
 /** How long the saved change stays on screen at least: `voice-reveal` in globals.css. */
 const DONE_MS = 5000;
+/** A reply that never reports its end must not hold the conversation: some browsers have no voice and stay silent (D-102). */
+function endsBy(words: string, finish: () => void): () => void {
+  const limit = setTimeout(finish, 4000 + words.length * 150);
+  return () => {
+    clearTimeout(limit);
+    finish();
+  };
+}
 function saved(key: string): string | null {
   try {
     return localStorage.getItem(key);
@@ -134,6 +149,7 @@ export function ConversationPanel({
   microphone = browserMicrophone,
   endpoint,
   doneMs = DONE_MS,
+  nextTurnMs = AFTER_SPEECH_MS,
   inline = false,
 }: {
   review: ReviewState;
@@ -178,6 +194,8 @@ export function ConversationPanel({
   endpoint?: Partial<EndpointConfig>;
   /** How long a saved change stays on screen at least. */
   doneMs?: number;
+  /** How long after the last word the next turn starts. */
+  nextTurnMs?: number;
   /** Inside another section (Retailers, D-097): the button sits there until the agent is at work, then docks as usual. */
   inline?: boolean;
 }) {
@@ -201,6 +219,7 @@ export function ConversationPanel({
     stopSpeaking();
     setVoiceNote(null);
     setReply(null);
+    setStoppedNote(null);
     setPhase("ready");
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only a change of permission clears the message
   }, [mic.state]);
@@ -222,9 +241,15 @@ export function ConversationPanel({
   const choosing = useRef(false);
   /** One request id per number per question: trying again after a lost answer cannot save twice. */
   const choiceIds = useRef(new Map<string, string>());
-  /** Listening for the answer is offered this many times by itself, so the microphone does not stay open. */
+  /** The change is saved and the turn is over: the question stays on screen beside the next one (D-100). */
+  const [turnDone, setTurnDone] = useState(false);
+  /** One click starts a conversation, and it goes on, turn by turn, until it is ended (D-101). The ref is for timers and late answers. */
+  const [session, setSession] = useState(false);
+  const sessionRef = useRef(false);
+  /** Why the conversation stopped, and how to start it again. */
+  const [stoppedNote, setStoppedNote] = useState<string | null>(null);
+  const unclearTurns = useRef(0);
   const answerTries = useRef(0);
-  const [listenAfterSpeech, setListenAfterSpeech] = useState(0);
   // The dialog stays through recording and transcribing an answer: those are part of answering it.
   const answering = phase === "listening" || phase === "transcribing" || phase === "thinking";
   const quantityOpen = (phase === "asking" || answering) && Boolean(asked?.chooseQuantity) && Boolean(command);
@@ -241,7 +266,6 @@ export function ConversationPanel({
   /** The document as it was when that change was proposed, so a removed or moved line can still be named. */
   const currentReview = useRef<ReviewState | null>(null);
   const [retry, setRetry] = useState<(() => void) | null>(null);
-  const [seconds, setSeconds] = useState(0);
   const [speaking, setSpeaking] = useState(false);
   const [muted, setMuted] = useState(() => saved(MUTE_KEY) === "1");
   const mutedRef = useRef(muted);
@@ -265,6 +289,8 @@ export function ConversationPanel({
   /** Replies are read one after another, never over each other; a new generation drops what is still queued. */
   const speechQueue = useRef<Promise<void>>(Promise.resolve());
   const speechGen = useRef(0);
+  /** Replies queued or being said. `speaking` is set as soon as one is queued, so nothing can record in the gap before it starts. */
+  const speechLeft = useRef(0);
   const player = useRef<{ audio: HTMLAudioElement | null; done: () => void } | null>(null);
 
   const noteLanguage = (l: ReplyLanguage) => {
@@ -281,6 +307,7 @@ export function ConversationPanel({
 
   function stopSpeaking() {
     speechGen.current++;
+    speechLeft.current = 0;
     player.current?.audio?.pause();
     player.current?.done();
     player.current = null;
@@ -290,6 +317,7 @@ export function ConversationPanel({
 
   useEffect(
     () => () => {
+      sessionRef.current = false;
       recorder.current?.cancel();
       stopSpeaking();
       if (doneTimer.current) clearTimeout(doneTimer.current);
@@ -297,12 +325,6 @@ export function ConversationPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
-  useEffect(() => {
-    if (phase !== "listening") return;
-    setSeconds(0);
-    const t = setInterval(() => setSeconds((s) => s + 1), 1000);
-    return () => clearInterval(t);
-  }, [phase]);
   // The success screen returns to ready by itself, as soon as the reply has been said and the table's reveal has played.
   const doneSince = useRef(0);
   useEffect(() => {
@@ -319,9 +341,10 @@ export function ConversationPanel({
   function readAloud(words: string, language?: ReplyLanguage) {
     if (mutedRef.current || !words) return;
     const gen = speechGen.current;
+    speechLeft.current++;
+    setSpeaking(true);
     speechQueue.current = speechQueue.current.then(async () => {
       if (gen !== speechGen.current) return;
-      setSpeaking(true);
       try {
         const answer = speak ? await (language ? speak(words, language) : speak(words)).catch(() => null) : null;
         if (gen !== speechGen.current) return;
@@ -331,15 +354,17 @@ export function ConversationPanel({
         else if (!audio && speak) setVoiceNote(browserVoice ? notes.browser : notes.textOnly);
         if (audio) {
           const url = URL.createObjectURL(audio);
-          await new Promise<void>((done) => {
+          await new Promise<void>((finish) => {
             const a = new Audio(url);
+            const done = endsBy(words, finish);
             player.current = { audio: a, done };
             a.onended = a.onerror = () => done();
             a.play().catch(() => done());
           });
           URL.revokeObjectURL(url);
         } else if (browserVoice) {
-          await new Promise<void>((done) => {
+          await new Promise<void>((finish) => {
+            const done = endsBy(words, finish);
             const u = new SpeechSynthesisUtterance(words);
             u.lang = BROWSER_VOICE_LANG[language ?? replyLang];
             player.current = { audio: null, done };
@@ -350,10 +375,20 @@ export function ConversationPanel({
       } finally {
         if (gen === speechGen.current) {
           player.current = null;
-          setSpeaking(false);
+          speechLeft.current = Math.max(0, speechLeft.current - 1);
+          if (speechLeft.current === 0) setSpeaking(false);
         }
       }
     });
+  }
+
+  const sessionWords = () => SESSION_WORDS[lastLanguage.current ?? replyLang];
+  /** Nothing records again until the person presses the button; `why` says so on screen. */
+  function stopSession(why?: string) {
+    sessionRef.current = false;
+    setSession(false);
+    const { resume } = sessionWords();
+    setStoppedNote(why ? `${why} ${resume}` : resume);
   }
 
   const tell = (r: Reply) => {
@@ -375,13 +410,17 @@ export function ConversationPanel({
     setAsked(null);
     setQuantityError(null);
     const r = reviewRef.current;
+    const cameToNothing = o.status === "unsupported" || (o.status === "ask" && !o.chooseQuantity) || (o.status === "clarification_required" && !o.clarificationId);
+    unclearTurns.current = cameToNothing ? unclearTurns.current + 1 : 0;
     // The server's reply, in the language of this command (D-082); the words below are for a server without one.
     const server = o.reply;
     if (server) noteLanguage(server.language);
     const language = server?.language;
     const lang = screenLang(language ?? replyLang);
     const say_ = sayIn(language ?? replyLang);
-    if ("carry" in o && o.carry) carry.current = o.carry;
+    // A saved change closes its subject: the next turn names what it means, so a clipped sentence cannot fall on the last line (D-103).
+    if (o.status === "applied") carry.current = undefined;
+    else if ("carry" in o && o.carry) carry.current = o.carry;
     switch (o.status) {
       case "applied": {
         // Applied at once: say what is being done, show the change saved in the table, then say it is done.
@@ -391,6 +430,7 @@ export function ConversationPanel({
         setDirect(true);
         setWaiting(null); // an answered question that saved its change (D-099)
         setLastApplied(o.proposal);
+        setTurnDone(true);
         // The server has already saved it: there is nothing left to wait for, so nothing pretends to.
         if (doneTimer.current) clearTimeout(doneTimer.current);
         tell({ text: server?.text ?? appliedText(o.proposal, r, lang), spoken: server?.spoken, tone: "ok", language });
@@ -406,8 +446,6 @@ export function ConversationPanel({
         }
         tell({ text: server?.text ?? askText(o.missing, o.message, o.carry, o.options, lang), spoken: server?.spoken, tone: "warn", language });
         setPhase("asking");
-        // Once the question has been said the answer can be spoken, without a click (D-096): only after that, never over it.
-        if (o.chooseQuantity) void speechQueue.current.then(() => setListenAfterSpeech((n) => n + 1));
         return;
       }
       case "proposal_created": {
@@ -479,18 +517,21 @@ export function ConversationPanel({
   }
 
   /** A failure in the conversation's language; the server's exact words stay as a detail where it is translated. */
-  const errorReply = (err: ApiError): Reply => {
+  const errorReply = (err: ApiError, saving = false): Reply => {
     const l = lastLanguage.current ?? replyLang; // this render may predate the words just heard
+    // A lost connection cannot say whether it saved, so it does not claim it did not; the retry is safe either way.
+    if (saving && err.code !== "NETWORK") return { text: sayIn(l).quantity.saveFailed, tone: "error", detail: errorText(err) };
     return { text: sayIn(l).error(errorText(err)), tone: "error", detail: errorDetailShown(l) ? errorText(err) : null };
   };
 
   /** An error is said and shown; Retry sends the same recording or command again when that can help. */
-  function failed(e: unknown, again: () => void) {
+  function failed(e: unknown, again: () => void, saving = false) {
     if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
     const err = e as ApiError;
-    tell(errorReply(err));
+    tell(errorReply(err, saving));
     setRetry(() => (TRANSIENT.has(err.code) ? again : () => void startListening()));
     setPhase("error");
+    stopSession();
   }
 
   /** Set before the first await: the microphone takes a moment to open, and a second click must not open another. */
@@ -502,6 +543,7 @@ export function ConversationPanel({
     const answer = quantityOpenRef.current;
     stopSpeaking(); // the employee may speak over a reply
     if (doneTimer.current) clearTimeout(doneTimer.current);
+    setTurnDone(false);
     if (!answer) {
       setAsked(null);
       setHeard(null);
@@ -535,11 +577,15 @@ export function ConversationPanel({
         () => void interruptedRef.current(),
       );
       setPhase("listening");
-    } catch (e) {
-      if (answer) {
-        answerTries.current = MAX_ANSWER_TRIES;
-        return backToChoices(say_.quantity.notHeard);
+      if (!answer && !sessionRef.current) {
+        sessionRef.current = true;
+        unclearTurns.current = 0;
+        setSession(true);
+        setStoppedNote(null);
       }
+    } catch (e) {
+      stopSession();
+      if (answer) return backToChoices(say_.quantity.notHeard);
       tell({ text: say_.micFailed(noTyping(startFailureMessage(e))), tone: "error", detail: say_.micHelp });
       setRetry(() => () => void startListening());
       setPhase("error");
@@ -555,6 +601,7 @@ export function ConversationPanel({
     tell({ text, tone: "error", detail: detail ?? null });
     setRetry(null);
     setPhase("error");
+    stopSession();
   }
 
   /**
@@ -587,17 +634,6 @@ export function ConversationPanel({
       askingMic.current = false;
       if (mounted.current) setAskingNow(false);
     }
-  }
-
-  function discard() {
-    recorder.current?.cancel();
-    recorder.current = null;
-    endpointer.current = null;
-    pieces.current = [];
-    listenGen.current++;
-    setChecking(null);
-    setPhase("ready");
-    tell({ text: say_.discarded });
   }
 
   /**
@@ -635,10 +671,11 @@ export function ConversationPanel({
       const words = t.transcript?.trim();
       if (words) pieces.current.push({ id: t.id, text: words });
       noteHeard(t.heardLanguage);
-      setHeard(pieces.current.map((x) => x.text).join(" ") || null);
+      const sofar = pieces.current.map((x) => x.text).join(" ");
+      setHeard(sofar || null);
       if (recorder.current !== rec) return false; // stopped meanwhile: the stop sends what is left, with this part
       // Complete, and the person has not started speaking again: done listening.
-      if (t.complete !== false && words && !ep.speechSinceCut) return true;
+      if ((t.complete !== false || isEndPhrase(sofar)) && words && !ep.speechSinceCut) return true;
       setChecking(t.complete === false ? "go_on" : null);
       return false;
     })();
@@ -684,8 +721,10 @@ export function ConversationPanel({
     if (!rest && pieces.current.length === 0 && ep?.decision === "no_speech") {
       rec.cancel();
       if (quantityOpenRef.current) return backToChoices(null); // silence is not an answer: the choices are still there
-      tell({ text: say_.heardNothingSilent, tone: "warn" });
+      const quiet = sessionWords().quiet;
+      tell({ text: quiet, tone: "warn" });
       setPhase("notice");
+      stopSession();
       return;
     }
     if (rest || pieces.current.length === 0) {
@@ -700,6 +739,7 @@ export function ConversationPanel({
           tell({ text: say_.error(noTyping((e as Error).message)), tone: "error" });
           setRetry(() => () => void startListening());
           setPhase("error");
+          stopSession();
           return;
         }
         await understandAll();
@@ -718,6 +758,7 @@ export function ConversationPanel({
   function interrupted() {
     if (!recorder.current) return;
     abandonListening();
+    stopSession();
     if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
     tell({ text: say_.micInterrupted, tone: "error", detail: say_.micHelp });
     setRetry(() => () => void startListening());
@@ -748,11 +789,21 @@ export function ConversationPanel({
     pieces.current = [];
     if (all.length === 0) {
       if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
+      unclearTurns.current += 1;
       tell({ text: say_.heardNothing, tone: "warn" });
       setPhase("notice");
       return;
     }
-    setHeard(all.map((x) => x.text).join(" "));
+    const said = all.map((x) => x.text).join(" ");
+    setHeard(said);
+    // Said to end the conversation: it never reaches the interpreter, so it cannot change anything.
+    if (isEndPhrase(said) && sessionRef.current) {
+      if (quantityOpenRef.current) cancelQuantity();
+      stopSession();
+      tell({ text: sessionWords().ended });
+      setPhase("ready");
+      return;
+    }
     const ids = all.map((x) => x.id);
     await understand(ids.length === 1 ? ids[0] : ids, newRequestId());
   }
@@ -764,7 +815,7 @@ export function ConversationPanel({
       const offered = quantityOpenRef.current ? asked?.options : undefined;
       respond(await interpret(transcriptionId, requestId, { carry: carry.current, ...languageExtra(), ...(offered ? { offered } : {}) }));
     } catch (e) {
-      failed(e, () => void understand(transcriptionId, requestId));
+      failed(e, () => void understand(transcriptionId, requestId), true);
     }
   }
 
@@ -781,9 +832,11 @@ export function ConversationPanel({
       const server = decided?.reply;
       if (server) noteLanguage(server.language);
       setWaiting(null);
+      carry.current = undefined;
       if (confirm) {
         setCurrent(applied);
         setLastApplied(applied); // a confirmed change can be undone like one applied at once
+        setTurnDone(true);
         tell({ text: server?.text ?? doneText(applied, before, lang), spoken: server?.spoken, tone: "ok", language: server?.language });
         setPhase("done");
       } else {
@@ -794,13 +847,14 @@ export function ConversationPanel({
       }
     } catch (e) {
       const err = e as ApiError;
-      tell(errorReply(err));
+      tell(errorReply(err, confirm));
       if (!confirm) setCurrent(proposal);
       if (RELOAD_CODES.has(err.code)) {
         setWaiting(null);
         onFocus(null);
         setRetry(() => () => void startListening());
         setPhase("error");
+        stopSession();
       } else setPhase("confirming"); // the card stays, so the same decision can be sent again
     }
   }
@@ -809,6 +863,7 @@ export function ConversationPanel({
   async function sendCommand(text: string, extra?: { carry?: Carry; chosenValue?: string }, refused?: (e: ApiError) => boolean) {
     if (!command) return;
     stopSpeaking();
+    setTurnDone(false);
     setAsked(null);
     setRetry(null);
     setPhase("thinking");
@@ -818,7 +873,7 @@ export function ConversationPanel({
       respond(await command(text, extra || language ? { ...extra, ...language } : undefined));
     } catch (e) {
       if (refused?.(e as ApiError)) return;
-      failed(e, () => void sendCommand(text, extra, refused));
+      failed(e, () => void sendCommand(text, extra, refused), true);
     }
   }
 
@@ -876,8 +931,8 @@ export function ConversationPanel({
         setWaiting(null);
         failed(e, () => void startListening());
       } else {
-        readAloud(sayIn(lastLanguage.current ?? replyLang).quantity.lineFailed, lastLanguage.current ?? undefined);
-        setQuantityError(say_.quantity.lineFailed);
+        readAloud(sayIn(lastLanguage.current ?? replyLang).quantity.saveFailed, lastLanguage.current ?? undefined);
+        setQuantityError(say_.quantity.saveFailed);
       }
     } finally {
       choosing.current = false;
@@ -906,6 +961,17 @@ export function ConversationPanel({
     } catch (e) {
       failed(e, () => void startListening());
     }
+  }
+
+  /** The person ended the conversation. An answer already at the server finishes; nothing new starts. */
+  function endSession() {
+    stopSession();
+    if (recorder.current) abandonListening();
+    stopSpeaking();
+    if (choosing.current) return;
+    if (quantityOpenRef.current) cancelQuantity();
+    else if (lineQuestion) void cancelQuestion(lineQuestion.clarificationId!);
+    else setPhase((p) => (p === "listening" ? "ready" : p));
   }
 
   async function cancelQuestion(clarificationId: string) {
@@ -952,7 +1018,6 @@ export function ConversationPanel({
           ? say_.listenSpeaking
           : null;
   const title = !voiceEnabled ? words.notice : speaking && !listening && !processing ? words.speaking : (listenWords ?? words[phase]);
-  const sendsIn = paused && listen?.endsInMs != null && listen.endsInMs <= 3500 ? Math.ceil(listen.endsInMs / 1000) : null;
   const canSpeak = Boolean(speak) || browserVoice;
   const crumbs = current && (decisionOpen || phase === "applying" || phase === "done") ? focusLabel(current, currentReview.current ?? review, lang) : [];
   // The tables follow this state and nothing else (D-090).
@@ -974,27 +1039,57 @@ export function ConversationPanel({
   // card steps aside while the work runs. It stays hidden through the spoken reply, then the screen is ready again.
   const agentWorking = phase === "transcribing" || phase === "thinking" || phase === "applying";
   // The quantity dialog (D-095) has the screen to itself: no button, no card, and no recording can start behind it.
-  const buttonAway = voiceEnabled && (agentWorking || phase === "done" || dialogOpen);
-  // Listening for the answer starts by itself once the question has been said, and at most twice: the person has just
-  // spoken to the assistant and it has asked them something. Silence sends nothing.
+  // While a reply is being said there is nothing to press either (D-100): the button is back when it has finished.
+  const buttonAway = voiceEnabled && (agentWorking || phase === "done" || dialogOpen || (speaking && !listening));
+  // The next turn opens once the reply has been said, and never over a question that has to be answered on screen, a
+  // card waiting for its confirmation, or a failure: those stay until the person acts.
+  const answerDue = phase === "asking" && (!quantityOpen || answerTries.current < MAX_ANSWER_TRIES);
+  const nextTurnDue = session && !speaking && voiceEnabled && !disabled && chosenAnswer === null && (phase === "ready" || phase === "notice" || phase === "info" || answerDue);
   useEffect(() => {
-    if (!listenAfterSpeech || !quantityOpen || phase !== "asking" || speaking || chosenAnswer !== null) return;
-    if (mic.state !== "granted" || answerTries.current >= MAX_ANSWER_TRIES) return;
-    answerTries.current += 1;
-    void startListening();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once for each question said
-  }, [listenAfterSpeech]);
+    if (!nextTurnDue) return;
+    const t = setTimeout(() => {
+      if (!sessionRef.current || recorder.current || opening.current) return;
+      // Permission was withdrawn, or the page is out of sight: a hidden page must not open a microphone.
+      if (mic.state !== "granted" || document.hidden) return stopSession();
+      if (unclearTurns.current >= MAX_UNCLEAR_TURNS) {
+        const { unclear } = sessionWords();
+        tell({ text: unclear, tone: "warn" });
+        return stopSession();
+      }
+      if (quantityOpenRef.current) answerTries.current += 1;
+      void startListening();
+    }, nextTurnMs);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once for each time a turn falls due
+  }, [nextTurnDue, phase]);
+  useEffect(() => {
+    if (sessionRef.current && mic.state === "denied") {
+      if (recorder.current) abandonListening();
+      micRefused(say_.micRequired, say_.micHelp);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only a change of permission ends it here
+  }, [mic.state]);
   const pill = useRef<HTMLButtonElement>(null);
   const wasAway = useRef(false);
   useEffect(() => {
     // The button had the keyboard focus when it left: give it back, rather than dropping it on the page.
     if (wasAway.current && !buttonAway && document.activeElement === document.body) pill.current?.focus({ preventScroll: true });
+    // On Retailers the page is still at the changed line, far above the button that starts the next turn (D-100).
+    if (wasAway.current && !buttonAway && inline) pill.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
     wasAway.current = buttonAway;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs when the button goes or returns
   }, [buttonAway]);
   // Waiting for speech it sits over the tables, as designed. While the agent works it docks by the card, because the line
   // it is working on is scrolled to the middle of the screen.
   const centred = phase === "ready" || phase === "listening";
-  const hasCard = !voiceEnabled || phase !== "ready" || Boolean(reply) || speaking || Boolean(voiceNote);
+  const hasCard = !voiceEnabled || phase !== "ready" || Boolean(reply) || speaking || Boolean(voiceNote) || Boolean(stoppedNote);
+  // A turn going to plan has nothing to read: the button, the tables and the spoken reply carry it (D-102). The card is
+  // there for what needs the person: a confirmation, a question, an answer, a failure, how to start again, and a reply
+  // that could not be heard because it is muted or could not be spoken.
+  const unheard = muted || Boolean(voiceNote);
+  // While a confirmation is applied the card only steps aside, so what was entered in it is there if the save fails.
+  const turnRunning = listening || phase === "transcribing" || phase === "thinking" || (phase === "done" && !unheard) || (phase === "ready" && session);
+  const showCard = hasCard && !turnRunning;
   return (
     <section className={`vf vf-${phase}${speaking ? " is-speaking" : ""}${inline ? " vf-inline" : ""}`} aria-labelledby="voice-h" lang={HTML_LANG[replyLang]}>
       <h2 id="voice-h" className="visually-hidden">Voice Assistant</h2>
@@ -1018,12 +1113,19 @@ export function ConversationPanel({
       </div>
 
       {/* Without a card the state is still announced. */}
-      {!hasCard && <p className="visually-hidden vf-title" role="status" aria-live="polite">{title}</p>}
+      {!showCard && <p className="visually-hidden vf-title" role="status" aria-live="polite">{title}</p>}
+
+      {session && (
+        <div className="vf-session" role="group" aria-label={SESSION_WORDS[replyLang].end}>
+          <span className="vf-session-state">{title}</span>
+          <button type="button" className="btn" onClick={endSession}>{SESSION_WORDS[replyLang].end}</button>
+        </div>
+      )}
 
       <div className={`vf-dock${centred ? " centred" : ""}`}>
         {dialogOpen ? null : buttonAway ? (
           // Once saved, the table and the spoken reply say so (D-095): this stays for screen readers only.
-          <p className={`${phase === "done" ? "visually-hidden " : ""}agent-status vf-status`} role="status" aria-live="polite">{label}</p>
+          <p className={`${phase === "done" ? "visually-hidden " : ""}agent-status vf-status`} role="status" aria-live="polite">{speaking && !agentWorking && phase !== "done" ? words.speaking : label}</p>
         ) : (
           <ListeningButton
             ref={pill}
@@ -1036,30 +1138,16 @@ export function ConversationPanel({
             onClick={() => void (listening ? stopListening() : micAllowed ? startListening() : askForMicrophone())}
           />
         )}
-        {hasCard && (
+        {showCard && (
         <div className="vf-card" hidden={agentWorking || dialogOpen}>
-          <p className="vf-title" role="status" aria-live="polite">
-            {title}
-            {listening && <span className="vf-time"> {seconds}s / {MAX_RECORDING_MS / 1000}s</span>}
-            {listening && (
-              <span className="vf-listen-note" aria-live="polite">
-                {checkingNow ? "" : checking === "go_on" && listen?.state !== "speaking" ? say_.goOn : paused ? (sendsIn !== null ? say_.sendingIn(sendsIn) : say_.takeYourTime) : listen?.heardSpeech ? "" : say_.speakNow}
-              </span>
-            )}
-          </p>
+          <p className="vf-title" role="status" aria-live="polite">{title}</p>
 
           <div className="vf-controls">
-            {listening && (
-              <>
-                <button type="button" className="btn primary" onClick={() => void stopListening()}>{say_.stop}</button>
-                <button type="button" className="btn" onClick={discard}>{say_.discard}</button>
-              </>
-            )}
-            {speaking && !listening && <button type="button" className="btn" onClick={stopSpeaking}>{say_.stopSpeaking}</button>}
+            {speaking && <button type="button" className="btn" onClick={stopSpeaking}>{say_.stopSpeaking}</button>}
             {phase === "error" && retry && (
-              <button type="button" className="btn primary" disabled={disabled} onClick={() => retry()}>{say_.retry}</button>
+              <button type="button" className="btn primary" disabled={disabled || speaking} onClick={() => retry()}>{say_.retry}</button>
             )}
-            {lastApplied && command && !listening && !processing && !decisionOpen && phase !== "asking" && (
+            {lastApplied && command && !speaking && !decisionOpen && phase !== "asking" && (
               <button type="button" className="btn" disabled={disabled} onClick={() => void sendCommand("undo")}>{say_.undo}</button>
             )}
           </div>
@@ -1113,6 +1201,9 @@ export function ConversationPanel({
               ))}
             </div>
           )}
+
+          {turnDone && phase === "ready" && <div className="vf-reply"><p>{say_.quantity.another}</p></div>}
+          {stoppedNote && !session && <p className="small muted vf-stopped">{stoppedNote}</p>}
 
           {voiceNote && <p className="small muted vf-voice-note">{voiceNote}</p>}
 
@@ -1176,6 +1267,7 @@ export function ConversationPanel({
           onChoose={(value) => void chooseQuantity(value)}
           onListen={mic.state === "granted" && voiceEnabled ? () => void startListening() : undefined}
           onCancel={cancelQuantity}
+          {...(session ? { endLabel: SESSION_WORDS[replyLang].end, onEnd: endSession } : {})}
         />
       )}
       {lineQuestion && (
@@ -1189,6 +1281,7 @@ export function ConversationPanel({
           error={quantityError}
           onChoose={(id) => void chooseLine(lineQuestion.clarificationId!, id)}
           onCancel={() => void cancelQuestion(lineQuestion.clarificationId!)}
+          {...(session ? { endLabel: SESSION_WORDS[replyLang].end, onEnd: endSession } : {})}
         />
       )}
     </section>

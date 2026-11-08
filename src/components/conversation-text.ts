@@ -26,8 +26,8 @@ export interface QuantityWords {
   saving: string;
   notHeard: string;
   saveFailed: string;
-  /** A which-line answer that did not reach the server. Nothing was saved or being saved, so it does not say so. */
-  lineFailed: string;
+  /** Asked once a change is saved, beside the button: the person presses it for the next command (D-100). */
+  another: string;
 }
 
 /** Where the assistant is working: the retailer (and, when known, the line and field) a proposal targets. */
@@ -367,7 +367,7 @@ export const SAY = {
     voiceOff: "Is installation par awaaz se command band hai. Retailers page par tables khud edit kijiye.",
     micHelp: "Browser ke address bar mein microphone allow kijiye, phir dobara koshish kijiye.",
     micRequired: "Voice commands ke liye microphone ki permission zaroori hai.",
-    quantity: { lineFailed: "Yeh ho nahi paya. Phir se chuniye.", title: "Kaunsi quantity?", whichLine: "Kaunsa product?", back: "Wapas jaiye", speak: "Bolkar bataiye", listening: "Sun rahe hain… number boliye", checking: "Dekh rahe hain…", saving: "Save ho raha hai…", notHeard: "Samajh nahi aaya. Phir se boliye ya ek number chuniye.", saveFailed: "Save nahi hua. Number chunkar phir koshish kijiye." },
+    quantity: { another: "Aur kuch change karna hai?", title: "Kaunsi quantity?", whichLine: "Kaunsa product?", back: "Wapas jaiye", speak: "Bolkar bataiye", listening: "Sun rahe hain… number boliye", checking: "Dekh rahe hain…", saving: "Save ho raha hai…", notHeard: "Samajh nahi aaya. Phir se boliye ya ek number chuniye.", saveFailed: "Change save nahi ho paya. Ek baar phir try karenge?" },
     steps: { heard: "Suna", understood: "Samjha", found: "Table mein mila", confirm: "Aapke confirm ka intezaar", saved: "Save ho gaya" },
     undo: "Undo kijiye",
     orSay: "Ya mic dabakar boliye",
@@ -423,7 +423,7 @@ export const SAY = {
     voiceOff: "Voice commands are turned off on this installation. Edit the tables yourself on the Retailers page.",
     micHelp: "Allow the microphone for this site in the browser's address bar, then try again.",
     micRequired: "Microphone permission is required to use voice commands.",
-    quantity: { lineFailed: "That didn't go through. Please choose again.", title: "Which quantity did you mean?", whichLine: "Which one did you mean?", back: "Go back", speak: "Say it instead", listening: "Listening… say the number", checking: "Checking…", saving: "Saving…", notHeard: "I didn't catch that. Say it again or tap a number.", saveFailed: "That did not save. Tap a number to try again." },
+    quantity: { another: "Anything else to change?", title: "Which quantity did you mean?", whichLine: "Which one did you mean?", back: "Go back", speak: "Say it instead", listening: "Listening… say the number", checking: "Checking…", saving: "Saving…", notHeard: "I didn't catch that. Say it again or tap a number.", saveFailed: "That change wasn't saved. Shall we try again?" },
     steps: { heard: "Heard", understood: "Understood", found: "Found in the table", confirm: "Waiting for your confirmation", saved: "Saved" },
     undo: "Undo",
     orSay: "Or tap the microphone and say it",
@@ -584,7 +584,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone बीच में बंद हो गया, इसलिए recording नहीं भेजी गई। दोबारा कोशिश कीजिए।",
     micHelp: "Browser के address bar में microphone allow कीजिए, फिर दोबारा कोशिश कीजिए।",
     micRequired: "Voice commands के लिए microphone की permission ज़रूरी है।",
-    quantity: { lineFailed: "यह नहीं हो पाया। फिर से चुनिए।", title: "कौन सी quantity?", whichLine: "कौन सा product?", back: "वापस जाइए", speak: "बोलकर बताइए", listening: "सुन रहे हैं… number बोलिए", checking: "देख रहे हैं…", saving: "Save हो रहा है…", notHeard: "समझ नहीं आया। फिर से बोलिए या एक number चुनिए।", saveFailed: "Save नहीं हुआ। Number चुनकर फिर कोशिश कीजिए।" },
+    quantity: { another: "और कुछ change करना है?", title: "कौन सी quantity?", whichLine: "कौन सा product?", back: "वापस जाइए", speak: "बोलकर बताइए", listening: "सुन रहे हैं… number बोलिए", checking: "देख रहे हैं…", saving: "Save हो रहा है…", notHeard: "समझ नहीं आया। फिर से बोलिए या एक number चुनिए।", saveFailed: "Change save नहीं हो पाया। एक बार फिर try करेंगे?" },
     micFailed: (e) => `Microphone शुरू नहीं हो पाया: ${e}`,
     error: () => "कुछ गड़बड़ हो गई।",
     notRead: (name) => `"${name}" अभी read नहीं हुआ है।`,
@@ -611,7 +611,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone ਵਿੱਚੋਂ ਬੰਦ ਹੋ ਗਿਆ, ਇਸ ਲਈ recording ਨਹੀਂ ਭੇਜੀ ਗਈ। ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
     micHelp: "Browser ਦੇ address bar ਵਿੱਚ microphone allow ਕਰੋ, ਫਿਰ ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
     micRequired: "Voice commands ਲਈ microphone ਦੀ permission ਜ਼ਰੂਰੀ ਹੈ।",
-    quantity: { lineFailed: "ਇਹ ਨਹੀਂ ਹੋ ਸਕਿਆ। ਫਿਰ ਚੁਣੋ।", title: "ਕਿਹੜੀ quantity?", whichLine: "ਕਿਹੜਾ product?", back: "ਵਾਪਸ ਜਾਓ", speak: "ਬੋਲ ਕੇ ਦੱਸੋ", listening: "ਸੁਣ ਰਹੇ ਹਾਂ… number ਬੋਲੋ", checking: "ਵੇਖ ਰਹੇ ਹਾਂ…", saving: "Save ਹੋ ਰਿਹਾ ਹੈ…", notHeard: "ਸਮਝ ਨਹੀਂ ਆਇਆ। ਫਿਰ ਬੋਲੋ ਜਾਂ ਇੱਕ number ਚੁਣੋ।", saveFailed: "Save ਨਹੀਂ ਹੋਇਆ। Number ਚੁਣ ਕੇ ਫਿਰ ਕੋਸ਼ਿਸ਼ ਕਰੋ।" },
+    quantity: { another: "ਹੋਰ ਕੁਝ change ਕਰਨਾ ਹੈ?", title: "ਕਿਹੜੀ quantity?", whichLine: "ਕਿਹੜਾ product?", back: "ਵਾਪਸ ਜਾਓ", speak: "ਬੋਲ ਕੇ ਦੱਸੋ", listening: "ਸੁਣ ਰਹੇ ਹਾਂ… number ਬੋਲੋ", checking: "ਵੇਖ ਰਹੇ ਹਾਂ…", saving: "Save ਹੋ ਰਿਹਾ ਹੈ…", notHeard: "ਸਮਝ ਨਹੀਂ ਆਇਆ। ਫਿਰ ਬੋਲੋ ਜਾਂ ਇੱਕ number ਚੁਣੋ।", saveFailed: "Change save ਨਹੀਂ ਹੋ ਸਕਿਆ। ਇੱਕ ਵਾਰ ਫਿਰ try ਕਰੀਏ?" },
     micFailed: (e) => `Microphone ਸ਼ੁਰੂ ਨਹੀਂ ਹੋ ਸਕਿਆ: ${e}`,
     error: () => "ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।",
     notRead: (name) => `"${name}" ਅਜੇ read ਨਹੀਂ ਹੋਇਆ।`,
@@ -638,7 +638,7 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     micInterrupted: "Microphone vichon band ho gaya, is layi recording nahi bheji gayi. Dubara koshish karo.",
     micHelp: "Browser de address bar vich microphone allow karo, pher dubara koshish karo.",
     micRequired: "Voice commands layi microphone di permission zaroori hai.",
-    quantity: { lineFailed: "Eh nahi ho sakeya. Phir chuno.", title: "Kehdi quantity?", whichLine: "Kehda product?", back: "Wapas jao", speak: "Bol ke dasso", listening: "Sun rahe haan… number bolo", checking: "Vekh rahe haan…", saving: "Save ho reha hai…", notHeard: "Samajh nahi aaya. Phir bolo ja ikk number chuno.", saveFailed: "Save nahi hoya. Number chun ke phir koshish karo." },
+    quantity: { another: "Hor kuch change karna hai?", title: "Kehdi quantity?", whichLine: "Kehda product?", back: "Wapas jao", speak: "Bol ke dasso", listening: "Sun rahe haan… number bolo", checking: "Vekh rahe haan…", saving: "Save ho reha hai…", notHeard: "Samajh nahi aaya. Phir bolo ja ikk number chuno.", saveFailed: "Change save nahi ho sakeya. Ik vaar phir try kariye?" },
     micFailed: (e) => `Microphone shuru nahi ho sakya: ${e}`,
     error: () => "Kuch gadbad ho gayi.",
     notRead: (name) => `"${name}" aje read nahi hoya.`,
@@ -656,6 +656,45 @@ const SAY_MORE: Record<Extra, Partial<Say>> = {
     noneOfThese: "Inna vichon koi nahi",
   },
 };
+/** A voice session (D-101): one click, then the conversation goes on until it is ended. */
+export interface SessionWords {
+  end: string;
+  /** Said once when the person ends the conversation. */
+  ended: string;
+  /** Beside anything that stopped it: how to start again. */
+  resume: string;
+  quiet: string;
+  unclear: string;
+}
+export const SESSION_WORDS: Record<ReplyLanguage, SessionWords> = {
+  en: { end: "End conversation", ended: "Okay, ending the conversation.", resume: "Press Listening to start again.", quiet: "I didn't hear anything, so I've stopped listening.", unclear: "I couldn't follow that, so I've stopped listening." },
+  hinglish: { end: "Baat khatam kijiye", ended: "Theek hai, bhaiya. Baat yahin khatam karte hain.", resume: "Phir se shuru karne ke liye Listening dabaiye.", quiet: "Kuch sunai nahi diya, isliye sunna band kar diya.", unclear: "Samajh nahi aaya, isliye sunna band kar diya." },
+  hi: { end: "बात खत्म कीजिए", ended: "ठीक है, भैया। बात यहीं खत्म करते हैं।", resume: "फिर से शुरू करने के लिए Listening दबाइए।", quiet: "कुछ सुनाई नहीं दिया, इसलिए सुनना बंद कर दिया।", unclear: "समझ नहीं आया, इसलिए सुनना बंद कर दिया।" },
+  pa: { end: "ਗੱਲ ਖਤਮ ਕਰੋ", ended: "ਠੀਕ ਹੈ ਜੀ। ਗੱਲ ਇੱਥੇ ਹੀ ਖਤਮ ਕਰਦੇ ਹਾਂ।", resume: "ਮੁੜ ਸ਼ੁਰੂ ਕਰਨ ਲਈ Listening ਦਬਾਓ।", quiet: "ਕੁਝ ਸੁਣਾਈ ਨਹੀਂ ਦਿੱਤਾ, ਇਸ ਲਈ ਸੁਣਨਾ ਬੰਦ ਕਰ ਦਿੱਤਾ।", unclear: "ਸਮਝ ਨਹੀਂ ਆਇਆ, ਇਸ ਲਈ ਸੁਣਨਾ ਬੰਦ ਕਰ ਦਿੱਤਾ।" },
+  "pa-en": { end: "Gall khatam karo", ended: "Theek hai ji. Gall ethe hi khatam karde haan.", resume: "Mud shuru karan layi Listening dabao.", quiet: "Kuch sunai nahi ditta, is layi sunna band kar ditta.", unclear: "Samajh nahi aaya, is layi sunna band kar ditta." },
+};
+
+/** Whole sentences that end a conversation, as heard after "Aur kuch change karna hai?". Never part of a longer command. */
+const END_PHRASES = new Set([
+  "stop", "stop listening", "stop it", "end", "end conversation", "end the conversation", "that's all", "thats all", "that is all", "nothing else", "no", "no thanks", "no thank you", "enough",
+  "bas", "bas karo", "bas kar do", "bas kijiye", "bas ho gaya", "bas itna hi", "bas itna", "bas bhaiya", "band karo", "band kar do", "band kijiye", "sunna band karo", "sunna band kar do",
+  "nahi", "nahin", "nahi bhaiya", "nahi bas", "nahi kuch nahi", "kuch nahi", "aur kuch nahi", "aur nahi", "nahi chahiye", "ruk jao", "ruko",
+  "बस", "बस करो", "बस कर दो", "बस कीजिए", "बस हो गया", "बस इतना ही", "बंद करो", "बंद कर दो", "बंद कीजिए", "सुनना बंद करो", "नहीं", "नहीं बस", "नहीं भैया", "कुछ नहीं", "और कुछ नहीं", "नहीं चाहिए", "रुक जाओ", "रुको",
+  "ਬਸ", "ਬਸ ਕਰੋ", "ਬੰਦ ਕਰੋ", "ਨਹੀਂ", "ਕੁਝ ਨਹੀਂ", "ਹੋਰ ਕੁਝ ਨਹੀਂ", "ਰੁਕੋ", "bas karo ji", "bas ji", "nahi ji", "hor kuch nahi",
+]);
+/** "Nahi, bas theek hai": a refusal or "enough", with only polite words around it. A product or a number makes it a command. */
+const ENDING_WORDS = new Set(["bas", "nahi", "nahin", "no", "बस", "नहीं", "ਬਸ", "ਨਹੀਂ"]);
+const POLITE_WORDS = new Set([
+  "theek", "thik", "hai", "sahi", "bhaiya", "ji", "ab", "kuch", "aur", "hor", "itna", "hi", "ho", "gaya", "okay", "ok", "thanks", "thank", "you", "shukriya", "dhanyavaad", "dhanyawad",
+  "ठीक", "है", "सही", "भैया", "जी", "अब", "कुछ", "और", "इतना", "ही", "हो", "गया", "शुक्रिया", "धन्यवाद", "ਠੀਕ", "ਹੈ", "ਸਹੀ", "ਜੀ", "ਹੁਣ", "ਕੁਝ", "ਹੋਰ",
+]);
+export function isEndPhrase(words: string): boolean {
+  const said = words.toLowerCase().replace(/[.,!?।'’"]+$/gu, "").replace(/[.,!?।]/gu, " ").replace(/\s+/g, " ").trim();
+  if (END_PHRASES.has(said)) return true;
+  const parts = said.split(" ");
+  return parts.some((w) => ENDING_WORDS.has(w)) && parts.every((w) => ENDING_WORDS.has(w) || POLITE_WORDS.has(w));
+}
+
 export const sayIn = (l: ReplyLanguage): Say => (l === "en" ? SAY.english : l === "hinglish" ? SAY.hinglish : { ...SAY.hinglish, ...SAY_MORE[l] });
 /** Error text from the server is in English: in these languages it is kept as the detail under the translated line. */
 export const errorDetailShown = (l: ReplyLanguage) => l === "hi" || l === "pa" || l === "pa-en";

@@ -9,7 +9,7 @@ import { ApiError } from "./api";
 import { ConversationPanel } from "./conversation";
 import type { KnownMicPermission, MicrophoneAccess } from "./microphone-permission";
 import type { VoiceScene } from "./voice-scene";
-import { confirmLabel, confirmQuestion, doneText, focusLabel, greeting, proposalFocus, workingOn } from "./conversation-text";
+import { confirmLabel, confirmQuestion, doneText, focusLabel, greeting, isEndPhrase, proposalFocus, workingOn } from "./conversation-text";
 
 /**
  * D-075/D-078: the voice-first assistant. No text box or chat log: the employee speaks, the screen shows one state at a
@@ -129,6 +129,7 @@ function setup(overrides: Partial<Parameters<typeof ConversationPanel>[0]> = {})
     review,
     issues: [] as Issue[],
     disabled: false,
+    nextTurnMs: 3_600_000, // one turn at a time here; the tests of the conversation set it (D-101)
     transcribe: vi.fn(async (_audio: Uint8Array, _requestId?: string) => ({ id: "t1", transcript: "Raju General Store mein Colgate ki quantity tees kar do" }) as Transcription),
     interpret: vi.fn(async (_id: string | string[], _requestId?: string, _extra?: object): Promise<Outcome> => ({ status: "proposal_created", proposal: colgate30() })),
     decide: vi.fn(async () => undefined as Proposal | void),
@@ -153,7 +154,9 @@ function setup(overrides: Partial<Parameters<typeof ConversationPanel>[0]> = {})
   return { ...props, mic };
 }
 const title = () => document.querySelector(".vf-title")!.textContent ?? "";
-const note = () => document.querySelector(".vf-listen-note")?.textContent ?? "";
+/** The change is saved: the table and the spoken reply carry it, so there is nothing to read in a card (D-102). */
+const doneNow = () => waitFor(() => expect(document.querySelector(".vf-done, .vf-ready")).toBeTruthy(), { timeout: 2000 });
+const endConversation = async (name = "End conversation") => fireEvent.click(await screen.findByRole("button", { name }));
 /** Background noise and speech loudness (RMS), fed as ~85 ms microphone readings on the recording's clock. */
 const NOISE = 0.004;
 const SPEECH = 0.08;
@@ -169,7 +172,7 @@ function feeder(p: { mic: { level?: (l: number, atMs: number) => void } }) {
 /** Tap the microphone, then stop: the recording goes to the speech service and the command interpreter. */
 async function speakCommand(stopName = "Stop and send") {
   fireEvent.click(screen.getByRole("button", { name: /, (Speak|Boliye)$/ }));
-  fireEvent.click((await screen.findAllByRole("button", { name: stopName }))[0]);
+  fireEvent.click(await screen.findByRole("button", { name: (name) => name.endsWith(`, ${stopName}`) }));
 }
 const pad = (digits: string) => {
   for (const d of digits) fireEvent.click(screen.getByRole("button", { name: d }));
@@ -194,7 +197,7 @@ describe("voice-first screen (D-078)", () => {
     await waitFor(() => expect(title()).toMatch(/^Listening…/));
     act(() => p.mic.level!(0.05, 85));
     expect(document.querySelector(".vf-pill.recording")).toBeTruthy();
-    fireEvent.click(screen.getAllByRole("button", { name: "Stop and send" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /, Stop and send$/ }));
     await waitFor(() => expect(title()).toMatch(/writing down what you said/));
     expect(p.interpret).not.toHaveBeenCalled();
     await act(async () => finish({ id: "t1", transcript: "change colgate quantity to thirty for raju general store" } as Transcription));
@@ -214,7 +217,7 @@ describe("voice-first screen (D-078)", () => {
     pad("0");
     expect(document.querySelector(".number-pad-value")!.textContent).toBe("30");
     fireEvent.click(apply);
-    await screen.findByText("I've updated the quantity from 24 to 30. It's saved.");
+    await doneNow();
     expect(p.decide).toHaveBeenCalledWith(expect.objectContaining({ id: "p1" }), true, "30");
     expect(title()).toBe("Done!");
     expect(document.querySelector("section.vf-done")).toBeTruthy();
@@ -258,11 +261,10 @@ describe("voice-first screen (D-078)", () => {
     expect(p.transcribe).not.toHaveBeenCalled();
   });
 
-  it("discarding a recording sends nothing to the speech service", async () => {
+  it("ending while recording sends nothing to the speech service", async () => {
     const p = setup({ initialLang: undefined });
     fireEvent.click(screen.getByRole("button", { name: /, Boliye$/ }));
-    fireEvent.click(await screen.findByRole("button", { name: "Hataiye" }));
-    await screen.findByText("Recording hata di. Kuch bhi bheja nahi gaya.");
+    await endConversation("Baat khatam kijiye");
     expect(p.mic.cancel).toHaveBeenCalled();
     expect(p.transcribe).not.toHaveBeenCalled();
     expect(p.interpret).not.toHaveBeenCalled();
@@ -336,7 +338,7 @@ describe("voice-first screen (D-078)", () => {
     expect(title()).toBe("Waiting for your confirmation");
     fail = false;
     fireEvent.click(screen.getByRole("button", { name: "Apply change" }));
-    await screen.findByText("I've updated the quantity from 24 to 30. It's saved.");
+    await doneNow();
     expect(decide).toHaveBeenCalledTimes(2);
   });
 
@@ -463,11 +465,12 @@ describe("voice-first screen (D-078)", () => {
     expect([...document.querySelectorAll(".vf-crumbs span")].map((e) => e.textContent)).toEqual(crumbs);
     expect(p.decide).not.toHaveBeenCalled();
     fireEvent.click(confirm);
-    await screen.findByText(done);
+    void done;
+    await doneNow();
     expect(p.decide).toHaveBeenCalledWith(expect.objectContaining({ id: "p1" }), true, undefined);
   });
 
-  it("replies are spoken by the speech service; tapping the microphone while it speaks stops the reply and listens", async () => {
+  it("replies are spoken by the speech service; the button waits for them, and stopping one brings it back", async () => {
     const players: { src: string; paused: boolean }[] = [];
     vi.stubGlobal(
       "Audio",
@@ -495,12 +498,14 @@ describe("voice-first screen (D-078)", () => {
     await waitFor(() => expect(title()).toBe("Jawab bol rahe hain…"));
     fireEvent.click(screen.getByRole("button", { name: "Bolna band kijiye" }));
     await waitFor(() => expect(players[0].paused).toBe(true));
-    // Decline, then speak over the next reply: the reply stops and the microphone opens.
+    // Decline: nothing can be recorded over the reply; stopping it brings the button back.
     fireEvent.click(screen.getByRole("button", { name: "Nahi, rehne dijiye" }));
     await screen.findByText("Theek hai, maine kuch bhi change nahi kiya.");
     await waitFor(() => expect(players).toHaveLength(2));
-    fireEvent.click(screen.getByRole("button", { name: /, Boliye$/ }));
+    expect(document.querySelector(".vf-pill")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Bolna band kijiye" }));
     await waitFor(() => expect(players[1].paused).toBe(true));
+    fireEvent.click(await screen.findByRole("button", { name: /, Boliye$/ }));
     await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
   });
 
@@ -590,13 +595,10 @@ describe("pause-tolerant listening (D-080)", () => {
     expect(title()).toMatch(/^Sun rahe hain…/);
     feed(NOISE, 1800);
     expect(title()).toMatch(/^Hum abhi bhi sun rahe hain…/);
-    expect(note()).toMatch(/^Aaram se boliye — ruk kar sochna theek hai/);
     expect(document.querySelector(".vf-pill.held")).toBeTruthy();
     feed(NOISE, 2000);
-    expect(note()).toMatch(/^Aap ruk gaye hain — [1-3] second mein bhej denge/);
     feed(SPEECH, 500); // they continue: back to listening, no countdown
     expect(title()).toMatch(/^Sun rahe hain…/);
-    expect(note()).toBe("");
   });
 
   it("a slow speaker with short gaps inside words and a soft voice is one command", async () => {
@@ -625,7 +627,7 @@ describe("pause-tolerant listening (D-080)", () => {
   it("nobody speaks: listening stops after the safeguard and NOTHING is sent", async () => {
     const { p, feed } = await listen({ initialLang: undefined });
     feed(NOISE, 12200);
-    await screen.findByText("Kuch sunai nahi diya, isliye kuch bhi bheja nahi gaya. Mic dabakar phir se boliye.");
+    await screen.findByText("Kuch sunai nahi diya, isliye sunna band kar diya.");
     expect(p.mic.cancel).toHaveBeenCalled();
     expect(p.mic.stop).not.toHaveBeenCalled();
     expect(p.transcribe).not.toHaveBeenCalled();
@@ -657,7 +659,7 @@ describe("pause-tolerant listening (D-080)", () => {
     feed(NOISE, 300);
     feed(SPEECH, 1500);
     feed(NOISE, 2000);
-    fireEvent.click(screen.getAllByRole("button", { name: "Stop and send" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /, Stop and send$/ }));
     feed(NOISE, 7000); // late readings after stopping change nothing
     act(() => p.mic.autoStop?.());
     await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
@@ -756,7 +758,6 @@ describe("fast end of speech (D-081): sent as soon as the command is complete, n
     feed(NOISE, pause);
     await settle();
     expect(p.interpret).not.toHaveBeenCalled();
-    if (pause >= 1000) expect(note()).toBe("Haan, aage boliye — hum sun rahe hain.");
     feed(SPEECH, 1800);
     feed(NOISE, 1000);
     await settle();
@@ -838,7 +839,7 @@ describe("fast end of speech (D-081): sent as soon as the command is complete, n
     feed(SPEECH, 1200);
     feed(NOISE, 900);
     feed(SPEECH, 1200);
-    fireEvent.click(screen.getAllByRole("button", { name: "Stop and send" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /, Stop and send$/ }));
     await settle();
     await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
     expect(p.interpret).toHaveBeenCalledWith(["t1", "t2"], expect.any(String), expect.anything());
@@ -902,28 +903,40 @@ describe("direct application and questions (D-079)", () => {
     } as unknown as Partial<Proposal>);
 
   it("a clear command is applied without a confirmation card or typing: 'Theek hai …' then 'Ho gaya! …', with Undo", async () => {
-    const p = setup({ initialLang: undefined, interpret: vi.fn(async (): Promise<Outcome> => applied(colgate32())) });
+    const p = setup({ initialLang: undefined, doneMs: 0, interpret: vi.fn(async (): Promise<Outcome> => applied(colgate32())) });
     await speakCommand("Rokiye aur bhejiye");
     expect(screen.queryByRole("button", { name: /Haan/ })).toBeNull();
     expect(document.querySelector(".number-pad")).toBeNull();
-    await screen.findByText("Ho gaya! Maine Colgate 100g ki quantity 24 se 32 kar di hai. Change save ho gaya hai.", undefined, { timeout: 2000 });
+    await doneNow();
     expect(title()).toBe("Ho gaya!");
     expect(p.onFocus).toHaveBeenLastCalledWith({ groupId: "g2", rowId: "r2", field: "quantity" });
     expect(p.decide).not.toHaveBeenCalled();
-    // Undo is one tap away, through the same server path.
-    fireEvent.click(screen.getByRole("button", { name: "Undo kijiye" }));
+    // Undo is one tap away once the conversation ends, through the same server path.
+    await endConversation("Baat khatam kijiye");
+    fireEvent.click(await screen.findByRole("button", { name: "Undo kijiye" }));
     await waitFor(() => expect(p.command).toHaveBeenCalledWith("undo", undefined));
   });
 
-  it("the next command carries what the conversation was about", async () => {
+  it("a saved change closes its subject: the next command carries nothing from it (D-103)", async () => {
     const interpret = vi.fn(async (): Promise<Outcome> => applied(colgate32()));
     setup({ interpret, doneMs: 0 });
     await speakCommand();
-    await screen.findByText(/^Done! /, undefined, { timeout: 2000 });
+    await doneNow();
     await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
     await speakCommand();
     await waitFor(() => expect(interpret).toHaveBeenCalledTimes(2));
-    expect(interpret.mock.calls[1]).toEqual(["t1", expect.any(String), { carry: { action: "update", retailer: "Raju General Store", product: "Colgate 100g", field: "quantity" } }]);
+    expect((interpret.mock.calls[1] as unknown[])[2]).toEqual({ carry: undefined });
+  });
+
+  it("a question keeps its subject until it is answered", async () => {
+    const carried = { action: "update" as const, product: "Colgate 100g", field: "quantity" as const };
+    const interpret = vi.fn(async (): Promise<Outcome> => ({ status: "ask", missing: "value", message: "How many?", carry: carried, transcript: "x" }));
+    setup({ interpret });
+    await speakCommand();
+    await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
+    await speakCommand();
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(2));
+    expect((interpret.mock.calls[1] as unknown[])[2]).toMatchObject({ carry: carried });
   });
 
   it("a number in doubt is offered as choices (never typed); choosing one sends it with the command's context", async () => {
@@ -1008,12 +1021,11 @@ describe("language of the conversation (D-082)", () => {
   };
   const blob = () => new Blob([new Uint8Array([1])], { type: "audio/mpeg" });
 
-  it("shows the server's words when done, and speaks them in their language", async () => {
+  it("speaks the server's words when done, in their language", async () => {
     speakPlayer();
     const speak = vi.fn(async (_text: string, _language?: ReplyLanguage) => blob());
     setup({ initialLang: undefined, speak, interpret: vi.fn(async () => appliedIn("pa", "ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।", "ਠੀਕ ਹੈ — Colgate 100g ਦੀ quantity 32 ਕਰ ਰਹੇ ਹਾਂ…")) });
     await speakHinglish();
-    await screen.findByText("ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।");
     await waitFor(() => expect(speak).toHaveBeenCalledWith("ਹੋ ਗਿਆ! Colgate 100g ਦੀ quantity 32 ਕਰ ਦਿੱਤੀ ਹੈ।", "pa"));
     expect(document.querySelector("section.vf")!.getAttribute("lang")).toBe("pa");
     expect(title()).toMatch(/ਹੋ ਗਿਆ|ਜਵਾਬ ਬੋਲ ਰਹੇ ਹਾਂ/); // the screen follows the language it can say
@@ -1025,11 +1037,11 @@ describe("language of the conversation (D-082)", () => {
       .mockResolvedValueOnce(appliedIn("pa-en", "Ho gaya! Quantity 32 kar ditti hai."));
     setup({ initialLang: undefined, interpret, doneMs: 0 });
     await speakHinglish();
-    await screen.findByText("Done! I've updated the quantity.");
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(1));
     expect(interpret.mock.calls[0][2]).toEqual({ carry: undefined });
     await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
     await speakCommand();
-    await screen.findByText("Ho gaya! Quantity 32 kar ditti hai.");
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(2));
     expect(interpret.mock.calls[1][2]).toMatchObject({ lastLanguage: "en" });
     expect(interpret.mock.calls[1][2]).not.toHaveProperty("replyLanguage");
     expect(interpret.mock.calls[0][2]).not.toHaveProperty("replyLanguage");
@@ -1054,13 +1066,14 @@ describe("language of the conversation (D-082)", () => {
     await speakHinglish();
     expect(await screen.findAllByText("क्या Colgate 100g की quantity 30 कर दें? आपके confirm करने पर ही बदलाव होगा।")).toHaveLength(1);
     fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
-    await screen.findByText("हो गया! Colgate 100g की quantity 30 कर दी है।");
+    await doneNow();
     expect(decide.mock.calls[0]).toEqual([expect.anything(), true, undefined, { lastLanguage: "hi" }]);
   });
 
   it("a tapped Undo stays in the conversation's language: the word on the button is not a language", async () => {
-    const p = setup({ initialLang: undefined, interpret: vi.fn(async () => appliedIn("pa", "ਹੋ ਗਿਆ!")) });
+    const p = setup({ initialLang: undefined, doneMs: 0, interpret: vi.fn(async () => appliedIn("pa", "ਹੋ ਗਿਆ!")) });
     await speakHinglish();
+    await endConversation("ਗੱਲ ਖਤਮ ਕਰੋ");
     fireEvent.click(await screen.findByRole("button", { name: "ਵਾਪਸ ਕਰੋ" }));
     await waitFor(() => expect(p.command).toHaveBeenCalledWith("undo", { lastLanguage: "pa" }));
   });
@@ -1073,6 +1086,7 @@ describe("language of the conversation (D-082)", () => {
     cleanup();
     setup({ initialLang: undefined, speak: vi.fn(async () => null), interpret: vi.fn(async () => appliedIn("en", "Done!")) });
     await speakHinglish();
+    expect((await screen.findAllByText("Done!")).length).toBeGreaterThan(0); // nothing was heard, so the reply stays readable
     await screen.findByText("This reply could not be read aloud. It is shown here as text.");
   });
 
@@ -1080,18 +1094,18 @@ describe("language of the conversation (D-082)", () => {
     const transcribe = vi.fn(async (): Promise<Transcription & { heardLanguage?: { language: ReplyLanguage; confidence: "high" | "medium" | "low" } }> => ({ id: "t1", transcript: "Colgate di quantity 32 kar deo", heardLanguage: { language: "pa", confidence: "high" } }) as never);
     setup({ initialLang: undefined, transcribe, interpret: vi.fn(async () => { throw new ApiError("INTERNAL", "Something failed on the server."); }) });
     await speakHinglish();
-    await screen.findByText("ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।");
+    await screen.findByText("Change save ਨਹੀਂ ਹੋ ਸਕਿਆ। ਇੱਕ ਵਾਰ ਫਿਰ try ਕਰੀਏ?");
   });
 
   it("a processing error is said in the conversation's language, with the server's words kept under it", async () => {
     const interpret = vi.fn<() => Promise<Outcome>>().mockResolvedValueOnce(appliedIn("pa", "ਹੋ ਗਿਆ! Colgate 100g.")).mockRejectedValueOnce(new ApiError("SPEECH_FAILED", "The speech service is unavailable."));
     setup({ initialLang: undefined, interpret, doneMs: 0 });
     await speakHinglish();
-    await screen.findByText("ਹੋ ਗਿਆ! Colgate 100g.");
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
     fireEvent.click(listenButton());
-    fireEvent.click((await screen.findAllByRole("button", { name: "ਰੋਕੋ ਅਤੇ ਭੇਜੋ" }))[0]);
-    await screen.findByText("ਕੁਝ ਗੜਬੜ ਹੋ ਗਈ।");
+    fireEvent.click(await screen.findByRole("button", { name: /, ਰੋਕੋ ਅਤੇ ਭੇਜੋ$/ }));
+    await screen.findByText("Change save ਨਹੀਂ ਹੋ ਸਕਿਆ। ਇੱਕ ਵਾਰ ਫਿਰ try ਕਰੀਏ?");
     expect(document.querySelector(".vf-detail")!.textContent).toContain("The speech service is unavailable.");
   });
 });
@@ -1175,7 +1189,7 @@ describe("the tables follow the real state (D-090)", () => {
     fireEvent.click(pill);
     fireEvent.click(pill);
     await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
-    fireEvent.click(await screen.findByRole("button", { name: "Stop and send" }));
+    fireEvent.click(await screen.findByRole("button", { name: /, Stop and send$/ }));
     await waitFor(() => expect(p.transcribe).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
   });
@@ -1195,7 +1209,7 @@ describe("the words on the button follow the real state (D-091)", () => {
     expect(label()).toBe("Listening");
     fireEvent.click(screen.getByRole("button", { name: "Listening, Speak" }));
     await waitFor(() => expect(label()).toBe("Listening..."));
-    fireEvent.click(screen.getAllByRole("button", { name: "Stop and send" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /, Stop and send$/ }));
     await waitFor(() => expect(label()).toBe("Processing your voice..."));
     await act(async () => hearing.release({ id: "t1", transcript: "x" } as Transcription));
     await waitFor(() => expect(label()).toBe("Understanding..."));
@@ -1254,7 +1268,7 @@ describe("the words on the button follow the real state (D-091)", () => {
     const p = setup();
     fireEvent.click(screen.getByRole("button", { name: "Listening, Speak" }));
     await waitFor(() => expect(label()).toBe("Listening..."));
-    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await endConversation();
     await waitFor(() => expect(label()).toBe("Listening"));
     expect(p.startRecording).toHaveBeenCalledTimes(1);
     expect(p.transcribe).not.toHaveBeenCalled();
@@ -1461,16 +1475,17 @@ describe("the agent is the focus once a command is sent (D-094)", () => {
     await speakCommand();
     await waitFor(() => expect(status()).toBe("Understanding..."));
     expect(away()).toBe(true);
-    expect(cardHidden()).toBe(true);
+    expect(cardHidden()).not.toBe(false);
     await act(async () => answer({ status: "unsupported", reason: "x", transcript: "x" }));
     await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
   });
 
-  it("while recording the button stays, with the way to send or discard", async () => {
+  it("while recording the button stays, with the way to end, and no card", async () => {
     setup();
     fireEvent.click(document.querySelector(".vf-pill")!);
     await waitFor(() => expect(document.querySelector(".vf-pill.recording")).toBeTruthy());
-    expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "End conversation" })).toBeTruthy();
+    expect(document.querySelector(".vf-card")).toBeNull();
     expect(document.querySelector(".vf-status")).toBeNull();
   });
 
@@ -1492,11 +1507,10 @@ describe("the agent is the focus once a command is sent (D-094)", () => {
     expect((onScene.mock.lastCall![0] as VoiceScene).stage).toBe("done");
   });
 
-  it("a saved change is said in a few words; the full sentence stays on the card", async () => {
+  it("a saved change is said in a few words", async () => {
     const speak = vi.fn(async () => null);
     setup({ speak, interpret: vi.fn(async () => ({ ...applied(colgate30({ valueCheck: null } as Partial<Proposal>)), reply: line("Ho gaya! Colgate 100g ki quantity 30 kar di hai.", "Ho gaya, bhaiya.") })) });
     await speakCommand();
-    await screen.findByText("Ho gaya! Colgate 100g ki quantity 30 kar di hai.");
     await waitFor(() => expect(fixed(speak)).toEqual(["Ho gaya, bhaiya."]));
     expect(document.querySelector(".vf-pill")).toBeNull();
   });
@@ -1550,10 +1564,266 @@ describe("the agent is the focus once a command is sent (D-094)", () => {
   });
 });
 
+describe("one click, then a conversation (D-101)", () => {
+  const line = (spoken: string, language = "hinglish") => ({ text: spoken, spoken, language, speech: { language: "hi-en", voice: "Nalini" } });
+  const SAID = "Ho gaya, bhaiya. Colgate 100g ki quantity update kar di hai. Aur kuch change karna hai?";
+  const saved = (spoken = SAID, language = "hinglish"): Outcome => ({ status: "applied", proposal: { ...colgate30({ valueCheck: null } as Partial<Proposal>), status: "applied" } as Proposal, view: {} as never, transcript: "x", reply: line(spoken, language) } as Outcome);
+  /** Speech that lasts until the test ends it. */
+  const held = () => {
+    const ends: (() => void)[] = [];
+    return { speak: vi.fn(() => new Promise<null>((r) => ends.push(() => r(null)))), finish: async () => act(async () => ends.shift()!()) };
+  };
+  const pill = () => document.querySelector<HTMLButtonElement>(".vf-pill");
+  const recordings = (p: ReturnType<typeof setup>, n: number) => waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(n));
+  /** The person finishes speaking in a recording that opened by itself. */
+  const finishTurn = async (p: ReturnType<typeof setup>) => act(async () => p.mic.autoStop!());
+  const start = (o: Partial<Parameters<typeof ConversationPanel>[0]>) => setup({ initialLang: undefined, nextTurnMs: 0, doneMs: 0, speak: vi.fn(async () => null), ...o });
+  const first = () => speakCommand("Rokiye aur bhejiye");
+  const stays = async (p: ReturnType<typeof setup>, n: number) => {
+    await new Promise((r) => setTimeout(r, 40));
+    expect(p.startRecording).toHaveBeenCalledTimes(n);
+  };
+
+  it("after the first click every turn opens by itself: three commands, each saved once", async () => {
+    const interpret = vi.fn(async () => saved());
+    const p = start({ interpret });
+    await first();
+    await recordings(p, 2);
+    await finishTurn(p);
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(2));
+    await recordings(p, 3);
+    await finishTurn(p);
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(3));
+    await recordings(p, 4);
+    expect(interpret).toHaveBeenCalledTimes(3);
+    expect(new Set(interpret.mock.calls.map((c) => (c as unknown[])[1])).size).toBe(3); // each its own request
+  });
+
+  it("never records while the reply is being said: the next turn waits for its last word", async () => {
+    const { speak, finish } = held();
+    const p = start({ speak, interpret: vi.fn(async () => saved()) });
+    await first();
+    await waitFor(() => expect(speak).toHaveBeenCalledWith(SAID, "hinglish"));
+    await stays(p, 1);
+    expect(pill()).toBeNull();
+    expect(document.querySelector(".vf-card")).toBeNull(); // no card through a turn going to plan (D-102)
+    await finish();
+    await recordings(p, 2);
+  });
+
+  it("stays out of a change waiting for its confirmation, and goes on once it is decided", async () => {
+    const decide = vi.fn(async () => undefined as Proposal | void);
+    const p = start({ decide, interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal: colgate30({ valueCheck: null } as Partial<Proposal>) })) });
+    await first();
+    await screen.findByRole("button", { name: /Haan/ });
+    await stays(p, 1);
+    fireEvent.click(screen.getByRole("button", { name: /Haan/ }));
+    await waitFor(() => expect(decide).toHaveBeenCalledTimes(1));
+    await recordings(p, 2);
+  });
+
+  it.each(["Stop listening.", "Bas", "Bas.", "Nahi", "बस", "band kar do"])("'%s' ends it: nothing is interpreted and the microphone stays off", async (words) => {
+    const interpret = vi.fn(async () => saved());
+    const transcribe = vi.fn<() => Promise<Transcription>>().mockResolvedValueOnce({ id: "t1", transcript: "Colgate 12 kar do" } as Transcription).mockResolvedValueOnce({ id: "t2", transcript: words } as Transcription);
+    const p = start({ interpret, transcribe: transcribe as never });
+    await first();
+    await recordings(p, 2);
+    await finishTurn(p);
+    await screen.findByText("Theek hai, bhaiya. Baat yahin khatam karte hain.");
+    expect(interpret).toHaveBeenCalledTimes(1);
+    await stays(p, 2);
+    expect(document.querySelector(".vf-session")).toBeNull();
+    expect(screen.getByText("Phir se shuru karne ke liye Listening dabaiye.")).toBeTruthy();
+    expect(pill()!.classList.contains("recording")).toBe(false);
+  });
+
+  it("End stops the recording without sending it, and nothing restarts; Listening starts again", async () => {
+    const interpret = vi.fn(async () => saved());
+    const p = start({ interpret });
+    await first();
+    await recordings(p, 2);
+    fireEvent.click(screen.getByRole("button", { name: "Baat khatam kijiye" }));
+    expect(p.mic.cancel).toHaveBeenCalled();
+    await stays(p, 2);
+    expect(interpret).toHaveBeenCalledTimes(1);
+    fireEvent.click(pill()!);
+    await recordings(p, 3);
+    expect(document.querySelector(".vf-session")).toBeTruthy();
+  });
+
+  it("End stops a reply being said, and nothing records after it", async () => {
+    const { speak } = held();
+    const p = start({ speak, interpret: vi.fn(async () => saved()) });
+    await first();
+    await waitFor(() => expect(speak).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Baat khatam kijiye" }));
+    await stays(p, 1);
+  });
+
+  it("End is there through every state of a turn", async () => {
+    let answer!: (o: Outcome) => void;
+    const p = start({ interpret: vi.fn(() => new Promise<Outcome>((r) => (answer = r))) });
+    await first();
+    await waitFor(() => expect(document.querySelector(".vf-session-state")?.textContent).toMatch(/\S/));
+    expect(screen.getByRole("button", { name: "Baat khatam kijiye" })).toBeTruthy();
+    await act(async () => answer(saved()));
+    await recordings(p, 2);
+    expect(screen.getByRole("button", { name: "Baat khatam kijiye" })).toBeTruthy();
+  });
+
+  it("a recording that fails to open ends it and says how to resume", async () => {
+    const interpret = vi.fn(async () => saved());
+    const p = start({ interpret });
+    await first();
+    await recordings(p, 2);
+    await finishTurn(p);
+    await waitFor(() => expect(interpret).toHaveBeenCalledTimes(2));
+    (p.startRecording as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("gone"), { name: "NotReadableError" }));
+    await waitFor(() => expect(document.querySelector(".vf-session")).toBeNull());
+    await screen.findByText("Phir se shuru karne ke liye Listening dabaiye.");
+    await stays(p, 3);
+  });
+
+  it("a microphone lost mid-sentence ends it: nothing is sent", async () => {
+    const interpret = vi.fn(async () => saved());
+    const p = start({ interpret });
+    await first();
+    await recordings(p, 2);
+    await act(async () => p.mic.interrupted!());
+    await waitFor(() => expect(document.querySelector(".vf-session")).toBeNull());
+    expect(interpret).toHaveBeenCalledTimes(1);
+    await stays(p, 2);
+  });
+
+  it("a failed save says so, never success, and stops: no recording opens on a failure", async () => {
+    const { speak, finish } = held();
+    const p = start({ speak, interpret: vi.fn(async () => { throw new ApiError("INTERNAL", "Something failed on the server."); }) });
+    await first();
+    await screen.findByText("Change save nahi ho paya. Ek baar phir try karenge?");
+    expect(speak.mock.calls.flat().join(" ")).not.toMatch(/ho gaya/i);
+    await finish();
+    await waitFor(() => expect(pill()).toBeTruthy());
+    await stays(p, 1);
+    await screen.findByText("Phir se shuru karne ke liye Listening dabaiye.");
+  });
+
+  it("a lost connection does not claim the change was not saved", async () => {
+    start({ interpret: vi.fn(async () => { throw new ApiError("NETWORK", "No connection."); }) });
+    await first();
+    await waitFor(() => expect(document.querySelector(".vf-session")).toBeNull());
+    expect(screen.queryByText("Change save nahi ho paya. Ek baar phir try karenge?")).toBeNull();
+  });
+
+  it("a reply that cannot be spoken does not stop the conversation", async () => {
+    const p = start({ speak: vi.fn(async () => { throw new Error("TTS down"); }), interpret: vi.fn(async () => saved()) });
+    await first();
+    await recordings(p, 2);
+  });
+
+  it("a reply that never reports its end does not hold the conversation", async () => {
+    vi.stubGlobal("Audio", class { onended = null; onerror = null; play() { return Promise.resolve(); } pause() {} });
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:reply", revokeObjectURL: () => {} }));
+    const p = start({ speak: vi.fn(async () => new Blob([new Uint8Array([1])], { type: "audio/mpeg" })), interpret: vi.fn(async () => saved("Ok")) });
+    await first();
+    await stays(p, 1);
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2), { timeout: 6000 });
+  }, 8000);
+
+  it("muted, the reply stays readable and the turn still opens", async () => {
+    localStorage.setItem("assistant-muted", "1");
+    const speak = vi.fn(async () => null);
+    const p = start({ speak, doneMs: 60, nextTurnMs: 30, interpret: vi.fn(async () => saved()) });
+    await first();
+    await screen.findByText(SAID);
+    expect(speak).not.toHaveBeenCalled();
+    await recordings(p, 2);
+    localStorage.removeItem("assistant-muted");
+  });
+
+  it("unclear words get a reply and it listens again; three in a row and it stops, so a noisy room cannot run on", async () => {
+    const interpret = vi.fn(async (): Promise<Outcome> => ({ status: "unsupported", reason: "x", transcript: "x" } as Outcome));
+    const p = start({ interpret });
+    await first();
+    await recordings(p, 2);
+    await finishTurn(p);
+    await recordings(p, 3);
+    await finishTurn(p);
+    await screen.findByText("Samajh nahi aaya, isliye sunna band kar diya.");
+    await stays(p, 3);
+    expect(interpret).toHaveBeenCalledTimes(3);
+  });
+
+  it("silence ends it and nothing is sent", async () => {
+    const p = start({ interpret: vi.fn(async () => saved()) });
+    await first();
+    await recordings(p, 2);
+    act(() => {
+      for (let t = 0; t <= 13000; t += 100) p.mic.level?.(0, t);
+    });
+    await screen.findByText("Kuch sunai nahi diya, isliye sunna band kar diya.");
+    await stays(p, 2);
+  });
+
+  it("a permission withdrawn mid-conversation ends it", async () => {
+    let change = () => {};
+    let state: "granted" | "denied" = "granted";
+    const microphone = { known: "granted" as const, current: async () => state, subscribe: (fn: () => void) => ((change = fn), () => {}), request: async () => {} };
+    const p = start({ microphone: microphone as never, interpret: vi.fn(async () => saved()) });
+    await first();
+    await recordings(p, 2);
+    state = "denied";
+    await act(async () => change());
+    await waitFor(() => expect(document.querySelector(".vf-session")).toBeNull());
+    expect(p.mic.cancel).toHaveBeenCalled();
+    await stays(p, 2);
+  });
+
+  it("a page out of sight does not open the microphone", async () => {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    const p = start({ interpret: vi.fn(async () => saved()) });
+    await first();
+    await waitFor(() => expect(document.querySelector(".vf-session")).toBeNull());
+    await stays(p, 1);
+    hidden.mockRestore();
+  });
+
+  it("speaks English to someone speaking English", async () => {
+    const said = "Done. Colgate 100g quantity updated. Anything else to change?";
+    setup({ nextTurnMs: 0, doneMs: 0, speak: vi.fn(async () => null), interpret: vi.fn(async () => saved(said, "en")) });
+    await speakCommand();
+    await screen.findByRole("button", { name: "End conversation" });
+  });
+
+  it("on Retailers the returning button is brought into view; on the Voice Assistant page it does not move the page", async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    const p = start({ inline: true, interpret: vi.fn(async () => saved()) });
+    await first();
+    await recordings(p, 2);
+    await waitFor(() => expect(scroll.mock.contexts).toContain(pill()));
+    cleanup();
+    scroll.mockClear();
+    const q = start({ interpret: vi.fn(async () => saved()) });
+    await first();
+    await recordings(q, 2);
+    expect(scroll.mock.contexts).not.toContain(pill());
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  });
+});
+
+describe("what ends a conversation (D-101)", () => {
+  it.each(["Stop listening", "stop listening.", "Bas", "bas!", "Bas kar do", "band karo", "nahi", "Nahi, bas", "kuch nahi", "बस", "नहीं", "ਬਸ", "That's all", "no", "nahi, bas theek hai.", "Nahi, bas sahi hai.", "Bas theek hai", "nahi bhaiya, ab kuch nahi", "नहीं, बस ठीक है।", "no thanks"])("'%s' does", (words) => {
+    expect(isEndPhrase(words)).toBe(true);
+  });
+  it.each(["Colgate band kar do", "Lux ki quantity bas 5 kar do", "Colgate nahi chahiye", "no Colgate", "stop the Colgate order", "Bas 5 kar do", "", "theek hai", "Colgate theek hai", "nahi Colgate 5 kar do", "aur kuch change karna hai", "bas Lux theek hai"])("'%s' does not: it is a command", (words) => {
+    expect(isEndPhrase(words)).toBe(false);
+  });
+});
+
 describe("undo after a confirmed change (D-097)", () => {
   const proposal = () => colgate30({ valueCheck: null } as Partial<Proposal>);
   const ask = async (decide: ReturnType<typeof vi.fn>) => {
-    const p = setup({ interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal: proposal() })), decide: decide as never });
+    const p = setup({ doneMs: 0, interpret: vi.fn(async (): Promise<Outcome> => ({ status: "proposal_created", proposal: proposal() })), decide: decide as never });
     await speakCommand();
     await waitFor(() => expect(document.querySelector(".vf-confirm")).toBeTruthy());
     return p;
@@ -1562,6 +1832,7 @@ describe("undo after a confirmed change (D-097)", () => {
   it("a confirmed change offers Undo, as one applied at once does", async () => {
     const p = await ask(vi.fn(async () => proposal()));
     fireEvent.click(document.querySelector(".vf-confirm .btn.primary")!);
+    await endConversation();
     const undo = await screen.findByRole("button", { name: "Undo" });
     fireEvent.click(undo);
     await waitFor(() => expect(p.command).toHaveBeenCalledWith("undo", undefined));
@@ -1596,8 +1867,11 @@ describe("two possible quantities (D-096)", () => {
     await screen.findByRole("dialog");
     return p;
   };
-  /** The dialog's own listening, which starts once the question has been said. */
-  const listening = async (p: ReturnType<typeof setup>) => waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+  /** Speaking the answer starts with a click, like every recording (D-100). */
+  const listening = async (p: ReturnType<typeof setup>) => {
+    fireEvent.click(await screen.findByRole("button", { name: "Say it instead" }));
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+  };
   const answer = async (p: ReturnType<typeof setup>) => {
     await listening(p);
     await act(async () => p.mic.autoStop!());
@@ -1659,14 +1933,14 @@ describe("two possible quantities (D-096)", () => {
     await waitFor(() => expect(said(p.speak)).toContain("Ho gaya, bhaiya."));
   });
 
-  it("listens only after the question has been said, never over it", async () => {
+  it("does not record by itself once the question has been said: the answer starts with a click (D-100)", async () => {
     let finish!: (v: null) => void;
     const speak = vi.fn(() => new Promise<null>((r) => (finish = r)));
     const p = await open({ speak });
     await waitFor(() => expect(speak).toHaveBeenCalledTimes(1));
-    await new Promise((r) => setTimeout(r, 30));
-    expect(p.startRecording).toHaveBeenCalledTimes(1); // the command itself
     await act(async () => finish(null));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(p.startRecording).toHaveBeenCalledTimes(1); // the command itself
     await listening(p);
   });
 
@@ -1674,7 +1948,7 @@ describe("two possible quantities (D-096)", () => {
     const interpret = vi.fn<() => Promise<Outcome>>().mockResolvedValueOnce(asked()).mockResolvedValueOnce(notOffered());
     const p = await open({ interpret });
     await answer(p);
-    expect(await screen.findByText("I didn't catch that. Say 30 or 32, or tap one.")).toBeTruthy();
+    await waitFor(() => expect(document.querySelector(".quantity-error")?.textContent).toBe("I didn't catch that. Say 30 or 32, or tap one."));
     expect(dialog()).toBeTruthy();
     expect(choices().map((b) => b.textContent)).toEqual(["30", "32"]);
     expect(p.command).not.toHaveBeenCalled();
@@ -1737,7 +2011,7 @@ describe("two possible quantities (D-096)", () => {
     const command = vi.fn<(t: string, e?: { requestId?: string }) => Promise<Outcome>>().mockRejectedValueOnce(Object.assign(new Error("No connection"), { code: "NETWORK" })).mockResolvedValueOnce(saved());
     const p = await open({ command: command as never });
     fireEvent.click(choices()[1]);
-    await screen.findByText("That did not save. Tap a number to try again.");
+    await screen.findByText("That change wasn't saved. Shall we try again?");
     expect(dialog()).toBeTruthy();
     expect(said(p.speak).join(" ")).not.toMatch(/ho gaya/i);
     expect(choices()[1].disabled).toBe(false);

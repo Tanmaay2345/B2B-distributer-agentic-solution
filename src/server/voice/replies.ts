@@ -125,17 +125,22 @@ const at = (l: L, retailer: string | null) => (retailer ? (l === "en" ? ` at ${r
 
 /** "Done! …" after a change was saved. */
 /**
- * Said aloud once the server has saved the change, and only then: the table has already shown what changed, so this is
- * a word of completion and not a report (D-094). Only ever built from an applied result. A table per language, so adding
+ * Said aloud once the server has saved the change, and only then. Only ever built from an applied result (D-094). A table per language, so adding
  * a language to `ReplyLanguage` will not compile until it has its words.
  */
 const COMPLETE: Record<L, string> = { en: "Done.", hi: "हो गया, भैया।", hinglish: "Ho gaya, bhaiya.", pa: "ਹੋ ਗਿਆ ਜੀ।", "pa-en": "Ho gaya ji." };
 const UNDONE: Record<L, string> = { en: "Done, that's undone.", hi: "वापस कर दिया, भैया।", hinglish: "Undo ho gaya, bhaiya.", pa: "ਵਾਪਸ ਕਰ ਦਿੱਤਾ ਜੀ।", "pa-en": "Undo ho gaya ji." };
-export function completionSpoken(l: L, f: ChangeFacts): string {
+/** Closes the turn: the microphone stays off until the person presses the button again (D-100). */
+const ANOTHER: Record<L, string> = { en: "Anything else to change?", hi: "और कुछ change करना है?", hinglish: "Aur kuch change karna hai?", pa: "ਹੋਰ ਕੁਝ change ਕਰਨਾ ਹੈ?", "pa-en": "Hor kuch change karna hai?" };
+function saidDone(l: L, f: ChangeFacts): string {
   if (f.kind === "undo" || f.kind === "restore") return UNDONE[l];
-  if (l === "en" && f.kind === "update" && f.product) return `Done. ${f.product} ${fieldOf(f.field).word.en} updated.`;
-  return COMPLETE[l];
+  if (f.kind !== "update" || !f.product) return COMPLETE[l];
+  const { word, g } = fieldOf(f.field);
+  if (l === "en") return `Done. ${f.product} ${word.en} updated.`;
+  return `${COMPLETE[l]} ${f.product} ${OF[l][g]} ${word[l]} update ${DID[l][g]}${l === "hi" || l === "pa" ? "।" : "."}`;
 }
+/** One utterance, so a turn costs one paid speech request and the two sentences can never overlap. */
+export const completionSpoken = (l: L, f: ChangeFacts): string => `${saidDone(l, f)} ${ANOTHER[l]}`;
 
 /** Said aloud as the two choices open (D-096): the question itself, and a word that says it can be answered by voice. */
 export function whichQuantitySpoken(l: L, [a, b]: string[]): string {

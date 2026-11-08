@@ -27,6 +27,8 @@ export function ChoiceDialog({
   onChoose,
   onListen,
   onCancel,
+  endLabel,
+  onEnd,
 }: {
   words: QuantityWords;
   title: string;
@@ -45,6 +47,9 @@ export function ChoiceDialog({
   /** Listen for the answer again; absent when it cannot be spoken. */
   onListen?: () => void;
   onCancel: () => void;
+  /** Ends the whole conversation, for as long as one is running (D-101). */
+  endLabel?: string;
+  onEnd?: () => void;
 }) {
   return (
     <ConfirmDialog title={title} question={about ?? ""} cancelLabel={words.back} focusField footnote={null} busy={busy} onCancel={onCancel}>
@@ -83,6 +88,7 @@ export function ChoiceDialog({
           <p className="quantity-error">{error}</p>
         ) : null}
         {!busy && !listening && onListen && <button type="button" className="btn link" onClick={onListen}>{words.speak}</button>}
+        {onEnd && <button type="button" className="btn link vf-dialog-end" onClick={onEnd}>{endLabel}</button>}
       </div>
     </ConfirmDialog>
   );

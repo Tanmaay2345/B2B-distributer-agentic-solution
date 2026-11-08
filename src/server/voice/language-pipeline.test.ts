@@ -112,21 +112,20 @@ describe("the full pipeline answers in the language of the command", () => {
     await say(a, id, "Raju General Store vich Colgate di quantity 32 kar deo");
     const undone = await a.interpretCommand(id, { text: "undo", directApply: true, context: { lastLanguage: "pa-en", tapped: true } });
     expect(undone.language).toMatchObject({ reply: "pa-en", source: "previous" });
-    expect(undone.reply?.spoken).toBe("Undo ho gaya ji.");
+    expect(undone.reply?.spoken).toBe("Undo ho gaya ji. Hor kuch change karna hai?");
   });
 
   it.each<[string, ReplyLanguage, string]>([
-    ["Change Colgate quantity to 32 for Raju General Store", "en", "Done. Colgate 100g quantity updated."],
-    ["Raju General Store mein Colgate ki quantity battees kar do", "hi", "हो गया, भैया।"],
-    ["Raju General Store mein Colgate ki quantity 32 kar do", "hinglish", "Ho gaya, bhaiya."],
-    ["Raju General Store vich Colgate di quantity battī kar deo", "pa", "ਹੋ ਗਿਆ ਜੀ।"],
-    ["Raju General Store vich Colgate di quantity 32 kar deo", "pa-en", "Ho gaya ji."],
-  ])("once saved, the spoken reply is short and in the language of the command: %s (D-094)", async (sentence, language, spoken) => {
+    ["Change Colgate quantity to 32 for Raju General Store", "en", "Done. Colgate 100g quantity updated. Anything else to change?"],
+    ["Raju General Store mein Colgate ki quantity battees kar do", "hi", "हो गया, भैया। Colgate 100g की quantity update कर दी है। और कुछ change करना है?"],
+    ["Raju General Store mein Colgate ki quantity 32 kar do", "hinglish", "Ho gaya, bhaiya. Colgate 100g ki quantity update kar di hai. Aur kuch change karna hai?"],
+    ["Raju General Store vich Colgate di quantity battī kar deo", "pa", "ਹੋ ਗਿਆ ਜੀ। Colgate 100g ਦੀ quantity update ਕਰ ਦਿੱਤੀ ਹੈ। ਹੋਰ ਕੁਝ change ਕਰਨਾ ਹੈ?"],
+    ["Raju General Store vich Colgate di quantity 32 kar deo", "pa-en", "Ho gaya ji. Colgate 100g di quantity update kar ditti hai. Hor kuch change karna hai?"],
+  ])("once saved, the spoken reply closes the turn in the language of the command: %s (D-100)", async (sentence, language, spoken) => {
     const { a, id } = await setup();
     const o = await say(a, id, sentence);
     expect(o.status).toBe("applied");
     expect(o.reply).toMatchObject({ language, spoken });
-    expect(o.reply!.text.length).toBeGreaterThan(spoken.length); // the card keeps the full sentence
   });
 
   it("a change waiting for confirmation is never spoken as done, in any language (D-094)", async () => {
@@ -139,7 +138,13 @@ describe("the full pipeline answers in the language of the command", () => {
 
   it("the words of completion exist in every language: Hindi and Punjabi in their own scripts (D-094)", () => {
     const facts = { kind: "update", product: "Colgate", retailer: "Raju", toRetailer: null, field: "quantity", before: "24", after: "32" } as const;
-    expect(REPLY_LANGUAGES.map((l) => completionSpoken(l, facts))).toEqual(["Done. Colgate quantity updated.", "हो गया, भैया।", "Ho gaya, bhaiya.", "ਹੋ ਗਿਆ ਜੀ।", "Ho gaya ji."]);
+    expect(REPLY_LANGUAGES.map((l) => completionSpoken(l, facts))).toEqual([
+      "Done. Colgate quantity updated. Anything else to change?",
+      "हो गया, भैया। Colgate की quantity update कर दी है। और कुछ change करना है?",
+      "Ho gaya, bhaiya. Colgate ki quantity update kar di hai. Aur kuch change karna hai?",
+      "ਹੋ ਗਿਆ ਜੀ। Colgate ਦੀ quantity update ਕਰ ਦਿੱਤੀ ਹੈ। ਹੋਰ ਕੁਝ change ਕਰਨਾ ਹੈ?",
+      "Ho gaya ji. Colgate di quantity update kar ditti hai. Hor kuch change karna hai?",
+    ]);
   });
 
 
