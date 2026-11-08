@@ -88,7 +88,8 @@ const errorText = (e: ApiError) => [e.message, recoveryHint(e.code)].filter(Bool
 /** Failures worth sending the same recording or transcription again for; anything else asks the employee to speak again. */
 const TRANSIENT = new Set(["NETWORK", "SPEECH_FAILED", "RATE_LIMITED", "INTERNAL", "SERVICE_UNAVAILABLE"]);
 /** The shared microphone messages offer typing instead, which this screen does not have. */
-const noTyping = (message: string) => message.replace(/,? or type the command instead/i, "").replace(/\s*Type the command instead\./i, "");
+// There is nothing to type into here, so advice to type is dropped, with or without "instead" (D-105).
+const noTyping = (message: string) => message.replace(/,? or type the command(?: instead)?/i, "").replace(/\s*Type the command instead\./i, "");
 const MUTE_KEY = "assistant-muted";
 /** Listening for the answer to two choices (D-096): one short phrase, so it ends soon after it, and it gives up sooner. */
 const ANSWER_ENDPOINT: Partial<EndpointConfig> = { endOfSpeechMs: 1400, noSpeechTimeoutMs: 7000, maxRecordingMs: 10000 };
@@ -527,8 +528,9 @@ export function ConversationPanel({
   const errorReply = (err: ApiError, saving = false): Reply => {
     const l = lastLanguage.current ?? replyLang; // this render may predate the words just heard
     // A lost connection cannot say whether it saved, so it does not claim it did not; the retry is safe either way.
-    if (saving && err.code !== "NETWORK") return { text: sayIn(l).quantity.saveFailed, tone: "error", detail: errorText(err) };
-    return { text: sayIn(l).error(errorText(err)), tone: "error", detail: errorDetailShown(l) ? errorText(err) : null };
+    const why = noTyping(errorText(err));
+    if (saving && err.code !== "NETWORK") return { text: sayIn(l).quantity.saveFailed, tone: "error", detail: why };
+    return { text: sayIn(l).error(why), tone: "error", detail: errorDetailShown(l) ? why : null };
   };
 
   /** An error is said and shown; Retry sends the same recording or command again when that can help. */
@@ -1042,7 +1044,12 @@ export function ConversationPanel({
   // While the prompt is open and the stream is opening, the button keeps saying what it was asked to do.
   const label = voiceLabel({ phase, task: scene.task, voiceEnabled, replyTone: reply?.tone, microphone: askingNow ? "prompt" : mic.state });
   const micAllowed = mic.state === "granted" && !askingNow;
-  const buttonLabel = readyLabel && phase === "ready" && !session && label === voiceLabel({ phase: "ready", task: null, voiceEnabled: true }) ? readyLabel : label;
+  // With its own name (D-104) the button says it whenever nothing is running: once a conversation has ended, also on a
+  // turn's outcome ("Couldn't complete that action", "Done", "I need a little more information"), which stays beside it in the status line (D-105). A microphone
+  // that must still be allowed, or is unavailable, keeps saying so.
+  // A spoken question left open by End ("asking") is resting too: the next click starts a conversation that can answer it.
+  const resting = phase === "ready" || phase === "done" || phase === "info" || phase === "notice" || phase === "error" || phase === "asking";
+  const buttonLabel = readyLabel && resting && !session && voiceEnabled && voiceLabel({ phase: "ready", task: null, voiceEnabled: true, microphone: askingNow ? "prompt" : mic.state }) === "Listening" ? readyLabel : label;
   // Opened by its own button (D-104): once the browser has said whether the microphone may be used, and the server whether
   // voice is on, the first turn starts as a click on the button would, asking for the microphone first if needed. Once only.
   const startedOnOpen = useRef(!startOnOpen);

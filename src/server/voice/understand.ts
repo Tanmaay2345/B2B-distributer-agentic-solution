@@ -329,6 +329,21 @@ export function understandCommand(text: string, context: InterpretContext & { fo
   if (!productRef) return { kind: "ask", missing: "product", reason: `Which product${retailerName ? ` at ${retailerName}` : ""}? Say the product name.`, carry: outCarry };
   const line = productName ? context.products.find((x) => x.name === productName && (!retailerName || x.retailer === retailerName)) : undefined;
   const f: Field = field ?? "quantity";
+  // A unit is a word, not a number ("Maggi ka unit piece kar do"): found among the words heard, or asked for (D-105).
+  // The server still asks before saving a unit change.
+  if (f === "unit") {
+    const unitWord = tokens.find((t, i) => !used.has(i) && FIELD_WORDS[t] !== "unit" && normaliseUnit(t) !== null);
+    const unit = unitWord ? normaliseUnit(unitWord) : null;
+    if (!unit) return { kind: "ask", missing: "unit", reason: `Which unit should ${productName ?? "this line"} be in — boxes, packets or pieces?`, carry: { ...outCarry, field: "unit" } };
+    return {
+      kind: "action",
+      action: { action: "update_order_line", product: productRef, field: "unit", new_value: unit, ...(retailerName ? { retailer: retailerName } : {}) },
+      certain: !product?.ambiguous && !retailer?.ambiguous && !unknownRetailer && !unknownProduct,
+      notes,
+      alternatives: [],
+      carry: { ...outCarry, field: "unit", value: unit },
+    };
+  }
   if (!value) {
     const what = f === "selling_rate" ? "rate" : "quantity";
     return { kind: "ask", missing: "value", reason: `What should the ${what} of ${productName ?? "this line"} be? Say the number.`, carry: { ...outCarry, field: f } };

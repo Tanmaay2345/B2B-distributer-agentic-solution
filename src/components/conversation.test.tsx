@@ -277,6 +277,19 @@ describe("voice-first screen (D-078)", () => {
     expect(p.interpret).not.toHaveBeenCalled();
   });
 
+  // Found in the end-to-end journey (D-105): the server's "Record again, or type the command." reached the screen,
+  // though there is nothing to type into here.
+  it("an empty recording is explained without advising to type, and nothing is interpreted", async () => {
+    const transcribe = vi.fn(async () => {
+      throw Object.assign(new Error("empty"), { code: "EMPTY_FILE", message: "The recording contains no sound. Record again, or type the command." });
+    });
+    const p = setup({ transcribe });
+    await speakCommand();
+    await screen.findByText(/The recording contains no sound\. Record again\./);
+    expect(document.body.textContent).not.toMatch(/type the command/i);
+    expect(p.interpret).not.toHaveBeenCalled();
+  });
+
   it("a network failure while transcribing: Try again sends the same recording with the same request id", async () => {
     let fail = true;
     const transcribe = vi.fn(async (_a: Uint8Array, _r?: string) => {
@@ -2240,6 +2253,27 @@ describe("the Assistant button on Retailers opens the microphone where it stands
     await waitFor(() => expect(pillText()).toBe("Assistant"));
     expect(document.querySelector(".vf-stopped")?.textContent).toMatch(/Assistant (dabaiye|to start again)/); // names the button as it reads
     expect(p.interpret).not.toHaveBeenCalled();
+    fireEvent.click(document.querySelector(".vf-pill")!);
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+  });
+
+  // Found in the end-to-end journey (D-105): End pressed while a "not found" or saved reply was being said left the
+  // button on that turn's outcome ("Couldn't complete that action", "Done") instead of the Assistant button.
+  it.each([
+    ["a command that changed nothing", (): Outcome => ({ status: "clarification_required", slot: "product", query: "bournvita", reason: "not_found", candidates: [], message: 'No product called "bournvita". Nothing was changed.', transcript: "Bournvita 5", understood: "", action: {} as never, clarificationId: null, expiresAt: null, reply: { text: "nahi mila", spoken: "nahi mila", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } } as Outcome)],
+    ["a saved change", saved],
+    ["a question with no number heard", (): Outcome => ({ status: "ask", missing: "value", message: "How many?", carry: { action: "update", product: "colgate", field: "quantity" }, transcript: "Colgate badha do", reply: { text: "kitni?", spoken: "kitni?", language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } } as Outcome)],
+  ])("End during the reply to %s: the button says Assistant again, and a click starts the next conversation", async (_name, outcome) => {
+    const ends: (() => void)[] = [];
+    const speak = vi.fn(() => new Promise<null>((r) => ends.push(() => r(null))));
+    const p = opened({ speak, interpret: vi.fn(async () => outcome()) });
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+    await act(async () => p.mic.autoStop!());
+    await waitFor(() => expect(speak).toHaveBeenCalled());
+    fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>(".vf-session .btn")!));
+    await waitFor(() => expect(document.querySelector(".vf-session")).toBeNull());
+    await waitFor(() => expect(pillText()).toBe("Assistant"));
+    expect(p.startRecording).toHaveBeenCalledTimes(1);
     fireEvent.click(document.querySelector(".vf-pill")!);
     await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
   });

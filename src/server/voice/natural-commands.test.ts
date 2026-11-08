@@ -247,6 +247,30 @@ const speak = async (a: Api, id: string, sentence: string, extra: { requestId?: 
 };
 const audit = async (a: Api, id: string) => (await a.audit(id)).map((e) => `${e.actor.via}:${e.action}`);
 
+// Found in the end-to-end journey (D-105): a unit said in Hinglish was taken for a missing number, and the person was
+// asked "What should the quantity be?" for a unit change.
+describe("a unit change said in Hinglish (D-105)", () => {
+  const UNIT = (unit: string) => ({ action: "update_order_line", retailer: "Raju General Store", product: "Colgate 100g", field: "unit", new_value: unit });
+  it.each([
+    ["Raju General Store mein Colgate ka unit box kar do", "box"],
+    ["Raju General Store mein Colgate ki unit packet kar do", "packet"],
+    ["Colgate ka unit Raju General Store mein pcs kar do", "piece"],
+    ["Raju General Store ke Colgate ki unit case kar dijiye", "case"],
+  ])("%j → the unit of Colgate 100g at Raju General Store becomes %s", (text, unit) => {
+    expect(understandCommand(text, DOC)).toMatchObject({ kind: "action", action: UNIT(unit) });
+  });
+
+  it("no unit word: asks which unit, never for a number", () => {
+    const o = understandCommand("Raju General Store mein Colgate ka unit change kar do", DOC);
+    expect(o).toMatchObject({ kind: "ask", missing: "unit", carry: { field: "unit" } });
+    expect(o && "reason" in o ? o.reason : "").not.toMatch(/quantity|number/i);
+  });
+
+  it("a quantity with a unit after the number is still a quantity change", () => {
+    expect(understandCommand("Raju General Store mein Colgate 32 piece kar do", DOC)).toMatchObject({ kind: "action", action: { field: "quantity", new_value: "32" } });
+  });
+});
+
 describe("voice-first: a complete, clear command is applied at once (D-079)", () => {
   it("'Raju General Store mein Colgate ki quantity 24 se 32 kar do' → applied, audited, no second confirmation or typing", async () => {
     const { a, id } = await setup();
@@ -392,6 +416,16 @@ describe("voice-first: a complete, clear command is applied at once (D-079)", ()
       expect(await qty(a, id, "Colgate 100g")).toBe(32);
       expect(await saves(a, id)).toBe(1);
       expect((await a.openProposals(id)).proposals).toEqual([]);
+    });
+
+    it("a unit said in Hinglish becomes a change that asks first; nothing is saved before it (D-105)", async () => {
+      const { a, id } = await setup();
+      const before = await lines(a, id);
+      const o = await say(a, id, "Raju General Store mein Colgate ka unit box kar do");
+      if (o.status !== "proposal_created") throw new Error(`${o.status}: ${"message" in o ? o.message : ""}`);
+      expect(o.proposal.action).toMatchObject({ field: "unit", new_value: "box" });
+      expect(await lines(a, id)).toEqual(before);
+      expect(await saves(a, id)).toBe(0);
     });
 
     it.each([[0], [1]])("the same product at two retailers: choice %i saves that row at once, and nothing before it", async (i) => {
