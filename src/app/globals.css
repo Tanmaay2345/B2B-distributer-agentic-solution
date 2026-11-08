@@ -569,6 +569,16 @@ table.grid td.num, table.grid th.num { text-align: right; }
    as it does on the Voice Assistant page so the question stays in view while the tables scroll. Tables keep their look. */
 .agent-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .agent-head h2 { margin: 0; }
+/* Retailers (D-104): one Assistant button, centred in its card, which becomes the Listening button in place. Approval,
+   correction and cancelling sit under it in "Review and approve". */
+.agent-unified .agent-voice { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px 0 6px; }
+.agent-unified .agent-voice.open { align-items: stretch; padding-top: 0; }
+.agent-unified .agent-voice.open .vf-inline { margin-bottom: 0; }
+.agent-unified .agent-close { align-self: center; }
+.agent-more { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
+.agent-more > summary { cursor: pointer; font-weight: 500; }
+.agent-more > summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
+.agent-more-body { margin-top: 12px; }
 /* The conversation's state and its End control, in view wherever the page has scrolled (D-101). */
 .vf-session { position: fixed; z-index: 31; top: 12px; right: 16px; display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 32px); padding: 6px 8px 6px 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface, #fff); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12); }
 .vf-session-state { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; color: var(--text); }

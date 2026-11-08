@@ -7,14 +7,26 @@ import type { Ref } from "react";
  * loop only while the microphone is really recording. The words come from `voiceLabel`, so they say what is really
  * happening; `actionLabel` is what a click would do, when a click is possible.
  */
-export function ListeningButton({ ref, label, recording, held, disabled, unavailable, actionLabel, onClick }: { ref?: Ref<HTMLButtonElement>; label: string; recording: boolean; held: boolean; disabled: boolean; unavailable: boolean; actionLabel: string; onClick: () => void }) {
+export function ListeningButton({ ref, label, recording, held, disabled, unavailable, actionLabel, expanded, onClick }: {
+  ref?: Ref<HTMLButtonElement>;
+  label: string;
+  recording: boolean;
+  held: boolean;
+  disabled: boolean;
+  unavailable: boolean;
+  actionLabel: string;
+  /** Set where the button opens the assistant rather than recording (Retailers, D-104): it then reports that, not a pressed state. */
+  expanded?: boolean;
+  onClick: () => void;
+}) {
   return (
     <button
       ref={ref}
       type="button"
       className={["vf-pill", recording ? "recording" : "", held ? "held" : "", unavailable ? "unavailable" : ""].filter(Boolean).join(" ")}
       disabled={disabled}
-      aria-pressed={recording}
+      aria-pressed={expanded === undefined ? recording : undefined}
+      aria-expanded={expanded}
       aria-label={!label ? "Checking the microphone" : disabled || !actionLabel ? label : `${label}, ${actionLabel}`}
       onClick={onClick}
     >

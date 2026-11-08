@@ -6,6 +6,7 @@ import type { ProposedAction } from "@/domain/orders";
 import type { ReviewOp } from "@/domain/review";
 import type { LineComparison, Field, FieldSnapshot, Issue, OrderDraft, Presence, ProductRow, RetailerGroup, ReviewState, RowFieldKey } from "@/domain/types";
 import { formatDate } from "./api";
+import { ListeningButton } from "./listening-button";
 import type { FeedbackCell, FeedbackCells } from "./row-feedback";
 
 export type RunOp = (op: ReviewOp) => Promise<void>;
@@ -213,7 +214,10 @@ function RowsTable({
   readOnly = false,
   comparisons,
   agentRows,
+  itemMarker = true,
 }: {
+  /** The green dot before each product name; Retailers shows the name alone. */
+  itemMarker?: boolean;
   /** How each line compares with the retailer's earlier records (D-083). */
   comparisons?: Record<string, LineComparison>;
   /** Prefix that makes every control's accessible name unique on the page. */
@@ -281,8 +285,10 @@ function RowsTable({
                   <td key={c.key} className={[ci > 0 ? "divided" : "", fbClass(row.id, c.key)].filter(Boolean).join(" ") || undefined}>
                     {ci === 0 ? (
                       <div className="item">
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src="/figma/dot.png" alt="" width={12} height={12} />
+                        {itemMarker && (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src="/figma/dot.png" alt="" width={12} height={12} />
+                        )}
                         {cell}
                         <ComparisonTag comparison={comparisons?.[row.id]} />
                       </div>
@@ -338,6 +344,7 @@ export function ReviewEditor({
   activeRowId,
   readOnly = false,
   agentRows,
+  itemMarker = true,
 }: {
   review: ReviewState;
   issues: Issue[];
@@ -356,6 +363,8 @@ export function ReviewEditor({
   readOnly?: boolean;
   /** The agent's work over the lines (D-088, D-090). */
   agentRows?: ReadonlyMap<string, AgentRowState>;
+  /** The green dot before each product name; Retailers leaves it out (D-104). */
+  itemMarker?: boolean;
 }) {
   if (readOnly) disabled = true;
   const unassigned = review.rows.filter((r) => r.groupId === null);
@@ -370,7 +379,7 @@ export function ReviewEditor({
             </span>
           </div>
           <div className="group-body">
-            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} agentRows={agentRows} />
+            <RowsTable context="Unassigned" rows={unassigned} groups={review.groups} issues={issues} disabled={disabled} run={run} comparisons={review.understanding?.comparisons} feedback={feedback} activeRowId={activeRowId} readOnly={readOnly} agentRows={agentRows} itemMarker={itemMarker} />
           </div>
         </div>
       )}
@@ -438,6 +447,7 @@ export function ReviewEditor({
                 activeRowId={activeRowId}
                 readOnly={readOnly}
                 agentRows={agentRows}
+                itemMarker={itemMarker}
               />
               {!readOnly && (
                 <button className="btn" disabled={disabled} onClick={() => fire(run, { op: "add_row", groupId: g.id })}>
@@ -490,7 +500,10 @@ export function AgentPanel({
   blockedReason,
   assistant,
 }: {
-  /** The voice assistant in this section (Retailers, D-097): a button, then the same panel as the Voice Assistant page. */
+  /**
+   * Retailers (D-104): one Assistant button that opens the microphone where it stands, then the same panel as the Voice
+   * Assistant page. Approval, correction and cancelling move under it, into "Review and approve".
+   */
   assistant?: { open: boolean; canClose: boolean; onToggle: () => void; panel: React.ReactNode };
   proposed: ProposedAction;
   busy: boolean;
@@ -501,17 +514,8 @@ export function AgentPanel({
   onRequestCorrection: () => void;
   correcting: boolean;
 }) {
-  return (
-    <section className="panel agent" aria-labelledby="agent-h" aria-live={assistant?.open ? undefined : "polite"}>
-      <div className="agent-head">
-        <h2 id="agent-h">Assistant</h2>
-        {assistant && (
-          <button type="button" className="btn" aria-expanded={assistant.open} disabled={assistant.open && !assistant.canClose} onClick={assistant.onToggle}>
-            {assistant.open ? "Close assistant" : "Assistant"}
-          </button>
-        )}
-      </div>
-      {assistant?.open && assistant.panel}
+  const orderActions = (
+    <>
       <div className="msg">{proposed.message}</div>
       {correcting && (
         <div className="msg">
@@ -538,6 +542,43 @@ export function AgentPanel({
         <p className="small muted">Approve is available once every item under &ldquo;Needs your input&rdquo; is resolved.</p>
       )}
       {proposed.canConfirm && blockedReason && <p className="small muted">{blockedReason}</p>}
+    </>
+  );
+
+  if (!assistant) {
+    return (
+      <section className="panel agent" aria-labelledby="agent-h" aria-live="polite">
+        <div className="agent-head">
+          <h2 id="agent-h">Assistant</h2>
+        </div>
+        {orderActions}
+      </section>
+    );
+  }
+
+  const readiness = !proposed.canConfirm ? "Needs your input first" : blockedReason ? "Decide on the proposed changes first" : "Ready to approve";
+  return (
+    <section className="panel agent agent-unified" aria-labelledby="agent-h">
+      <h2 id="agent-h" className="visually-hidden">Assistant</h2>
+      {assistant.open ? (
+        <div className="agent-voice open">
+          {assistant.panel}
+          <button type="button" className="btn link agent-close" disabled={!assistant.canClose} onClick={assistant.onToggle}>
+            Close assistant
+          </button>
+        </div>
+      ) : (
+        <div className="agent-voice">
+          {/* Nothing voice-related is loaded or asked of the browser before this is pressed (D-097). */}
+          <ListeningButton label="Assistant" recording={false} held={false} disabled={false} unavailable={false} actionLabel="" expanded={false} onClick={assistant.onToggle} />
+        </div>
+      )}
+      <details className="agent-more" open={correcting || undefined}>
+        <summary>
+          Review and approve <span className="small muted agent-readiness" aria-live="polite">· {readiness}</span>
+        </summary>
+        <div className="agent-more-body">{orderActions}</div>
+      </details>
     </section>
   );
 }

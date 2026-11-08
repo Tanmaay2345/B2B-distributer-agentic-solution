@@ -151,6 +151,8 @@ export function ConversationPanel({
   doneMs = DONE_MS,
   nextTurnMs = AFTER_SPEECH_MS,
   inline = false,
+  startOnOpen = false,
+  readyLabel,
 }: {
   review: ReviewState;
   issues: Issue[];
@@ -198,6 +200,10 @@ export function ConversationPanel({
   nextTurnMs?: number;
   /** Inside another section (Retailers, D-097): the button sits there until the agent is at work, then docks as usual. */
   inline?: boolean;
+  /** The click that opened this panel is the click that starts listening (Retailers' Assistant button, D-104). */
+  startOnOpen?: boolean;
+  /** The button's word while nothing is running, in place of "Listening" (Retailers: "Assistant", D-104). */
+  readyLabel?: string;
 }) {
   /** The language of the latest reply: what a command with no language signal ("Colgate 32") keeps. */
   const [lastReply, setLastReply] = useState<ReplyLanguage | null>(null);
@@ -387,7 +393,8 @@ export function ConversationPanel({
   function stopSession(why?: string) {
     sessionRef.current = false;
     setSession(false);
-    const { resume } = sessionWords();
+    // The note names the button as it reads (Retailers: "Assistant", D-104).
+    const resume = readyLabel ? sessionWords().resume.replace("Listening", readyLabel) : sessionWords().resume;
     setStoppedNote(why ? `${why} ${resume}` : resume);
   }
 
@@ -1035,6 +1042,17 @@ export function ConversationPanel({
   // While the prompt is open and the stream is opening, the button keeps saying what it was asked to do.
   const label = voiceLabel({ phase, task: scene.task, voiceEnabled, replyTone: reply?.tone, microphone: askingNow ? "prompt" : mic.state });
   const micAllowed = mic.state === "granted" && !askingNow;
+  const buttonLabel = readyLabel && phase === "ready" && !session && label === voiceLabel({ phase: "ready", task: null, voiceEnabled: true }) ? readyLabel : label;
+  // Opened by its own button (D-104): once the browser has said whether the microphone may be used, and the server whether
+  // voice is on, the first turn starts as a click on the button would, asking for the microphone first if needed. Once only.
+  const startedOnOpen = useRef(!startOnOpen);
+  useEffect(() => {
+    if (startedOnOpen.current || mic.state === "checking" || disabled) return;
+    startedOnOpen.current = true;
+    if (!voiceEnabled || mic.state === "unavailable" || phase !== "ready") return;
+    void (mic.state === "granted" ? startListening() : askForMicrophone());
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs until the first turn has been started
+  }, [mic.state, disabled, voiceEnabled]);
   // Once the command has been sent the agent is the focus (D-094): the button goes, the status takes its place, and the
   // card steps aside while the work runs. It stays hidden through the spoken reply, then the screen is ready again.
   const agentWorking = phase === "transcribing" || phase === "thinking" || phase === "applying";
@@ -1129,7 +1147,7 @@ export function ConversationPanel({
         ) : (
           <ListeningButton
             ref={pill}
-            label={label}
+            label={buttonLabel}
             recording={listening}
             held={Boolean(paused)}
             disabled={listening ? false : !micUsable || mic.state === "checking" || askingNow}

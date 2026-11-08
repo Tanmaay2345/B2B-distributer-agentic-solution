@@ -25,7 +25,7 @@ import type { AuditEvent } from "@/domain/types";
 import type { ActionOutcome, BatchView, ProposalDecision, WorkspaceData } from "@/server/service";
 import type { ReplyLanguage } from "@/server/voice/language";
 import type { Carry } from "@/server/voice/understand";
-import { DOCUMENTS_HREF, conversationHref, documentHref } from "@/components/opening";
+import { DOCUMENTS_HREF, documentHref } from "@/components/opening";
 import { ConversationPanel, type HeardLanguage, type LanguageExtra } from "@/components/conversation";
 import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversation-text";
 import { fieldAnchor } from "@/components/review";
@@ -468,12 +468,16 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
         attentionGroupIds={new Set(attention.filter((a) => !a.rowId && a.field === "retailerName" && a.groupId).map((a) => a.groupId!))}
         workingText={WORKING_ON[convoLang]}
         readOnly={fullPage}
+        itemMarker={fullPage}
       />
     );
   const voicePanel = (inline: boolean) =>
     batch.review && (
       <ConversationPanel
         inline={inline}
+        // Retailers (D-104): the Assistant button is the first click of the conversation, and its word while ready.
+        startOnOpen={inline}
+        readyLabel={inline ? "Assistant" : undefined}
         review={batch.review}
         issues={issues}
         disabled={busy || voiceEnabled === null}
@@ -635,7 +639,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
           {/* [Figma 442:2] The review screen starts with the retailer title and its item table (D-041). */}
           <section aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
             <h2 id="review-h" tabIndex={-1} className="visually-hidden">Review extracted information</h2>
-            {assistantOpen ? voiceTables(false) : <ReviewEditor review={batch.review} issues={issues} disabled={busy} run={runOp} feedback={feedback} />}
+            {assistantOpen ? voiceTables(false) : <ReviewEditor review={batch.review} issues={issues} disabled={busy} run={runOp} feedback={feedback} itemMarker={false} />}
             <p className="small muted">
               Click a value to correct it. Values without a tag were read from the document; <span className="tag manual">EDITED</span> = set
               by you, <span className="tag unclear">UNCLEAR</span> = could not be read with confidence.
@@ -660,9 +664,6 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
             }}
           />
           <WaitingProposals proposals={restored} closed={[]} busy={busy} onDecide={decideWaiting} onDismissClosed={() => {}} />
-          <p className="small">
-            <Link href={conversationHref(id)}>Talk it through with the Voice Assistant →</Link> (the same tables, with the assistant beside them)
-          </p>
           <IssuesPanel issues={issues} />
           {batch.review.documentNotes.length > 0 && (
             <div className="banner info">

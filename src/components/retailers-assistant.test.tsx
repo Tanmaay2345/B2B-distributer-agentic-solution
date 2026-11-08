@@ -8,8 +8,9 @@ import type { WorkspaceData } from "@/server/service";
 import { DocumentWorkspace } from "./document-workspace";
 
 /**
- * D-097: the Assistant button on Retailers brings in the Voice Assistant itself. These render the real workspace, so a pass
- * means the shared panel and tables are what appears; the whole spoken flow is checked in a browser.
+ * D-097, D-104: the Assistant button on Retailers brings in the Voice Assistant itself, and its click opens the microphone.
+ * These render the real workspace, so a pass means the shared panel and tables are what appears; the whole spoken flow is
+ * checked in a browser.
  */
 vi.mock("next/navigation", async (real) => ({ ...(await real<typeof import("next/navigation")>()), useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) }));
 
@@ -37,31 +38,49 @@ afterEach(() => {
 const section = () => screen.getByRole("heading", { name: "Assistant" }).closest("section")!;
 const button = () => within(section()).getByRole("button", { name: "Assistant" });
 const voiceRequests = () => calls.filter((c) => c.includes("/api/voice/transcriptions"));
+/** A microphone the browser has not yet been asked about; the prompt stays open until the test answers it. */
+function promptMicrophone() {
+  const getUserMedia = vi.fn(() => new Promise<MediaStream>(() => {}));
+  vi.stubGlobal("navigator", { ...navigator, mediaDevices: { getUserMedia, addEventListener: () => {}, removeEventListener: () => {}, enumerateDevices: async () => [] } });
+  return getUserMedia;
+}
 
-describe("the Assistant button on Retailers (D-097)", () => {
-  it("starts as the button alone: no microphone, nothing asked of the browser or the server", async () => {
+describe("the Assistant button on Retailers (D-097, D-104)", () => {
+  it("starts as one Assistant button: no voice panel, nothing asked of the browser or the server", async () => {
+    const getUserMedia = promptMicrophone();
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     expect(button().getAttribute("aria-expanded")).toBe("false");
-    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(button().classList.contains("vf-pill")).toBe(true); // the green Listening button's own look
+    expect(document.querySelector(".vf-inline")).toBeNull();
     expect(document.querySelector(".agent-stage")).toBeNull();
     await new Promise((r) => setTimeout(r, 20));
     expect(voiceRequests()).toEqual([]);
+    expect(getUserMedia).not.toHaveBeenCalled();
   });
 
-  it("clicking it reveals the Voice Assistant's own button inside the section, over the same tables", async () => {
+  it("has no separate Voice Assistant entry in the page: the sidebar keeps the Voice Assistant page", () => {
+    render(<DocumentWorkspace id="b1" initial={workspace()} />);
+    expect(screen.queryByRole("link", { name: /Voice Assistant/ })).toBeNull();
+    expect(within(section()).getAllByRole("button").map((b) => b.textContent?.trim())).not.toContain("Close assistant");
+  });
+
+  it("one click opens the microphone in place of the button, over the same tables", async () => {
+    const getUserMedia = promptMicrophone();
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     fireEvent.click(button());
     const pill = await waitFor(() => {
-      const el = section().querySelector(".vf-pill");
+      const el = section().querySelector(".vf-inline .vf-pill");
       expect(el).toBeTruthy();
       return el;
     });
-    expect(pill!.closest(".vf-inline")).toBeTruthy();
+    expect(pill!.closest(".agent-voice")).toBeTruthy();
     expect(document.querySelector(".agent-stage.voice.embedded")).toBeTruthy();
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1)); // the browser asks first; nothing has been recorded
     await waitFor(() => expect(voiceRequests()).toHaveLength(1));
   });
 
   it("keeps the page's own look: one retailer keeps its heading, and values can still be corrected by hand", async () => {
+    promptMicrophone();
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     fireEvent.click(button());
     await waitFor(() => expect(document.querySelector(".agent-stage")).toBeTruthy());
@@ -70,42 +89,61 @@ describe("the Assistant button on Retailers (D-097)", () => {
     expect(screen.queryByRole("button", { name: /Line…/ })).toBeNull();
   });
 
-  it("does not open recording by itself: the person clicks the microphone", async () => {
-    const getUserMedia = vi.fn();
-    vi.stubGlobal("navigator", { ...navigator, mediaDevices: { getUserMedia, addEventListener: () => {}, removeEventListener: () => {}, enumerateDevices: async () => [] } });
-    render(<DocumentWorkspace id="b1" initial={workspace()} />);
-    fireEvent.click(button());
-    await waitFor(() => expect(section().querySelector(".vf-pill")).toBeTruthy());
-    await new Promise((r) => setTimeout(r, 30));
-    expect(getUserMedia).not.toHaveBeenCalled();
-    expect(document.querySelector(".vf-pill.recording")).toBeNull();
-  });
-
   it("closing it returns to the page as it was", async () => {
+    promptMicrophone();
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     fireEvent.click(button());
-    await waitFor(() => expect(section().querySelector(".vf-pill")).toBeTruthy());
+    await waitFor(() => expect(section().querySelector(".vf-inline")).toBeTruthy());
     fireEvent.click(within(section()).getByRole("button", { name: "Close assistant" }));
-    expect(document.querySelector(".vf-pill")).toBeNull();
+    expect(document.querySelector(".vf-inline")).toBeNull();
     expect(document.querySelector(".agent-stage")).toBeNull();
-    expect(button()).toBeTruthy();
+    expect(button().getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("approval stays where it was: the assistant never replaces it", async () => {
+  it("approval, correction and cancelling stay, under Review and approve, whether or not the assistant is open", async () => {
+    promptMicrophone();
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
+    const more = () => section().querySelector("details.agent-more")!;
+    expect(more().querySelector("summary")!.textContent).toMatch(/^Review and approve/);
+    fireEvent.click(more().querySelector("summary")!);
+    for (const name of [/Approve/, /^Request correction$/, /^Cancel$/]) expect(within(more() as HTMLElement).getByRole("button", { name })).toBeTruthy();
     fireEvent.click(button());
-    await waitFor(() => expect(section().querySelector(".vf-pill")).toBeTruthy());
-    expect(within(section()).getByRole("button", { name: /Approve/ })).toBeTruthy();
-    expect(within(section()).getByRole("button", { name: "Request correction" })).toBeTruthy();
+    await waitFor(() => expect(section().querySelector(".vf-inline")).toBeTruthy());
+    expect(within(more() as HTMLElement).getByRole("button", { name: /Approve/ })).toBeTruthy();
+    fireEvent.click(within(more() as HTMLElement).getByRole("button", { name: /^Cancel$/ }));
+    expect(await screen.findByRole("alertdialog")).toBeTruthy(); // the same cancel confirmation as before
+    expect(screen.getByRole("button", { name: "Keep upload" })).toBeTruthy();
   });
 
-  it("the Voice Assistant page itself is unchanged: its full-page voice, no extra button, read-only tables", async () => {
+  it("Request correction keeps its section open and still points at the issues", async () => {
+    render(<DocumentWorkspace id="b1" initial={workspace()} />);
+    const more = section().querySelector("details.agent-more") as HTMLDetailsElement;
+    fireEvent.click(more.querySelector("summary")!);
+    fireEvent.click(within(more).getByRole("button", { name: "Request correction" }));
+    await waitFor(() => expect(more.open).toBe(true));
+    expect(within(more).getByText(/Click any value in the review table to correct it/)).toBeTruthy();
+  });
+
+  it("no green dot before a product name, for every retailer, with or without the assistant", async () => {
+    promptMicrophone();
+    render(<DocumentWorkspace id="b1" initial={workspace()} />);
+    expect(screen.getByText("Colgate")).toBeTruthy();
+    expect(document.querySelectorAll('img[src="/figma/dot.png"]')).toHaveLength(0);
+    fireEvent.click(button());
+    await waitFor(() => expect(document.querySelector(".agent-stage")).toBeTruthy());
+    expect(document.querySelectorAll('img[src="/figma/dot.png"]')).toHaveLength(0);
+  });
+
+  it("the Voice Assistant page itself is unchanged: its full-page voice, no extra button, read-only tables, its dots", async () => {
     render(<DocumentWorkspace id="b1" mode="conversation" initial={workspace()} />);
     await waitFor(() => expect(document.querySelector(".vf-pill")).toBeTruthy());
     expect(within(section()).queryByRole("button", { name: "Assistant" })).toBeNull();
+    expect(section().querySelector("details.agent-more")).toBeNull();
+    expect(within(section()).getByRole("button", { name: "Approve & populate" })).toBeTruthy();
     expect(document.querySelector(".vf-inline")).toBeNull();
     expect(document.querySelector(".agent-stage.embedded")).toBeNull();
     expect(document.querySelector(".agent-stage")!.hasAttribute("data-single")).toBe(true);
     expect(screen.getByLabelText(/Edit Retailer 1, row 1, Qty/).hasAttribute("disabled")).toBe(true);
+    expect(document.querySelectorAll('img[src="/figma/dot.png"]').length).toBeGreaterThan(0);
   });
 });

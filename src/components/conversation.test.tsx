@@ -2206,3 +2206,62 @@ describe("which line, on Retailers (D-098)", () => {
     expect(document.querySelector(".number-pad-value")!.textContent).toBe("–");
   });
 });
+
+describe("the Assistant button on Retailers opens the microphone where it stands (D-104)", () => {
+  const SAID = "Ho gaya, bhaiya. Colgate 100g ki quantity update kar di hai. Aur kuch change karna hai?";
+  const saved = (): Outcome => ({ status: "applied", proposal: { ...colgate30({ valueCheck: null } as Partial<Proposal>), status: "applied" } as Proposal, view: {} as never, transcript: "x", reply: { text: SAID, spoken: SAID, language: "hinglish", speech: { language: "hi-en", voice: "Nalini" } } } as Outcome);
+  const opened = (o: Partial<Parameters<typeof ConversationPanel>[0]> = {}) =>
+    setup({ inline: true, startOnOpen: true, readyLabel: "Assistant", initialLang: undefined, nextTurnMs: 0, doneMs: 0, speak: vi.fn(async () => null), interpret: vi.fn(async () => saved()), ...o });
+  const pillText = () => document.querySelector(".vf-pill .vf-pill-text")?.textContent;
+
+  it("listening starts with the click that opened it: no second click", async () => {
+    const p = opened();
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(document.querySelector(".vf-pill.recording")).toBeTruthy());
+    expect(pillText()).toMatch(/^Listening/);
+  });
+
+  it("listening, then processing, then the next turn by itself: two commands, each saved once", async () => {
+    const p = opened();
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+    await act(async () => p.mic.autoStop!());
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+    await act(async () => p.mic.autoStop!());
+    await waitFor(() => expect(p.interpret).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(3));
+    expect(p.interpret).toHaveBeenCalledTimes(2);
+  });
+
+  it("once the conversation has ended the button is ready again and says Assistant; a click starts the next one", async () => {
+    const p = opened();
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+    fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>(".vf-session .btn")!));
+    await waitFor(() => expect(pillText()).toBe("Assistant"));
+    expect(document.querySelector(".vf-stopped")?.textContent).toMatch(/Assistant (dabaiye|to start again)/); // names the button as it reads
+    expect(p.interpret).not.toHaveBeenCalled();
+    fireEvent.click(document.querySelector(".vf-pill")!);
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+  });
+
+  it("asks for the microphone first when it has not been allowed, and records nothing until it is", async () => {
+    let allow!: () => void;
+    const request = vi.fn(() => new Promise<void>((r) => (allow = r)));
+    const p = opened({ microphone: { known: "prompt", current: async () => "prompt", subscribe: () => () => {}, request } });
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    expect(p.startRecording).not.toHaveBeenCalled();
+    await act(async () => allow());
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+  });
+
+  it("never starts where voice is turned off, or by itself without the prop (the Voice Assistant page)", async () => {
+    const off = opened({ voiceEnabled: false });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(off.startRecording).not.toHaveBeenCalled();
+    cleanup();
+    const page = setup({ nextTurnMs: 0 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(page.startRecording).not.toHaveBeenCalled();
+    expect(pillText()).toBe("Listening");
+  });
+});
