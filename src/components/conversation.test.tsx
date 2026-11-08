@@ -254,7 +254,7 @@ describe("voice-first screen (D-078)", () => {
     const p = setup({ initialLang: undefined, startRecording });
     fireEvent.click(screen.getByRole("button", { name: /, Boliye$/ }));
     await screen.findByText(/^Microphone shuru nahi ho paaya:/);
-    expect(screen.getByText(/microphone allow kijiye/)).toBeTruthy();
+    expect(screen.getByText(/Microphone ko Allow kijiye/)).toBeTruthy();
     expect(title()).toBe("Kuch gadbad ho gayi");
     fireEvent.click(screen.getByRole("button", { name: "Phir se koshish kijiye" }));
     await waitFor(() => expect(startRecording).toHaveBeenCalledTimes(2));
@@ -1409,30 +1409,55 @@ describe("the microphone permission (D-092, D-094)", () => {
     const p = setup({ microphone: b.access });
     await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
-    await screen.findByText("Microphone permission is required to use voice commands.");
+    await screen.findByText("Microphone access is blocked. Allow microphone access in your browser settings and try again.");
     expect(label()).toBe("Allow microphone");
     expect(p.startRecording).not.toHaveBeenCalled();
   });
 
-  it("already blocked: explains, and does not ask the browser again", async () => {
-    const b = browser("denied");
-    setup({ microphone: b.access });
+  // D-106: a blocked site is still asked from the click (the browser refuses at once, with no prompt), so a site allowed
+  // in settings since then records even where the browser never reported the change.
+  it("already blocked: the browser is asked from the click, refuses, and the message says how to allow it, with Try again", async () => {
+    const b = browser("denied", async () => {
+      throw named("NotAllowedError");
+    });
+    const p = setup({ microphone: b.access });
     await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
-    await screen.findByText("Microphone permission is required to use voice commands.");
-    expect(screen.getByText(/address bar/)).toBeTruthy();
-    expect(b.access.request).not.toHaveBeenCalled();
+    await screen.findByText("Microphone access is blocked. Allow microphone access in your browser settings and try again.");
+    expect(screen.getByText(/Chrome: click the icon at the left of the address bar.*Safari: open Safari > Settings for This Website/)).toBeTruthy();
+    expect(b.access.request).toHaveBeenCalledTimes(1);
+    expect(p.startRecording).not.toHaveBeenCalled();
+    expect(pill().disabled).toBe(false); // the button stays available
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(b.access.request).toHaveBeenCalledTimes(2));
+    expect(p.startRecording).not.toHaveBeenCalled();
+  });
+
+  it("blocked, then allowed in settings without the browser saying so: Try again records", async () => {
+    let allowed = false;
+    const b = browser("denied", async () => {
+      if (!allowed) throw named("NotAllowedError");
+    });
+    const p = setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await screen.findByText("Microphone access is blocked. Allow microphone access in your browser settings and try again.");
+    allowed = true; // changed in the browser's settings; no change event
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
   });
 
   it("allowed later in the browser's settings: the message clears and the button says Listening", async () => {
-    const b = browser("denied");
+    const b = browser("denied", async () => {
+      throw named("NotAllowedError");
+    });
     setup({ microphone: b.access });
     await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
-    await screen.findByText("Microphone permission is required to use voice commands.");
+    await screen.findByText("Microphone access is blocked. Allow microphone access in your browser settings and try again.");
     await b.set("granted");
     await waitFor(() => expect(label()).toBe("Listening"));
-    expect(screen.queryByText("Microphone permission is required to use voice commands.")).toBeNull();
+    expect(screen.queryByText("Microphone access is blocked. Allow microphone access in your browser settings and try again.")).toBeNull();
     expect(document.querySelector(".vf-card")).toBeNull();
   });
 
@@ -2276,6 +2301,95 @@ describe("the Assistant button on Retailers opens the microphone where it stands
     expect(p.startRecording).toHaveBeenCalledTimes(1);
     fireEvent.click(document.querySelector(".vf-pill")!);
     await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(2));
+  });
+
+  // D-106: the Assistant click asked the browser itself; the panel waits for that answer and never asks a second time.
+  describe("the browser's answer to the opening click (D-106)", () => {
+    const named = (name: string) => Object.assign(new Error(name), { name });
+    const clicked = (answer: () => Promise<void>, state: "prompt" | "granted" | "denied" | "unavailable" = "prompt") => {
+      const release = vi.fn();
+      let asked = false;
+      const access: MicrophoneAccess = {
+        current: async () => state,
+        subscribe: () => () => {},
+        request: vi.fn(async () => {}),
+        opened: () => (asked ? null : ((asked = true), answer())),
+        claim: () => "this click",
+        release,
+      };
+      return { access, release };
+    };
+    // The Retailers panel starts in Hinglish; the English text is the same message.
+    const BLOCKED = /^Microphone access (is blocked\. Allow microphone access in your browser settings and try again\.|block hai\. Browser settings mein microphone allow kijiye aur phir se koshish kijiye\.)$/;
+    const TRY_AGAIN = { name: /^(Try again|Phir se koshish kijiye)$/ };
+
+    it("allowed at the browser's prompt: recording starts on that answer, with no second request and no Listening before it", async () => {
+      let allow!: () => void;
+      const c = clicked(() => new Promise<void>((r) => (allow = r)));
+      const p = opened({ microphone: c.access });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(p.startRecording).not.toHaveBeenCalled();
+      expect(pillText()).not.toMatch(/^Listening/); // nothing claims to listen while the browser asks
+      await act(async () => allow());
+      await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(document.querySelector(".vf-pill.recording")).toBeTruthy());
+      expect(c.access.request).not.toHaveBeenCalled();
+    });
+
+    it("previously allowed: the answer comes at once and recording starts without asking again", async () => {
+      const c = clicked(() => Promise.resolve(), "granted");
+      const p = opened({ microphone: c.access });
+      await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1));
+      expect(c.access.request).not.toHaveBeenCalled();
+    });
+
+    it("refused: nothing records, the blocked message says how to allow it, and Try again asks the browser again", async () => {
+      const c = clicked(() => Promise.reject(named("NotAllowedError")), "denied");
+      const p = opened({ microphone: c.access });
+      await screen.findByText(BLOCKED);
+      expect(p.startRecording).not.toHaveBeenCalled();
+      expect(document.querySelector(".vf-session")).toBeNull();
+      fireEvent.click(screen.getByRole("button", TRY_AGAIN));
+      await waitFor(() => expect(c.access.request).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(p.startRecording).toHaveBeenCalledTimes(1)); // allowed in settings since: it records
+    });
+
+    it.each([
+      ["NotFoundError", /No microphone was found/],
+      ["NotReadableError", /in use by another app/],
+    ])("%s: says so, records nothing, and offers Try again", async (name, text) => {
+      const c = clicked(() => Promise.reject(named(name)));
+      const p = opened({ microphone: c.access });
+      await screen.findByText(text);
+      expect(screen.queryByText(/type the command/i)).toBeNull();
+      expect(p.startRecording).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", TRY_AGAIN)).toBeTruthy();
+    });
+
+    it("voice turned off on the server: the microphone the click opened is let go of, and nothing records", async () => {
+      const c = clicked(() => Promise.resolve(), "granted");
+      const p = opened({ microphone: c.access, voiceEnabled: false });
+      await waitFor(() => expect(c.release).toHaveBeenCalledWith("this click"));
+      expect(p.startRecording).not.toHaveBeenCalled();
+    });
+
+    it("closed while the browser was still asking: the microphone is let go of and nothing records", async () => {
+      const c = clicked(() => new Promise<void>(() => {}));
+      const p = opened({ microphone: c.access });
+      await new Promise((r) => setTimeout(r, 20));
+      cleanup();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(c.release).toHaveBeenCalledWith("this click"); // its own request, never a newer click's
+      expect(p.startRecording).not.toHaveBeenCalled();
+    });
+
+    it("a browser that cannot record says so when the assistant opens, instead of doing nothing", async () => {
+      const c = clicked(() => Promise.resolve(), "unavailable");
+      c.access.opened = () => null; // an old browser: the click had nothing to ask
+      const p = opened({ microphone: c.access });
+      await screen.findByText(/This browser cannot use a microphone here/);
+      expect(p.startRecording).not.toHaveBeenCalled();
+    });
   });
 
   it("asks for the microphone first when it has not been allowed, and records nothing until it is", async () => {

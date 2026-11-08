@@ -27,6 +27,7 @@ import type { ReplyLanguage } from "@/server/voice/language";
 import type { Carry } from "@/server/voice/understand";
 import { DOCUMENTS_HREF, documentHref } from "@/components/opening";
 import { ConversationPanel, type HeardLanguage, type LanguageExtra } from "@/components/conversation";
+import { openMicrophoneFromClick } from "@/components/microphone-permission";
 import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversation-text";
 import { fieldAnchor } from "@/components/review";
 
@@ -84,6 +85,14 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
   const [voiceEnabled, setVoiceEnabled] = useState<boolean | null>(null);
   /** The Assistant button on Retailers (D-097): the same voice mode as the Voice Assistant, over the same tables, except that here nothing saves without a confirmation. */
   const [assistantOpen, setAssistantOpen] = useState(false);
+  /**
+   * Opening the assistant asks the browser for the microphone in this click (D-106), so the prompt is the browser's own;
+   * the panel then waits for that answer and records from the microphone it opened. Not where voice is known to be off.
+   */
+  const toggleAssistant = () => {
+    if (!assistantOpen && voiceEnabled !== false) openMicrophoneFromClick();
+    setAssistantOpen((open) => !open);
+  };
   const voiceOn = mode === "conversation" || assistantOpen;
   const [convoLang, setConvoLang] = useState<Lang>("hinglish");
   useEffect(() => {
@@ -648,7 +657,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
           {/* Below the tables while reviewing, so the screen starts with the retailer title as in Figma 442:2 (D-060). */}
           {demoNotice}
           <AgentPanel
-            assistant={{ open: assistantOpen, canClose: scene.stage === "idle", onToggle: () => setAssistantOpen((open) => !open), panel: voicePanel(true) }}
+            assistant={{ open: assistantOpen, canClose: scene.stage === "idle", onToggle: toggleAssistant, panel: voicePanel(true) }}
             proposed={proposed}
             busy={busy}
             blockedReason={undecided ? "Decide on the proposed changes below before approving." : undefined}

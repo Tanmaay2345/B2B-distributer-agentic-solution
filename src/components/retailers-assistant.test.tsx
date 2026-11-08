@@ -6,6 +6,7 @@ import { toReviewState } from "@/domain/extraction";
 import type { Batch } from "@/domain/types";
 import type { WorkspaceData } from "@/server/service";
 import { DocumentWorkspace } from "./document-workspace";
+import { dropOpenedMicrophone } from "./microphone-permission";
 
 /**
  * D-097, D-104: the Assistant button on Retailers brings in the Voice Assistant itself, and its click opens the microphone.
@@ -33,6 +34,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  dropOpenedMicrophone(); // a prompt a test left open never reaches the next test
   vi.unstubAllGlobals();
 });
 const section = () => screen.getByRole("heading", { name: "Assistant" }).closest("section")!;
@@ -77,6 +79,35 @@ describe("the Assistant button on Retailers (D-097, D-104)", () => {
     expect(document.querySelector(".agent-stage.voice.embedded")).toBeTruthy();
     await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1)); // the browser asks first; nothing has been recorded
     await waitFor(() => expect(voiceRequests()).toHaveLength(1));
+  });
+
+  // D-106: the browser's own prompt needs a request made by the click itself, not one made later from an effect once the
+  // voice status has loaded (Chrome then shows only a quiet icon in the address bar).
+  it("the click itself asks the browser, before the voice status has loaded, and only once", async () => {
+    const getUserMedia = promptMicrophone();
+    render(<DocumentWorkspace id="b1" initial={workspace()} />);
+    const order: string[] = [];
+    getUserMedia.mockImplementation(() => (order.push("microphone"), new Promise<MediaStream>(() => {})));
+    const fetchFn = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+    const realFetch = fetchFn.getMockImplementation() as (url: string) => Promise<Response>;
+    fetchFn.mockImplementation(async (url: string) => (order.push(String(url).includes("/api/voice/") ? "voice status" : "other"), realFetch(url)));
+    fireEvent.click(button());
+    expect(getUserMedia).toHaveBeenCalledTimes(1); // synchronously, inside the click
+    await waitFor(() => expect(voiceRequests()).toHaveLength(1));
+    expect(order.filter((o) => o !== "other").slice(0, 2)).toEqual(["microphone", "voice status"]); // asked before anything loaded
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getUserMedia).toHaveBeenCalledTimes(1); // the panel waits for that answer instead of asking again
+  });
+
+  it("closing and opening again while the browser is still asking does not ask a second time", async () => {
+    const getUserMedia = promptMicrophone();
+    render(<DocumentWorkspace id="b1" initial={workspace()} />);
+    fireEvent.click(button());
+    const close = await waitFor(() => within(section()).getByRole("button", { name: "Close assistant" }));
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    fireEvent.click(close);
+    fireEvent.click(button());
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the page's own look: one retailer keeps its heading, and values can still be corrected by hand", async () => {

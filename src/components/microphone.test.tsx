@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { describeWav, textAsWav } from "@/lib/wav";
 import { AgentPanel } from "./agent-panel";
 import { startMicRecording, type StartRecording } from "./voice-assistant";
+import { dropOpenedMicrophone, openedMicrophone, openMicrophoneFromClick, takeOpenedMicrophone } from "./microphone-permission";
 import { WorkspaceCommand } from "./workspace-command";
 
 /**
@@ -95,6 +96,112 @@ describe("browser recorder (startMicRecording)", () => {
     fakeBrowserAudio({ permission: "denied", getUserMedia: async () => Promise.reject(Object.assign(new Error("denied"), { name: "NotAllowedError" })) });
     await expect(startMicRecording(() => {})).rejects.toThrow(/Microphone access is blocked/);
     expect(logged()).toEqual([["[mic] start requested", { permission: "denied" }], ["[mic] microphone failed to start", { error: "NotAllowedError" }]]);
+  });
+});
+
+// D-106: the Assistant click itself asks the browser, so the prompt is the browser's own; the recorder then records from
+// the microphone that click opened instead of asking again, and a microphone nobody records from is always closed.
+describe("the microphone opened by the click that opens the assistant (D-106)", () => {
+  const track = () => ({ readyState: "live", muted: false, enabled: true, stop: vi.fn() });
+  const stubMic = (getUserMedia: () => Promise<unknown>) => {
+    const gum = vi.fn(getUserMedia);
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia: gum } });
+    return gum;
+  };
+  afterEach(() => dropOpenedMicrophone());
+
+  it("asks the browser synchronously, inside the click, and a second click while it asks does not ask again", () => {
+    const gum = stubMic(() => new Promise(() => {}));
+    openMicrophoneFromClick();
+    expect(gum).toHaveBeenCalledTimes(1); // no await before it: the request belongs to the click
+    expect(gum.mock.calls[0]).toEqual([{ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }]);
+    openMicrophoneFromClick();
+    expect(gum).toHaveBeenCalledTimes(1);
+  });
+
+  it("the recorder records from that microphone: one request in all, and its tracks stop when recording ends", async () => {
+    const t = track();
+    const gum = stubMic(async () => ({ getAudioTracks: () => [t], getTracks: () => [t] }));
+    const audio = fakeBrowserAudio({ getUserMedia: gum });
+    openMicrophoneFromClick();
+    await expect(openedMicrophone()).resolves.toBeUndefined();
+    const rec = await startMicRecording(() => {});
+    expect(gum).toHaveBeenCalledTimes(1); // not asked twice
+    audio.feed(1, tone);
+    await rec.stop();
+    expect(t.stop).toHaveBeenCalled();
+  });
+
+  it("with nothing handed over (the Voice Assistant page's own button), the recorder asks the browser with nothing awaited first", async () => {
+    const t = track();
+    const gum = vi.fn(async () => ({ getAudioTracks: () => [t], getTracks: () => [t] }));
+    fakeBrowserAudio({ getUserMedia: gum });
+    const started = startMicRecording(() => {});
+    expect(gum).toHaveBeenCalledTimes(1); // synchronously, still inside the click that called it
+    (await started).cancel();
+  });
+
+  it("a refusal is read once by the panel, and the recorder then asks for itself", async () => {
+    const gum = stubMic(async () => Promise.reject(Object.assign(new Error("no"), { name: "NotAllowedError" })));
+    openMicrophoneFromClick();
+    await expect(openedMicrophone()).rejects.toMatchObject({ name: "NotAllowedError" });
+    expect(openedMicrophone()).toBeNull();
+    expect(await takeOpenedMicrophone()).toBeNull();
+    openMicrophoneFromClick(); // Try again asks again
+    expect(gum).toHaveBeenCalledTimes(2);
+  });
+
+  it("a microphone nobody records from is closed: dropped by the panel, or after 20 s", async () => {
+    const a = track();
+    stubMic(async () => ({ getAudioTracks: () => [a], getTracks: () => [a] }));
+    openMicrophoneFromClick();
+    await openedMicrophone();
+    dropOpenedMicrophone();
+    await Promise.resolve();
+    expect(a.stop).toHaveBeenCalled();
+    expect(await takeOpenedMicrophone()).toBeNull();
+
+    vi.useFakeTimers();
+    try {
+      const b = track();
+      stubMic(async () => ({ getAudioTracks: () => [b], getTracks: () => [b] }));
+      openMicrophoneFromClick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(b.stop).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(b.stop).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a panel closed a moment ago lets go of its own click's request only, never a newer one", async () => {
+    const { claimOpenedMicrophone } = await import("./microphone-permission");
+    const first = track(), second = track();
+    let n = 0;
+    stubMic(async () => { const t = n++ === 0 ? first : second; return { getAudioTracks: () => [t], getTracks: () => [t] }; });
+    openMicrophoneFromClick();
+    const old = claimOpenedMicrophone();
+    dropOpenedMicrophone(old); // the old panel closes
+    openMicrophoneFromClick(); // a new click opens it again
+    dropOpenedMicrophone(old); // the old panel's late release
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(first.stop).toHaveBeenCalled();
+    expect(second.stop).not.toHaveBeenCalled();
+    expect(await takeOpenedMicrophone()).not.toBeNull();
+  });
+
+  it("a browser with no microphone API is not asked, and says it cannot record rather than that no microphone exists", async () => {
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: undefined });
+    openMicrophoneFromClick();
+    expect(openedMicrophone()).toBeNull();
+    const { browserMicrophone } = await import("./microphone-permission");
+    await expect(browserMicrophone.request()).rejects.toMatchObject({ name: "NotSupportedError" });
+    const { microphoneMessage } = await import("./voice-assistant");
+    expect(microphoneMessage({ name: "NotSupportedError" })).toMatch(/This browser cannot use a microphone here/);
+    expect(microphoneMessage({ name: "NotFoundError" })).toMatch(/No microphone was found/);
+    expect(microphoneMessage({ name: "NotReadableError" })).toMatch(/in use by another app/);
   });
 });
 

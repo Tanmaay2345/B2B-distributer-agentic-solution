@@ -604,13 +604,23 @@ export function ConversationPanel({
     }
   }
 
-  /** Says why the microphone cannot be used; cleared by itself when the browser allows it. */
+  /**
+   * Says why the microphone cannot be used, cleared by itself when the browser allows it. Try again asks the browser
+   * again from a click (D-106): a site still blocked is refused at once, one allowed in settings since then records.
+   */
   function micRefused(text: string, detail?: string) {
     micProblem.current = true;
     tell({ text, tone: "error", detail: detail ?? null });
-    setRetry(null);
+    setRetry(() => () => void askForMicrophone());
     setPhase("error");
     stopSession();
+  }
+
+  /** The browser's error, said as what the person can do about it (D-106). */
+  function refusedFor(error: unknown) {
+    const name = (error as { name?: string })?.name;
+    if (name === "NotAllowedError" || name === "SecurityError") return micRefused(say_.micRequired, say_.micHelp);
+    micRefused(say_.micFailed(noTyping(startFailureMessage(error))));
   }
 
   /**
@@ -626,19 +636,21 @@ export function ConversationPanel({
       mounted.current = false;
     };
   }, []);
-  async function askForMicrophone() {
+  /**
+   * `answer` is the browser's answer to the click that opened this panel, already asked for (D-106). Without it the
+   * browser is asked now, from this click. A blocked site is asked too: the browser refuses at once without a prompt, and
+   * a site allowed in settings since then starts recording, even where the browser did not report the change.
+   */
+  async function askForMicrophone(answer?: Promise<void>) {
     if (askingMic.current || opening.current || recorder.current) return; // the prompt is open: a second click does nothing
-    if (mic.state === "denied") return micRefused(say_.micRequired, say_.micHelp); // the browser would refuse without asking
     askingMic.current = true;
     setAskingNow(true);
     micProblem.current = false;
     try {
-      const error = await mic.request();
+      const error = await mic.request(answer);
       if (!mounted.current) return; // left the page while the prompt was open: nothing may start recording
       if (!error) return await startListening();
-      const name = (error as { name?: string }).name;
-      if (name === "NotAllowedError" || name === "SecurityError") micRefused(say_.micRequired, say_.micHelp);
-      else micRefused(say_.micFailed(noTyping(startFailureMessage(error))));
+      refusedFor(error);
     } finally {
       askingMic.current = false;
       if (mounted.current) setAskingNow(false);
@@ -1052,14 +1064,34 @@ export function ConversationPanel({
   const buttonLabel = readyLabel && resting && !session && voiceEnabled && voiceLabel({ phase: "ready", task: null, voiceEnabled: true, microphone: askingNow ? "prompt" : mic.state }) === "Listening" ? readyLabel : label;
   // Opened by its own button (D-104): once the browser has said whether the microphone may be used, and the server whether
   // voice is on, the first turn starts as a click on the button would, asking for the microphone first if needed. Once only.
+  // The opening click asked the browser itself (D-106), so its prompt is the browser's own: that answer is waited on here
+  // and never asked for twice. Without one (the Voice Assistant page, tests, an old browser) the panel asks as before.
   const startedOnOpen = useRef(!startOnOpen);
+  // The click request this panel was opened with; it lets go of that one only (D-106).
+  const [claimed] = useState(() => (startOnOpen ? (microphone.claim?.() ?? null) : null));
   useEffect(() => {
     if (startedOnOpen.current || mic.state === "checking" || disabled) return;
     startedOnOpen.current = true;
-    if (!voiceEnabled || mic.state === "unavailable" || phase !== "ready") return;
+    const answer = microphone.opened?.() ?? null;
+    if (!voiceEnabled || phase !== "ready") {
+      if (claimed) microphone.release?.(claimed); // nothing will record from a microphone the click opened
+      return;
+    }
+    if (answer) return void askForMicrophone(answer);
+    if (mic.state === "unavailable") return micRefused(say_.micFailed(noTyping(startFailureMessage({ name: "NotSupportedError" }))));
     void (mic.state === "granted" ? startListening() : askForMicrophone());
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs until the first turn has been started
   }, [mic.state, disabled, voiceEnabled]);
+  // Closed before recording began: a microphone the opening click opened is let go of. Checked a moment later, so a
+  // development re-mount (React's strict mode) does not drop it.
+  useEffect(
+    () => () => {
+      setTimeout(() => {
+        if (!mounted.current && claimed) microphone.release?.(claimed);
+      }, 0);
+    },
+    [microphone, claimed],
+  );
   // Once the command has been sent the agent is the focus (D-094): the button goes, the status takes its place, and the
   // card steps aside while the work runs. It stays hidden through the spoken reply, then the screen is ready again.
   const agentWorking = phase === "transcribing" || phase === "thinking" || phase === "applying";

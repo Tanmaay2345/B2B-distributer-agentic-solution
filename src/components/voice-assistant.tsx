@@ -6,6 +6,7 @@ import { encodeWav } from "@/lib/wav";
 import type { ActionOutcome, BatchView } from "@/server/service";
 import { ApiError, api, postJson } from "./api";
 import { ConfirmDialog } from "./confirm-dialog";
+import { RECORDING_CONSTRAINTS, takeOpenedMicrophone } from "./microphone-permission";
 import { valueCheckLabel } from "./value-check";
 import { nothingChanged } from "./workflow";
 import { withDemoPass } from "./demo-pass";
@@ -76,6 +77,8 @@ export function microphoneMessage(error: unknown): string {
     case "NotReadableError":
     case "AbortError":
       return "The microphone could not be started (it may be in use by another app). Try again, or type the command instead.";
+    case "NotSupportedError":
+      return "This browser cannot use a microphone here. Open the page in a current version of Chrome or Safari.";
     default:
       return "The microphone could not be started. Type the command instead.";
   }
@@ -152,14 +155,16 @@ export const startMicRecording: StartRecording = async (onAutoStop, onLevel, onI
     micLog("cannot record: no getUserMedia", { secureContext: globalThis.isSecureContext });
     throw new Error("This browser cannot record audio. Type the command instead.");
   }
-  const permission = await navigator.permissions
+  // The microphone is asked for first, with nothing awaited before it, so the request still belongs to the click that
+  // started it (D-106); the permission state is only logged, alongside.
+  void navigator.permissions
     ?.query({ name: "microphone" as PermissionName })
-    .then((p) => p.state)
-    .catch(() => "unknown");
-  micLog("start requested", { permission: permission ?? "unknown" });
+    .then((p) => micLog("start requested", { permission: p.state }), () => micLog("start requested", { permission: "unknown" }));
   let stream: MediaStream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    // The click that opened the assistant may already have opened it: that stream is recorded from, not asked for twice.
+    const handed = takeOpenedMicrophone();
+    stream = (handed && (await handed)) ?? (await navigator.mediaDevices.getUserMedia(RECORDING_CONSTRAINTS));
   } catch (e) {
     micLog("microphone failed to start", { error: (e as { name?: string })?.name ?? "unknown" });
     throw new Error(microphoneMessage(e));
