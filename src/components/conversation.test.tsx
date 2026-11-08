@@ -249,12 +249,14 @@ describe("voice-first screen (D-078)", () => {
     expect((await screen.findByRole("button", { name: "Listening..., Stop and send" })).getAttribute("aria-pressed")).toBe("true");
   });
 
-  it("a blocked microphone is explained with how to allow it, and Try again asks again; nothing is sent", async () => {
+  // D-107: allowed for the site and still refused is the computer's setting, not the site's: the steps say so.
+  it("refused although the site is allowed: the computer's microphone setting is explained, and Try again asks again; nothing is sent", async () => {
     const startRecording = vi.fn(async () => Promise.reject(Object.assign(new Error("denied"), { name: "NotAllowedError" })));
     const p = setup({ initialLang: undefined, startRecording });
     fireEvent.click(screen.getByRole("button", { name: /, Boliye$/ }));
-    await screen.findByText(/^Microphone shuru nahi ho paaya:/);
-    expect(screen.getByText(/Microphone ko Allow kijiye/)).toBeTruthy();
+    await screen.findByText("Aapke computer ne browser ke liye microphone band kiya hua hai, isliye website use nahi kar sakti.");
+    expect(screen.getByText("Microphone permission chahiye")).toBeTruthy();
+    expect(screen.getByText(/^Mac: System Settings > Privacy & Security > Microphone/)).toBeTruthy();
     expect(title()).toBe("Kuch gadbad ho gayi");
     fireEvent.click(screen.getByRole("button", { name: "Phir se koshish kijiye" }));
     await waitFor(() => expect(startRecording).toHaveBeenCalledTimes(2));
@@ -1424,12 +1426,49 @@ describe("the microphone permission (D-092, D-094)", () => {
     await waitFor(() => expect(label()).toBe("Allow microphone"));
     fireEvent.click(pill());
     await screen.findByText("Microphone access is blocked. Allow microphone access in your browser settings and try again.");
-    expect(screen.getByText(/Chrome: click the icon at the left of the address bar.*Safari: open Safari > Settings for This Website/)).toBeTruthy();
+    expect(screen.getByText("Microphone permission required")).toBeTruthy();
+    expect([...document.querySelectorAll(".vf-steps li")].map((li) => li.textContent)).toEqual([
+      "Click the site settings icon beside Chrome's address bar.",
+      "Open Site settings.",
+      "Find Microphone.",
+      "Select Allow.",
+      "Return to this page and click Try again.",
+    ]);
+    expect(screen.getByText(/^Safari: Safari > Settings for This Website > Microphone > Allow\.$/)).toBeTruthy();
     expect(b.access.request).toHaveBeenCalledTimes(1);
     expect(p.startRecording).not.toHaveBeenCalled();
     expect(pill().disabled).toBe(false); // the button stays available
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(b.access.request).toHaveBeenCalledTimes(2));
+    expect(p.startRecording).not.toHaveBeenCalled();
+  });
+
+  // D-107: one error name, three situations; each is told by the browser's own answer, with its own steps.
+  it("the prompt closed without an answer (the site is still 'Ask'): says so, and tells how to reset an automatic block", async () => {
+    const b = browser("prompt", async () => {
+      throw Object.assign(new Error("Permission dismissed"), { name: "NotAllowedError" });
+    });
+    const p = setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await screen.findByText("The microphone request was closed without an answer. Click Try again and choose Allow in the browser's popup.");
+    expect(screen.getByText(/If no popup appears, .*Reset permission/)).toBeTruthy();
+    expect(screen.queryByText(/is blocked/)).toBeNull();
+    expect(p.startRecording).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("refused by the computer (Chrome: 'Permission denied by system'): the system's settings, not the site's", async () => {
+    const b = browser("prompt", async () => {
+      throw Object.assign(new Error("Permission denied by system"), { name: "NotAllowedError" });
+    });
+    const p = setup({ microphone: b.access });
+    await waitFor(() => expect(label()).toBe("Allow microphone"));
+    fireEvent.click(pill());
+    await screen.findByText("Your computer has turned off the microphone for the browser, so this website cannot use it.");
+    expect(screen.getByText(/^Mac: System Settings > Privacy & Security > Microphone/)).toBeTruthy();
+    expect(screen.getByText(/^Windows: Settings > Privacy & security > Microphone/)).toBeTruthy();
+    expect(screen.queryByText(/Site settings/)).toBeNull();
     expect(p.startRecording).not.toHaveBeenCalled();
   });
 
@@ -2320,7 +2359,7 @@ describe("the Assistant button on Retailers opens the microphone where it stands
       return { access, release };
     };
     // The Retailers panel starts in Hinglish; the English text is the same message.
-    const BLOCKED = /^Microphone access (is blocked\. Allow microphone access in your browser settings and try again\.|block hai\. Browser settings mein microphone allow kijiye aur phir se koshish kijiye\.)$/;
+    const BLOCKED = /^(Microphone access is blocked\. Allow microphone access in your browser settings and try again\.|Aapke browser mein microphone access blocked hai\. Chrome settings mein is website ke liye microphone Allow kijiye, phir dobara try kijiye\.)$/;
     const TRY_AGAIN = { name: /^(Try again|Phir se koshish kijiye)$/ };
 
     it("allowed at the browser's prompt: recording starts on that answer, with no second request and no Listening before it", async () => {

@@ -39,7 +39,7 @@ import {
 import { ListeningButton } from "./listening-button";
 import { ENDPOINT_DEFAULTS, Endpointer, type EndpointConfig, type EndpointStatus } from "./endpointer";
 import { MAX_RECORDING_MS, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
-import { browserMicrophone, useMicrophonePermission, type MicrophoneAccess } from "./microphone-permission";
+import { browserMicrophone, micRefusal, useMicrophonePermission, type MicRefusal, type MicrophoneAccess } from "./microphone-permission";
 import { voiceLabel, voiceScene, type VoiceScene } from "./voice-scene";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
 
@@ -71,6 +71,9 @@ interface Reply {
   tone?: Tone;
   /** The server's exact words when the reply is a translation that leaves something out. */
   detail?: string | null;
+  /** A short title above the reply, and numbered steps under it: what to do about a refused microphone (D-107). */
+  heading?: string;
+  steps?: readonly string[];
   items?: Item[];
   table?: Answer["table"];
   /** The language it is in, when the server worded it (D-082). */
@@ -595,7 +598,10 @@ export function ConversationPanel({
     } catch (e) {
       stopSession();
       if (answer) return backToChoices(say_.quantity.notHeard);
-      tell({ text: say_.micFailed(noTyping(startFailureMessage(e))), tone: "error", detail: say_.micHelp });
+      // Refused although allowed before (withdrawn, or turned off by the computer): the same guide as a refusal (D-107).
+      const name = (e as { name?: string })?.name;
+      if (name === "NotAllowedError" || name === "SecurityError") return void refusedFor((e as { cause?: unknown }).cause ?? e);
+      tell({ text: say_.micFailed(noTyping(startFailureMessage(e))), tone: "error" });
       setRetry(() => () => void startListening());
       setPhase("error");
       void mic.refresh(); // it may have been taken away since the page opened
@@ -608,19 +614,30 @@ export function ConversationPanel({
    * Says why the microphone cannot be used, cleared by itself when the browser allows it. Try again asks the browser
    * again from a click (D-106): a site still blocked is refused at once, one allowed in settings since then records.
    */
-  function micRefused(text: string, detail?: string) {
+  function micRefused(text: string, detail?: string, guide?: { heading: string; steps: readonly string[] }) {
     micProblem.current = true;
-    tell({ text, tone: "error", detail: detail ?? null });
+    tell({ text, tone: "error", detail: detail ?? null, ...(guide ?? {}) });
     setRetry(() => () => void askForMicrophone());
     setPhase("error");
     stopSession();
   }
 
-  /** The browser's error, said as what the person can do about it (D-106). */
-  function refusedFor(error: unknown) {
+  /**
+   * The browser's error, said as what the person can do about it (D-106). A refusal is told apart by the browser's own
+   * answer (D-107): blocked for this site, a prompt closed without an answer, or the computer's microphone turned off for
+   * the browser. Each has its own steps; no site can make the browser ask again once it is blocked.
+   */
+  async function refusedFor(error: unknown) {
     const name = (error as { name?: string })?.name;
-    if (name === "NotAllowedError" || name === "SecurityError") return micRefused(say_.micRequired, say_.micHelp);
-    micRefused(say_.micFailed(noTyping(startFailureMessage(error))));
+    if (name !== "NotAllowedError" && name !== "SecurityError") return micRefused(say_.micFailed(noTyping(startFailureMessage(error))));
+    const state = await microphone.current().catch(() => "unknown" as const);
+    if (!mounted.current) return;
+    blockedGuide(micRefusal(error, state));
+  }
+  function blockedGuide(kind: MicRefusal) {
+    const m = say_.mic;
+    const c = m[kind];
+    micRefused(c.text, "note" in c ? (c.note as string) : undefined, { heading: m.title, steps: c.steps });
   }
 
   /**
@@ -650,7 +667,7 @@ export function ConversationPanel({
       const error = await mic.request(answer);
       if (!mounted.current) return; // left the page while the prompt was open: nothing may start recording
       if (!error) return await startListening();
-      refusedFor(error);
+      await refusedFor(error);
     } finally {
       askingMic.current = false;
       if (mounted.current) setAskingNow(false);
@@ -781,7 +798,7 @@ export function ConversationPanel({
     abandonListening();
     stopSession();
     if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
-    tell({ text: say_.micInterrupted, tone: "error", detail: say_.micHelp });
+    tell({ text: say_.micInterrupted, tone: "error" });
     setRetry(() => () => void startListening());
     setPhase("error");
   }
@@ -1122,7 +1139,7 @@ export function ConversationPanel({
   useEffect(() => {
     if (sessionRef.current && mic.state === "denied") {
       if (recorder.current) abandonListening();
-      micRefused(say_.micRequired, say_.micHelp);
+      blockedGuide("blocked");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only a change of permission ends it here
   }, [mic.state]);
@@ -1227,7 +1244,15 @@ export function ConversationPanel({
 
           {reply && !(waiting?.status === "proposal_created" && waiting.reply) && (
             <div className={`vf-reply${reply.tone ? ` ${reply.tone}` : ""}`}>
+              {reply.heading && <p className="vf-reply-title"><strong>{reply.heading}</strong></p>}
               <p>{reply.text}</p>
+              {reply.steps && reply.steps.length > 0 && (
+                <ol className="vf-steps">
+                  {reply.steps.map((step, i) => (
+                    <li key={i}>{step}</li>
+                  ))}
+                </ol>
+              )}
               {reply.detail && <p className="vf-detail" lang="en">{reply.detail}</p>}
               {reply.items && reply.items.length > 0 && (
                 <ul className="vf-items">

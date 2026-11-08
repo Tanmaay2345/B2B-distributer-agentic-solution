@@ -159,6 +159,23 @@ export const browserMicrophone: MicrophoneAccess = {
 
 const UNAVAILABLE = new Set(["NotFoundError", "OverconstrainedError", "NotSupportedError"]);
 
+/**
+ * Why the browser refused the microphone (D-107), so the person is told what they can do. Browsers give one error name,
+ * `NotAllowedError`, for all three, and no way to show the prompt again once a site is blocked:
+ * - `system`: the computer has turned the microphone off for the browser (Chrome: "Permission denied by system"), or the
+ *   site is allowed and was still refused; the browser's site settings cannot fix it.
+ * - `dismissed`: the prompt was closed without an answer, or Chrome stopped asking after it was closed several times;
+ *   the site is not blocked ("Ask"), so Try again asks again, and Reset permission clears the automatic block.
+ * - `blocked`: the site is blocked in the browser's settings, or Block was chosen.
+ */
+export type MicRefusal = "blocked" | "dismissed" | "system";
+export function micRefusal(error: unknown, state: KnownMicPermission | "unknown"): MicRefusal {
+  const message = String((error as { message?: unknown })?.message ?? "").toLowerCase();
+  if (/\bsystem\b/.test(message) || state === "granted") return "system";
+  if (/dismiss/.test(message) || state === "prompt") return "dismissed";
+  return "blocked";
+}
+
 export function useMicrophonePermission(access: MicrophoneAccess = browserMicrophone) {
   const [state, setState] = useState<MicPermission>(access.known ?? "checking");
   const asking = useRef(false);

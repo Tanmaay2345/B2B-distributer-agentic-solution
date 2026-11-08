@@ -205,6 +205,22 @@ describe("the microphone opened by the click that opens the assistant (D-106)", 
   });
 });
 
+describe("why the browser refused the microphone (D-107)", () => {
+  it.each([
+    ["Chrome, blocked for the site", "Permission denied", "denied", "blocked"],
+    ["Block chosen at the prompt", "Permission denied", "denied", "blocked"],
+    ["the prompt closed", "Permission dismissed", "prompt", "dismissed"],
+    ["Chrome stopped asking after closes (site still 'Ask')", "Permission denied", "prompt", "dismissed"],
+    ["the computer turned it off", "Permission denied by system", "prompt", "system"],
+    ["the computer turned it off, site allowed", "Permission denied by system", "granted", "system"],
+    ["allowed for the site and refused anyway", "Permission denied", "granted", "system"],
+    ["Safari's wording, permission state unknown", "The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.", "unknown", "blocked"],
+  ] as const)("%s → %s", async (_name, message, state, kind) => {
+    const { micRefusal } = await import("./microphone-permission");
+    expect(micRefusal(Object.assign(new Error(message), { name: "NotAllowedError" }), state)).toBe(kind);
+  });
+});
+
 /** Fake network for the components: the replies are scripted per "METHOD url". */
 function fakeNetwork(replies: Record<string, (() => Response | Promise<Response>)[]>) {
   const calls: { url: string; method: string; body: unknown }[] = [];

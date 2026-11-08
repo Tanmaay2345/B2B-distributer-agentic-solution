@@ -167,7 +167,8 @@ export const startMicRecording: StartRecording = async (onAutoStop, onLevel, onI
     stream = (handed && (await handed)) ?? (await navigator.mediaDevices.getUserMedia(RECORDING_CONSTRAINTS));
   } catch (e) {
     micLog("microphone failed to start", { error: (e as { name?: string })?.name ?? "unknown" });
-    throw new Error(microphoneMessage(e));
+    // The browser's error name and its own reason stay with it (D-107): a refusal "by system" needs different steps.
+    throw Object.assign(new Error(microphoneMessage(e), { cause: e }), { name: (e as { name?: string })?.name ?? "Error" });
   }
   const tracks = stream.getAudioTracks();
   micLog("microphone opened", { tracks: tracks.length, trackState: tracks[0]?.readyState, muted: tracks[0]?.muted, enabled: tracks[0]?.enabled });
