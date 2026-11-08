@@ -51,7 +51,7 @@ describe.skipIf(!hasPostgres)("paid voice quota on PostgreSQL (D-086)", () => {
       rateLimitPerMinute: 1e6,
       voiceLimits: l,
       demoLimits: { readingsPerDay: 20, readingsPerMinute: 2 },
-      orgLimits: { readingsPerDay: 200, voicePerDay: 1e6 },
+      orgLimits: { readingsPerDay: 200 },
       now: () => clock,
     });
   };
@@ -89,14 +89,14 @@ describe.skipIf(!hasPostgres)("paid voice quota on PostgreSQL (D-086)", () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
-  it("spoken replies now have a daily limit, across instances", async () => {
+  it("spoken replies keep the whole service's daily limit, across instances (D-108)", async () => {
     const l = roomy();
-    l.speak.demoVisitor.perDay = 2;
+    l.speak.global.perDay = 2;
     await speak(instance(l), visitor("a"));
     later(MIN);
-    await speak(instance(l), visitor("a"));
+    await speak(instance(l), visitor("b"));
     later(MIN);
-    await expect(speak(instance(l), visitor("a"))).rejects.toMatchObject({ code: "RATE_LIMITED", message: expect.stringContaining("demo voice limit") });
+    await expect(speak(instance(l), visitor("c"))).rejects.toMatchObject({ code: "RATE_LIMITED" });
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
@@ -140,7 +140,6 @@ describe.skipIf(!hasPostgres)("paid voice quota on PostgreSQL (D-086)", () => {
 
   it("rotating pass and network together stops at the global limit", async () => {
     const l = roomy();
-    l.transcribe.demoVisitor.perDay = 1;
     l.transcribe.global.perDay = 3;
     fetchFn.mockImplementation(async () => TRANSCRIPT());
     const svc = instance(l);
@@ -219,14 +218,14 @@ describe.skipIf(!hasPostgres)("paid voice quota on PostgreSQL (D-086)", () => {
     expect(await count("voice_reservations")).toBe(0);
   });
 
-  it("a signed-in organisation uses its own limits, unaffected by an exhausted demo, and limits reset", async () => {
+  it("a signed-in organisation uses its own limits, unaffected by a demo visitor at its limit, and limits reset", async () => {
     const l = roomy();
-    l.speak.demoVisitor.perDay = 1;
+    l.speak.demoVisitor.perMinute = 1;
     await speak(instance(l), visitor("a"));
     await expect(speak(instance(l), visitor("a"))).rejects.toMatchObject({ code: "RATE_LIMITED" });
     const { orgId, userId } = await db.addAccount("Real Distributor");
     await expect(speak(instance(l), { orgId, userId })).resolves.toBeTruthy();
-    later(DAY + MIN);
+    later(MIN + 1);
     await expect(speak(instance(l), visitor("a"))).resolves.toBeTruthy();
   });
 
@@ -250,24 +249,31 @@ describe.skipIf(!hasPostgres)("paid voice quota on PostgreSQL (D-086)", () => {
     expect(await count("voice_provider_calls")).toBe(61);
   });
 
-  it("D-089: a demo visitor and a network keep their own daily limits", async () => {
+  it("D-108: one demo visitor on one network has no daily limit of its own (the old 15 and 30), on the default limits", async () => {
     fetchFn.mockImplementation(async () => TRANSCRIPT());
     const svc = instance(DEFAULT_VOICE_LIMITS);
-    const say = (pass: string, network: string) => svc.forActor(visitor(pass, network)).transcribe({ audio: textAsWav("two words") });
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 40; i++) {
       later(MIN);
-      await say("one", "office");
+      await svc.forActor(visitor("one", "office")).transcribe({ audio: textAsWav("two words") });
     }
-    later(MIN);
-    await expect(say("one", "office")).rejects.toMatchObject({ code: "RATE_LIMITED", message: expect.stringContaining("demo voice limit") });
-    for (let i = 0; i < 15; i++) {
+    fetchFn.mockImplementation(async () => AUDIO());
+    for (let i = 0; i < 25; i++) {
       later(MIN);
-      await say("two", "office");
+      await speak(svc, visitor("one", "office"));
     }
-    later(MIN);
-    await expect(say("three", "office")).rejects.toMatchObject({ code: "RATE_LIMITED" });
-    expect(fetchFn).toHaveBeenCalledTimes(30);
+    expect(fetchFn).toHaveBeenCalledTimes(65);
   });
+
+  it("D-108: one signed-in user passes the old 400 a day and the organisation the old 500, on the default limits", async () => {
+    fetchFn.mockImplementation(async () => TRANSCRIPT());
+    const { orgId, userId } = await db.addAccount("Very Busy Distributor");
+    const svc = instance(DEFAULT_VOICE_LIMITS).forActor({ orgId, userId });
+    for (let i = 0; i < 510; i++) {
+      later(MIN);
+      await svc.transcribe({ audio: textAsWav("two words") });
+    }
+    expect(fetchFn).toHaveBeenCalledTimes(510);
+  }, 180_000);
 
   it("D-089: the global daily limits still hold the demo", async () => {
     const l = structuredClone(DEFAULT_VOICE_LIMITS);
@@ -297,7 +303,7 @@ describe.skipIf(!hasPostgres)("paid voice quota on PostgreSQL (D-086)", () => {
   it("defaults give every door a limit", () => {
     for (const k of ["transcribe", "speak"] as const) {
       const d = DEFAULT_VOICE_LIMITS[k];
-      expect(Math.min(d.calls.perDay, d.global.perDay, d.demo.perMinute, d.demoVisitor.perDay, d.demoNetwork.perDay, d.global.concurrent, d.demo.concurrent)).toBeGreaterThan(0);
+      expect(Math.min(d.calls.perDay, d.global.perDay, d.global.perMinute, d.demo.perMinute, d.demoVisitor.perMinute, d.demoNetwork.perMinute, d.user.perMinute, d.organisation.perMinute, d.global.concurrent, d.demo.concurrent, d.organisation.concurrent)).toBeGreaterThan(0);
     }
   });
 });

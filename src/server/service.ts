@@ -122,7 +122,7 @@ function fingerprint(value: unknown): string {
 /** D-065 defaults: at most this many paid Gemini readings per demo organisation per 24 h. Demo voice has no workspace-wide daily cap (D-089). */
 export const DEFAULT_DEMO_LIMITS = { readingsPerDay: 20, readingsPerMinute: 2 };
 /** D-066 defaults for every signed-in organisation: a ceiling against runaway cost, well above a pilot's daily use. */
-export const DEFAULT_ORG_LIMITS = { readingsPerDay: 200, voicePerDay: 500 };
+export const DEFAULT_ORG_LIMITS = { readingsPerDay: 200 };
 
 /**
  * D-084 defaults for paid document reading, counted per attempt in the database. One attempt is at most
@@ -150,19 +150,21 @@ export type ReadingLimitsConfig = typeof DEFAULT_READING_LIMITS;
 
 /**
  * D-086 defaults for paid voice, counted per request in the database. `calls` is the hard cap on requests really sent
- * to Gnani. An organisation's daily transcriptions stay ORG_VOICE_PER_DAY. The demo has no daily cap of its own (D-089):
- * it is held by its per-minute and concurrent limits, the per-visitor and per-network daily limits, and the global ones.
+ * to Gnani. Only the whole service has a daily cap (D-108): no visitor, network, user or organisation has a daily
+ * allowance of its own (D-089 removed the demo's). Each is still held by its per-minute and concurrent limits.
  */
-const voiceDefaults = (demoVisitorPerDay: number, callsPerDay: number) => ({
+const voiceDefaults = (callsPerDay: number) => ({
   calls: { perDay: callsPerDay, perMinute: 90, tokensPerDay: Number.MAX_SAFE_INTEGER },
   global: { perDay: 1500, perMinute: 60, concurrent: 10 },
-  organisation: { perDay: 500, perMinute: 30, concurrent: 5 },
-  user: { perDay: 400, perMinute: 20 },
+  organisation: { perMinute: 30, concurrent: 5 },
+  user: { perMinute: 20 },
   demo: { perMinute: 6, concurrent: 2 },
-  demoVisitor: { perDay: demoVisitorPerDay, perMinute: 4 },
-  demoNetwork: { perDay: 2 * demoVisitorPerDay, perMinute: 6 },
+  demoVisitor: { perMinute: 4 },
+  demoNetwork: { perMinute: 6 },
 });
-export const DEFAULT_VOICE_LIMITS = { transcribe: voiceDefaults(15, 1500), speak: voiceDefaults(20, 1800) };
+export const DEFAULT_VOICE_LIMITS = { transcribe: voiceDefaults(1500), speak: voiceDefaults(1800) };
+/** No daily allowance at this level (D-108): the per-minute, concurrent and global limits still apply. */
+const NO_DAILY_LIMIT = Number.MAX_SAFE_INTEGER;
 export type VoiceLimitsConfig = typeof DEFAULT_VOICE_LIMITS;
 const VOICE_LEASE_MS = 2 * 60 * 1000;
 /** A reading abandoned by a dead server frees its slot after this. Longer than the provider time limit, retries included. */
@@ -391,8 +393,8 @@ export interface ServiceDeps {
    * counted from stored records (so it holds across server instances), plus a per-minute burst limit.
    */
   demoLimits?: { readingsPerDay: number; readingsPerMinute: number };
-  /** Cost ceiling for every signed-in organisation (D-066): paid readings / transcriptions per rolling 24 h. */
-  orgLimits?: { readingsPerDay: number; voicePerDay: number };
+  /** Cost ceiling for every signed-in organisation (D-066): paid readings per rolling 24 h (voice has none of its own, D-108). */
+  orgLimits?: { readingsPerDay: number };
   /** Limits on paid reading, enforced in the database before the provider is called (D-084). */
   readingLimits?: ReadingLimitsConfig;
   /** Limits on paid voice, enforced in the database before Gnani is called (D-086). */
@@ -544,7 +546,7 @@ export class BatchService {
   private demoLimits: { readingsPerDay: number; readingsPerMinute: number };
   private readingLimits: ReadingLimitsConfig;
   private voiceLimits: VoiceLimitsConfig;
-  private orgLimits: { readingsPerDay: number; voicePerDay: number };
+  private orgLimits: { readingsPerDay: number };
   private inflightTranscriptions = new Map<string, Promise<Transcription>>();
   private lastPurge = 0;
 
@@ -2179,10 +2181,11 @@ export class BatchService {
     const limits: ReadingLimits = {
       global: l.global,
       provider: l.calls,
-      network: demo ? l.demoNetwork : null,
-      organisation: demo ? { ...l.demo, perDay: Number.MAX_SAFE_INTEGER } : { ...l.organisation, perDay: kind === "transcribe" ? this.orgLimits.voicePerDay : l.organisation.perDay },
-      client: demo ? l.demoVisitor : l.user,
-      document: { perDay: Number.MAX_SAFE_INTEGER },
+      // Only the whole service has a daily cap (D-108); every narrower level keeps its per-minute and concurrent limits.
+      network: demo ? { ...l.demoNetwork, perDay: NO_DAILY_LIMIT } : null,
+      organisation: { ...(demo ? l.demo : l.organisation), perDay: NO_DAILY_LIMIT },
+      client: { ...(demo ? l.demoVisitor : l.user), perDay: NO_DAILY_LIMIT },
+      document: { perDay: NO_DAILY_LIMIT },
     };
     const clientKey = demo ? actor.clientKey! : `user:${actor.userId}`;
     // A retry of one request shares a key, across instances too; anything else is its own request.

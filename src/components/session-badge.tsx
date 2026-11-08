@@ -18,7 +18,8 @@ export function SessionBadge() {
         ? `Local test session: synthetic account ${local} (no sign-in; development server only)`
         : preview
           ? `Demo preview — synthetic data: signed in as ${preview} without the sign-in screen (Vercel Preview only)`
-          : "Demo workspace — test data shared by every visitor; automatic reading and voice have a small daily limit. Sign in for your own documents."}
+          : // D-108: voice has no personal daily limit; reading keeps its daily limit; one daily cap covers everyone.
+            "Demo workspace — test data shared by every visitor. Automatic reading has a small daily limit; voice has no personal daily limit, only a per-minute pace and an overall daily cap shared by everyone. Sign in for your own documents."}
     </div>
   );
 }

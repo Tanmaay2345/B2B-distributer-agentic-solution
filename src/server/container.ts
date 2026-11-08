@@ -211,11 +211,12 @@ export function voiceLimits(env: NodeJS.ProcessEnv = process.env): VoiceLimitsCo
   const one = (prefix: string, d: VoiceLimitsConfig["speak"]) => ({
     calls: { ...d.calls, perDay: n(`${prefix}_PROVIDER_CALLS_PER_DAY`, d.calls.perDay), perMinute: n(`${prefix}_PROVIDER_CALLS_PER_MINUTE`, d.calls.perMinute) },
     global: { perDay: n(`${prefix}_GLOBAL_PER_DAY`, d.global.perDay), perMinute: n(`${prefix}_GLOBAL_PER_MINUTE`, d.global.perMinute), concurrent: n(`${prefix}_GLOBAL_CONCURRENT`, d.global.concurrent) },
-    organisation: { perDay: n(`${prefix}_ORG_PER_DAY`, d.organisation.perDay), perMinute: n(`${prefix}_ORG_PER_MINUTE`, d.organisation.perMinute), concurrent: n(`${prefix}_ORG_CONCURRENT`, d.organisation.concurrent) },
-    user: { perDay: n(`${prefix}_USER_PER_DAY`, d.user.perDay), perMinute: n(`${prefix}_USER_PER_MINUTE`, d.user.perMinute) },
+    // No daily allowance per organisation, user, visitor or network (D-108): only per-minute and concurrent limits.
+    organisation: { perMinute: n(`${prefix}_ORG_PER_MINUTE`, d.organisation.perMinute), concurrent: n(`${prefix}_ORG_CONCURRENT`, d.organisation.concurrent) },
+    user: { perMinute: n(`${prefix}_USER_PER_MINUTE`, d.user.perMinute) },
     demo: { perMinute: n(`${prefix}_DEMO_PER_MINUTE`, d.demo.perMinute), concurrent: n(`${prefix}_DEMO_CONCURRENT`, d.demo.concurrent) },
-    demoVisitor: { perDay: n(`${prefix}_DEMO_VISITOR_PER_DAY`, d.demoVisitor.perDay), perMinute: n(`${prefix}_DEMO_VISITOR_PER_MINUTE`, d.demoVisitor.perMinute) },
-    demoNetwork: { perDay: n(`${prefix}_DEMO_NETWORK_PER_DAY`, d.demoNetwork.perDay), perMinute: n(`${prefix}_DEMO_NETWORK_PER_MINUTE`, d.demoNetwork.perMinute) },
+    demoVisitor: { perMinute: n(`${prefix}_DEMO_VISITOR_PER_MINUTE`, d.demoVisitor.perMinute) },
+    demoNetwork: { perMinute: n(`${prefix}_DEMO_NETWORK_PER_MINUTE`, d.demoNetwork.perMinute) },
   });
   return { transcribe: one("VOICE_TRANSCRIBE", DEFAULT_VOICE_LIMITS.transcribe), speak: one("VOICE_SPEAK", DEFAULT_VOICE_LIMITS.speak) };
 }
@@ -245,7 +246,6 @@ export function orgLimits(env: NodeJS.ProcessEnv = process.env) {
   };
   return {
     readingsPerDay: n("ORG_READINGS_PER_DAY", DEFAULT_ORG_LIMITS.readingsPerDay),
-    voicePerDay: n("ORG_VOICE_PER_DAY", DEFAULT_ORG_LIMITS.voicePerDay),
   };
 }
 

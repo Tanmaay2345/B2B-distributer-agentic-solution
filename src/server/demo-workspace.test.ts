@@ -6,7 +6,7 @@ import { JsonFileRepository, LocalDocumentStorage } from "./adapters/local";
 import type { Extractor } from "./ports";
 import { BatchService, DEFAULT_VOICE_LIMITS, type VoiceLimitsConfig } from "./service";
 import type { SpeechToText } from "./voice/ports";
-import { demoLimits, voiceLimits } from "./container";
+import { demoLimits, orgLimits, voiceLimits } from "./container";
 import { textAsWav } from "@/lib/wav";
 
 /**
@@ -49,9 +49,9 @@ describe("demo workspace visitors (D-065 budget)", () => {
   const voiceService = (voiceLimits: VoiceLimitsConfig, now: () => Date = () => new Date()) =>
     new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo: new JsonFileRepository(path.join(dir, "db.json")), extractor: { provider: "gemini", model: "gemini-test", demo: false, extract } as unknown as Extractor, speech: { provider: "gnani", transcribe } as unknown as SpeechToText, voiceLimits, now });
 
-  it("voice beyond a visitor's limit is refused before Gnani is called", async () => {
+  it("voice beyond a visitor's per-minute limit is refused before Gnani is called", async () => {
     const limits = structuredClone(DEFAULT_VOICE_LIMITS);
-    limits.transcribe.demoVisitor.perDay = 0;
+    limits.transcribe.demoVisitor.perMinute = 0;
     expect(await code(voiceService(limits).forActor(DEMO).transcribe({ audio: textAsWav("two words") }))).toBe("RATE_LIMITED");
     expect(transcribe).not.toHaveBeenCalled();
   });
@@ -66,6 +66,38 @@ describe("demo workspace visitors (D-065 budget)", () => {
     expect(transcribe).toHaveBeenCalledTimes(61);
   });
 
+  // D-108: no visitor, network, user or organisation has a daily voice allowance; the whole service still has one.
+  it("D-108: one demo visitor on one network goes past the old 15 and 30 a day, on the default limits", async () => {
+    let t = Date.parse("2026-11-08T00:00:00Z");
+    const demo = voiceService(DEFAULT_VOICE_LIMITS, () => new Date((t += 60_000)));
+    const visitor = demo.forActor({ ...DEMO, clientKey: "pass:one", networkKey: "network:one" });
+    for (let i = 0; i < 100; i++) await visitor.transcribe({ audio: textAsWav("two words") });
+    expect(transcribe).toHaveBeenCalledTimes(100);
+  });
+
+  // The signed-in user's old 400 and organisation's old 500 are proven on PostgreSQL (voice-quota-postgres.test.ts),
+  // the store Production uses; this local store never counted them.
+
+  it("D-108: the whole service's daily cap still refuses, before Gnani is called", async () => {
+    let t = Date.parse("2026-11-08T00:00:00Z");
+    const limits = structuredClone(DEFAULT_VOICE_LIMITS);
+    limits.transcribe.global.perDay = 2;
+    const user = voiceService(limits, () => new Date((t += 60_000))).forActor(REAL);
+    await user.transcribe({ audio: textAsWav("two words") });
+    await user.transcribe({ audio: textAsWav("two words") });
+    expect(await code(user.transcribe({ audio: textAsWav("two words") }))).toBe("RATE_LIMITED");
+    expect(transcribe).toHaveBeenCalledTimes(2);
+  });
+
+  it("D-108: the user's per-minute limit still holds", async () => {
+    const limits = structuredClone(DEFAULT_VOICE_LIMITS);
+    limits.transcribe.user.perMinute = 1;
+    const user = voiceService(limits, () => new Date("2026-11-08T10:00:00Z")).forActor(REAL);
+    await user.transcribe({ audio: textAsWav("two words") });
+    expect(await code(user.transcribe({ audio: textAsWav("two words") }))).toBe("RATE_LIMITED");
+    expect(transcribe).toHaveBeenCalledTimes(1);
+  });
+
   it("D-089: a demo pass is still required, and the old settings no longer set a cap", async () => {
     expect(await code(voiceService(DEFAULT_VOICE_LIMITS).forActor({ ...DEMO, clientKey: undefined }).transcribe({ audio: textAsWav("two words") }))).toBe("DEMO_PASS_REQUIRED");
     expect(transcribe).not.toHaveBeenCalled();
@@ -73,6 +105,11 @@ describe("demo workspace visitors (D-065 budget)", () => {
     expect(demoLimits(env)).not.toHaveProperty("voicePerDay");
     expect(voiceLimits(env).transcribe.demo).not.toHaveProperty("perDay");
     expect(voiceLimits(env).speak.demo).not.toHaveProperty("perDay");
+    // D-108: nor do the individual daily voice settings.
+    const old = { ORG_VOICE_PER_DAY: "1", VOICE_TRANSCRIBE_USER_PER_DAY: "1", VOICE_TRANSCRIBE_ORG_PER_DAY: "1", VOICE_TRANSCRIBE_DEMO_VISITOR_PER_DAY: "1", VOICE_TRANSCRIBE_DEMO_NETWORK_PER_DAY: "1", VOICE_SPEAK_USER_PER_DAY: "1", VOICE_SPEAK_ORG_PER_DAY: "1", VOICE_SPEAK_DEMO_VISITOR_PER_DAY: "1", VOICE_SPEAK_DEMO_NETWORK_PER_DAY: "1" } as unknown as NodeJS.ProcessEnv;
+    for (const kind of ["transcribe", "speak"] as const) for (const level of ["user", "organisation", "demoVisitor", "demoNetwork"] as const) expect(voiceLimits(old)[kind][level]).not.toHaveProperty("perDay");
+    expect(orgLimits(old)).not.toHaveProperty("voicePerDay");
+    expect(voiceLimits(old).transcribe.global.perDay).toBe(1500); // the whole service's cap stays
   });
 
   it("a signed-in user of the same deployment keeps paid reading (with confirmation)", async () => {
@@ -108,7 +145,7 @@ describe("organisation ceiling (D-066)", () => {
       storage: new LocalDocumentStorage(path.join(dir, "docs2")),
       repo: new JsonFileRepository(path.join(dir, "db2.json")),
       extractor: { provider: "gemini", model: "gemini-test", demo: false, extract } as unknown as Extractor,
-      orgLimits: { readingsPerDay: 1, voicePerDay: 0 },
+      orgLimits: { readingsPerDay: 1 },
     });
     const real = limited.forActor(REAL);
     const a = await real.upload({ bytes: PNG, originalName: "a.png" });
