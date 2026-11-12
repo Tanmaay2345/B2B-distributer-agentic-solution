@@ -45,13 +45,13 @@ describe("traceFetch", () => {
     const fakeNetwork = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init);
       seen.push(`${req.method} ${new URL(req.url).host}`);
-      return seen.length < 3 ? new Response(JSON.stringify({ error: { code: 503, message: "busy" } }), { status: 503 }) : new Response(JSON.stringify({ error: { code: 400, message: "stop" } }), { status: 400 });
+      return seen.length < 4 ? new Response(JSON.stringify({ error: { code: 503, message: "busy" } }), { status: 503 }) : new Response(JSON.stringify({ error: { code: 400, message: "stop" } }), { status: 400 });
     });
     const t = traceFetch(fakeNetwork as unknown as typeof fetch);
     vi.stubGlobal("fetch", t.fetch);
     const error = await new GeminiExtractor({ apiKey: FAKE_KEY, timeoutMs: 60_000, sleep: async () => {} }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
     expect(error).toBeInstanceOf(Error); // the fake never answers successfully
-    expect(t.attempts.map((a) => a.status)).toEqual([503, 503]); // first request + one explicit retry (D-047), then it stops
+    expect(t.attempts.map((a) => a.status)).toEqual([503, 503, 503]); // first request + two explicit retries (D-047, D-114), then it stops
     expect(new Set(t.attempts.map((a) => a.target)).size).toBe(1);
     expect(t.attempts[0].target).toMatch(/interactions$/);
     expect(JSON.stringify(t.attempts)).not.toContain(FAKE_KEY);

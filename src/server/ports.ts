@@ -140,6 +140,36 @@ export interface ExtractorInput {
   beforeRequest?: (attempt: number) => Promise<void>;
   /** The provider's own token counts for the request just answered. */
   onUsage?: (usage: ProviderTokens) => void | Promise<void>;
+  /** Every request this reading sent or was refused, once the reading ends (succeeded or not), for the audit trail (D-114). */
+  onAttempts?: (attempts: ProviderAttemptRecord[]) => void;
+}
+
+/**
+ * One request of a reading, as kept in the audit trail (D-114). Safe to store and show: status codes, timings and waits
+ * only; never the key, the document, the request or the provider's message text.
+ */
+export interface ProviderAttemptRecord {
+  n: number;
+  /** Seconds after the reading started. */
+  startedSeconds: number;
+  seconds: number;
+  /** `refused`: the request was not sent (no permission under the reading limits). */
+  outcome: "answered" | "error" | "timed_out" | "refused";
+  httpStatus: number | null;
+  /** The provider's status name, e.g. UNAVAILABLE, RESOURCE_EXHAUSTED. */
+  providerStatus: string | null;
+  /** For failures without an HTTP answer: the error class and system codes (e.g. UND_ERR_CONNECT_TIMEOUT). */
+  errorName: string | null;
+  causeCodes: string[];
+  /** What the provider asked us to wait (Retry-After or its own retry delay), in seconds. */
+  retryAfterSeconds: number | null;
+  /** How long we waited before the next request (null: there was none). */
+  waitSeconds: number | null;
+  /** Why no further request was sent after this one, when it failed. */
+  stopReason: string | null;
+  /** The model the provider said answered, when it says (it can differ from the one asked for, e.g. a retired alias). */
+  servedModel: string | null;
+  tokens: ProviderTokens | null;
 }
 
 export interface Extractor {

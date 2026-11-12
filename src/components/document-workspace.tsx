@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, STATUS_LABEL, api, newRequestId, postJson } from "@/components/api";
+import { POLL_TIMEOUT_MS, isNotOlder, startStatusPoller, type ConnectionState, type StatusPoller } from "@/components/status-poller";
 import { ActivityPanel } from "@/components/activity";
 import { ErrorNote, WaitingProposals } from "@/components/assistant";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -211,22 +212,31 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
     loadProposals();
     api<{ events: AuditEvent[] }>(`${base}/audit`).then((r) => setAudit(r.events), () => setAudit(null));
   }, [base, status, revision, loadProposals]);
-  /** A status check failed while reading: the read itself is on the server, so this is said calmly and checking continues. */
-  const [unreachable, setUnreachable] = useState(false);
+  /**
+   * Status checks while the server reads the document (D-112): one request at a time, each with its own 8 s timeout; a
+   * check that does not answer is cancelled and sent again at once, repeated failures back off, and checking resumes
+   * as soon as the network is back. A failed check only says the server could not be reached: the reading carries on
+   * there, so the page never shows the document as failed or done until the server itself says so.
+   */
+  const [connection, setConnection] = useState<ConnectionState | null>(null);
+  const unreachable = (connection?.failures ?? 0) >= 2; // one lost check is retried at once, without alarming anyone
+  const poller = useRef<StatusPoller | null>(null);
   useEffect(() => {
     if (!status || !POLL_STATUSES.has(status)) return;
-    const poll = async () => {
-      try {
-        setView(await api<BatchView>(base));
-        setUnreachable(false);
-      } catch (e) {
-        const err = e as ApiError;
-        if (err.code === "UNAUTHENTICATED" || err.code === "NOT_FOUND") setError({ message: err.message, code: err.code }); // checking again cannot help
-        else setUnreachable(true);
-      }
+    const p = startStatusPoller<BatchView>(base, {
+      fetchOnce: (signal) => api<BatchView>(base, { signal }, POLL_TIMEOUT_MS), // its own request: never joins a stalled one
+      isTerminal: (v) => !POLL_STATUSES.has(v.batch.status),
+      onValue: (v) => setView((prev) => (isNotOlder(prev?.batch, v.batch) ? v : prev)),
+      onConnection: setConnection,
+      isFatal: (e) => (e as ApiError).code === "UNAUTHENTICATED" || (e as ApiError).code === "NOT_FOUND", // checking again cannot help
+      onFatal: (e) => setError({ message: (e as ApiError).message, code: (e as ApiError).code }),
+    });
+    poller.current = p;
+    return () => {
+      p.stop();
+      if (poller.current === p) poller.current = null;
+      setConnection(null);
     };
-    const t = setInterval(poll, 1500);
-    return () => clearInterval(t);
   }, [status, base]);
 
   /** Message from the server when reading would use a paid external service (asked before anything is read). */
@@ -593,7 +603,15 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
       {reviewing && !agentApplying && !agentProcessing && question && <PlacementQuestionCard key={`${question.target}@${batch.revision}`} question={question} busy={busy} onAnswer={answerPlacement} />}
 
       {flow.phase === "reading" ? (
-        <AgentReading key={readingSince(batch)} fileName={batch.document.originalName} startedAt={readingSince(batch)} unreachable={unreachable} stage={batch.extraction?.progress?.stage} />
+        <>
+          <AgentReading key={readingSince(batch)} fileName={batch.document.originalName} startedAt={readingSince(batch)} unreachable={unreachable} stage={batch.extraction?.progress?.stage} />
+          {connection?.lost && (
+            <p className="agent-status" data-poll-state="lost">
+              Still no answer from the server. Nothing has changed on your document.{" "}
+              <button className="btn" onClick={() => poller.current?.checkNow()}>Check now</button>
+            </p>
+          )}
+        </>
       ) : flow.phase === "processed" ? (
         <AgentReading fileName={batch.document.originalName} startedAt={batch.updatedAt} unreachable={false} stage="done" />
       ) : flow.phase === "reviewing" && batch.review ? (

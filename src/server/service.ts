@@ -16,7 +16,7 @@ import {
   startExtraction,
   startManualReview,
 } from "@/domain/batch";
-import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
+import { ExtractionOutputSchema, ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import type { DemoPassDecision, ReadingLimits, ReservationDecision, ReservationOutcome, UsageDay, VoiceKind } from "@/domain/reading-quota";
 import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
 import { suggestByVariant } from "@/domain/spoken-variants";
@@ -35,7 +35,7 @@ import { latestRetailerDocument } from "@/domain/opening";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { newChallenge, newPass, verifySolution } from "./demo-pass";
 import { inspectDocument } from "./document-limits";
-import { ExtractionError, ProviderCallRefused, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor, type ProviderTokens } from "./ports";
+import { ExtractionError, ProviderCallRefused, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor, type ProviderAttemptRecord, type ProviderTokens } from "./ports";
 import {
   FOCUSED_LINE,
   InterpreterError,
@@ -862,6 +862,8 @@ export class BatchService {
     let understood: ReviewState | null = null;
     let providerCalled = false;
     let callId: string | null = null;
+    /** Every request this reading sent or was refused (D-114), for the audit trail. Readers that do not report them leave it empty. */
+    let attempts: ProviderAttemptRecord[] = [];
     /** One atomic permission per real request: the hard cap (D-085). Nothing is sent without it. */
     const beforeRequest = async (attempt: number) => {
       if (!reservationId) return;
@@ -891,7 +893,12 @@ export class BatchService {
       if (!extractor.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
       if (!reservationId) await this.recordReadingStage(batchId, "reading");
-      const output = await extractor.extract({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage });
+      const answer = await extractor.extract({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage, onAttempts: (a) => (attempts = a) });
+      // The same rules for every reader (D-114): whatever a provider returned is checked here again before anything is
+      // placed or saved, so no reader, fallback or future adapter can hand the domain data that skipped validation.
+      const checked = ExtractionOutputSchema.safeParse(answer);
+      if (!checked.success) throw new ExtractionError(`The ${extractor.provider} reading did not match the expected structure. Nothing was saved. Please retry or enter the order manually.`);
+      const output = checked.data;
       // The answer arrived and passed validation (the extractor rejects anything else): the information is extracted.
       await this.recordReadingStage(batchId, "read");
       const review = understandDocument(toReviewState(output, this.newId), output, context);
@@ -914,6 +921,8 @@ export class BatchService {
       const message = failure;
       outcome = (b) => failExtraction(b, message, { provider: extractor.provider, model: extractor.model }, this.now());
     }
+    /** How the reading went, request by request (D-114): the model asked for, the one that answered, and each attempt. */
+    const reading = { model: extractor.model, servedModel: attempts.find((a) => a.servedModel)?.servedModel ?? null, attempts };
     // Reached the provider: counted, succeeded or not, because it may be billed. Never reached it: given back.
     await this.settleReading(reservationId, !providerCalled ? "released" : failure === null ? "succeeded" : "failed");
     try {
@@ -921,8 +930,8 @@ export class BatchService {
         extraction: record,
         extraEvents: (b) =>
           failure === null
-            ? understood ? [this.understoodEvent(b, system, understood)] : []
-            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure}`, { after: { provider: extractor.provider, error: failure } })],
+            ? understood ? [this.understoodEvent(b, system, understood, reading)] : []
+            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure}`, { after: { provider: extractor.provider, error: failure, ...reading } })],
       });
     } catch (error) {
       // Batch was cancelled while extracting: discard the result rather than resurrecting it.
@@ -939,7 +948,7 @@ export class BatchService {
   }
 
   /** The audit record of what was understood and where each retailer was placed. */
-  private understoodEvent(batch: Batch, who: { userId: string; via: ChangeVia }, review: ReviewState): AuditEvent {
+  private understoodEvent(batch: Batch, who: { userId: string; via: ChangeVia }, review: ReviewState, reading?: { model: string | null; servedModel: string | null; attempts: ProviderAttemptRecord[] }): AuditEvent {
     const u = review.understanding!;
     const name = (groupId: string) => review.groups.find((g) => g.id === groupId)?.retailerName;
     const kinds = Object.values(u.comparisons).map((c) => c.kind);
@@ -950,6 +959,7 @@ export class BatchService {
         retailers: u.placements.map((p) => ({ groupId: p.groupId, read: name(p.groupId)?.value ?? name(p.groupId)?.raw ?? null, decision: p.decision, reason: p.reason, candidates: p.candidates })),
         lines: { total: review.rows.length, new: kinds.filter((k) => k === "new").length, changed: kinds.filter((k) => k === "differs").length, same: kinds.filter((k) => k === "same").length, similar: kinds.filter((k) => k === "similar").length, unassigned: review.rows.filter((r) => r.groupId === null).length },
         duplicateOf: u.duplicateOf,
+        ...(reading ? { reading } : {}),
       },
     });
   }

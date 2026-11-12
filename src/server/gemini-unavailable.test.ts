@@ -75,13 +75,28 @@ describe("Gemini busy (503) during a reading", () => {
     // The upload itself starts reading, the paid reader included (D-083).
     while (background.length) await background.shift()!();
 
-    expect(create).toHaveBeenCalledTimes(2); // first request + one bounded retry, then stop
+    expect(create).toHaveBeenCalledTimes(3); // first request + two bounded retries (D-114), then stop
     const view = (await json(await batch.GET(new Request("http://localhost/api", { headers }), params({ id })))).data;
     expect(view.batch.status).toBe("extraction_failed");
     expect(view.batch.extraction.error).toMatch(/temporarily unavailable \(503\): the model is busy at Google \(high demand\)\. Nothing was read\. Retry in a few minutes, or enter the order manually\./);
     expect(view.batch.extraction.error).not.toContain(FAKE_KEY);
     expect(view.canRetryExtraction).toBe(true);
     expect(view.orders).toEqual([]); // nothing created
+    expect(view.batch.review).toBeNull(); // no retailer or product line was saved
+
+    // D-114: every request is in the audit trail with its status and wait, and nothing secret.
+    const audit = await import("@/app/api/batches/[id]/audit/route");
+    const events = (await json(await audit.GET(new Request("http://localhost/api", { headers }), params({ id })))).data.events as { action: string; after: { attempts: { n: number; outcome: string; httpStatus: number; providerStatus: string; waitSeconds: number | null; stopReason: string | null }[]; model: string } }[];
+    const failed = events.find((e) => e.action === "extraction_failed")!;
+    expect(failed.after.model).toBe("gemini-3.8-flash");
+    expect(failed.after.attempts.map((a) => [a.n, a.outcome, a.httpStatus, a.providerStatus])).toEqual([
+      [1, "error", 503, "UNAVAILABLE"],
+      [2, "error", 503, "UNAVAILABLE"],
+      [3, "error", 503, "UNAVAILABLE"],
+    ]);
+    expect(failed.after.attempts[0].waitSeconds).toBeGreaterThanOrEqual(3);
+    expect(failed.after.attempts[2].stopReason).toMatch(/attempt limit reached \(3\)/);
+    expect(JSON.stringify(events)).not.toContain(FAKE_KEY);
 
     // Manual entry still works while Gemini is down.
     const after = await json(await manual.POST(post({}), params({ id })));

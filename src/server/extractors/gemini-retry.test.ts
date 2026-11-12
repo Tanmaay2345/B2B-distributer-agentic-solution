@@ -53,23 +53,25 @@ describe("Gemini 429 handling with the real SDK", () => {
   it("reports a 429 as a rate limit (not a network failure), with Google's reason, and sends exactly the allowed number of requests", async () => {
     quiet();
     const { client, seen } = realSdk([() => quota429(), () => quota429(), () => quota429()]);
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(async (_ms: number) => {});
     const extractor = new GeminiExtractor({ client, sleep, apiKey: FAKE_KEY });
     const error = await extractor.extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
     expect(error.message).toMatch(/rate limit or quota reached \(Google asked to wait 12 s\)/);
     expect(seen).toHaveLength(GEMINI_MAX_ATTEMPTS); // the SDK's own hidden retries are off
-    expect(sleep).toHaveBeenCalledTimes(1);
-    expect(sleep).toHaveBeenCalledWith(12_000); // Google's RetryInfo, respected exactly
+    expect(sleep).toHaveBeenCalledTimes(GEMINI_MAX_ATTEMPTS - 1);
+    expect(sleep.mock.calls.every(([ms]) => ms === 12_000)).toBe(true); // Google's RetryInfo, respected exactly
     const [first, last] = extractor.lastAttempts;
     expect(first.error).toMatchObject({ httpStatus: 429, status: "RESOURCE_EXHAUSTED", retryDelaySeconds: 12, quota: [{ id: "GenerateRequestsPerMinutePerProjectPerModel", value: "15", dimensions: { model: "gemini-3.8-flash", location: "global" } }] });
     expect(first.waitSeconds).toBe(12);
-    expect(last.stopReason).toMatch(/attempt limit reached \(2\)/);
+    expect(extractor.lastAttempts.at(-1)).toBe(extractor.lastAttempts[GEMINI_MAX_ATTEMPTS - 1]);
+    expect(last).toBeDefined();
+    expect(extractor.lastAttempts.at(-1)!.stopReason).toMatch(/attempt limit reached \(3\)/);
     expect(JSON.stringify(extractor.lastAttempts) + JSON.stringify(log.mock.calls)).not.toContain(FAKE_KEY); // provider text is redacted
   });
 
   it("succeeds on the retry after a transient 429, honouring Retry-After over RetryInfo", async () => {
     const { client, seen } = realSdk([() => json({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "busy" } }, 429, { "retry-after": "7" }), () => json(OK_BODY)]);
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(async (_ms: number) => {});
     const extractor = new GeminiExtractor({ client, sleep });
     const out = await extractor.extract({ bytes: PNG, mimeType: "image/png" });
     expect(out.is_sales_document).toBe(true);
@@ -119,7 +121,7 @@ describe("Gemini 429 handling with the real SDK", () => {
   it("without provider guidance, waits with exponential backoff and jitter", async () => {
     quiet();
     const { client } = realSdk([() => json({ error: { code: 500, message: "x" } }, 500), () => json({ error: { code: 500, message: "x" } }, 500), () => json({ error: { code: 500, message: "x" } }, 500)]);
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(async (_ms: number) => {});
     await new GeminiExtractor({ client, sleep, random: () => 1, maxAttempts: 3 }).extract({ bytes: PNG, mimeType: "image/png" }).catch(() => undefined);
     expect(sleep.mock.calls.map((c) => (c as unknown[])[0])).toEqual([1250, 2500]); // 1 s × 2^n × (0.75 + jitter)
   });
@@ -132,15 +134,40 @@ describe("Gemini 429 handling with the real SDK", () => {
 });
 
 describe("actionable messages by cause (real SDK)", () => {
-  it("503 high demand: retried once within the limit, then says Google is busy, nothing was read, retry later or enter manually", async () => {
+  it("503 high demand: retried twice with a longer busy backoff (4 s, 8 s ± 25 %), then says Google is busy, nothing was read (D-114)", async () => {
     quiet();
     const busy = () => json({ error: { code: 503, status: "UNAVAILABLE", message: "This model is currently experiencing high demand." } }, 503);
-    const { client, seen } = realSdk([busy, busy]);
-    const extractor = new GeminiExtractor({ client, sleep: async () => {} });
+    const { client, seen } = realSdk([busy, busy, busy]);
+    const sleep = vi.fn(async (_ms: number) => {});
+    const extractor = new GeminiExtractor({ client, sleep, random: () => 0.5 });
     const error = await extractor.extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
     expect(error.message).toBe("Gemini is temporarily unavailable (503): the model is busy at Google (high demand). Nothing was read. Retry in a few minutes, or enter the order manually.");
+    expect(seen).toHaveLength(3);
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([4000, 8000]);
+    expect(extractor.lastAttempts[2].stopReason).toMatch(/attempt limit reached \(3\)/);
+  });
+
+  it("503 jitter stays within ±25 % of the busy backoff", async () => {
+    quiet();
+    const busy = () => json({ error: { code: 503, status: "UNAVAILABLE", message: "busy" } }, 503);
+    for (const r of [0, 0.999]) {
+      const { client } = realSdk([busy, busy, busy]);
+      const sleep = vi.fn(async (_ms: number) => {});
+      await new GeminiExtractor({ client, sleep, random: () => r }).extract({ bytes: PNG, mimeType: "image/png" }).catch(() => undefined);
+      const [a, b] = sleep.mock.calls.map(([ms]) => ms as number);
+      expect(a).toBeGreaterThanOrEqual(3000);
+      expect(a).toBeLessThanOrEqual(5000);
+      expect(b).toBeGreaterThanOrEqual(6000);
+      expect(b).toBeLessThanOrEqual(10000);
+    }
+  });
+
+  it("503 then an answer: the third request is not sent, and the reading succeeds", async () => {
+    const busy = () => json({ error: { code: 503, status: "UNAVAILABLE", message: "busy" } }, 503);
+    const { client, seen } = realSdk([busy, () => json(OK_BODY)]);
+    const out = await new GeminiExtractor({ client, sleep: async () => {} }).extract({ bytes: PNG, mimeType: "image/png" });
+    expect(out.is_sales_document).toBe(true);
     expect(seen).toHaveLength(2);
-    expect(extractor.lastAttempts[1].stopReason).toMatch(/attempt limit/);
   });
 
   it("404 (model not available): not retried, names the model and says retrying will not help", async () => {
@@ -223,9 +250,9 @@ describe("connection failures keep their cause code, never their message", () =>
     vi.stubGlobal("fetch", trace.fetch);
     const extractor = new GeminiExtractor({ apiKey: FAKE_KEY, sleep: async () => {} });
     await expect(extractor.extract({ bytes: PNG, mimeType: "image/png" })).rejects.toThrow(/Could not reach Gemini/);
-    expect(extractor.lastAttempts).toHaveLength(2);
+    expect(extractor.lastAttempts).toHaveLength(3);
     expect(extractor.lastAttempts[0].error).toMatchObject({ kind: "network", causeCodes: ["UND_ERR_CONNECT_TIMEOUT"] });
-    expect(trace.attempts.map((a) => a.causeCodes)).toEqual([["UND_ERR_CONNECT_TIMEOUT"], ["UND_ERR_CONNECT_TIMEOUT"]]);
+    expect(trace.attempts.map((a) => a.causeCodes)).toEqual([["UND_ERR_CONNECT_TIMEOUT"], ["UND_ERR_CONNECT_TIMEOUT"], ["UND_ERR_CONNECT_TIMEOUT"]]);
     const everything = JSON.stringify(extractor.lastAttempts) + JSON.stringify(trace.attempts) + JSON.stringify(log.mock.calls);
     expect(everything).toContain("UND_ERR_CONNECT_TIMEOUT");
     expect(everything).not.toContain(FAKE_KEY);
