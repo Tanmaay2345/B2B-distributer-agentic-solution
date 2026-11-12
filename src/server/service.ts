@@ -10,6 +10,7 @@ import {
   confirmPopulation,
   documentSummary,
   failExtraction,
+  markReadingStage,
   newBatch,
   reviewSummary,
   startExtraction,
@@ -28,7 +29,7 @@ import type { ProposedAction } from "@/domain/orders";
 import { retailerKey, summariseRetailers, unplacedGroupIds, type RetailerSummary } from "@/domain/retailers";
 import { validateReview } from "@/domain/validation";
 import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
-import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft, ProductRow, ReviewState } from "@/domain/types";
+import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft, ProductRow, ReadingStage, ReviewState } from "@/domain/types";
 import { MAX_IMAGE_BYTES, MAX_PDF_BYTES, tooLargeMessage } from "@/domain/upload";
 import { latestRetailerDocument } from "@/domain/opening";
 import { LEGACY_ORG_ID } from "./adapters/local";
@@ -828,10 +829,26 @@ export class BatchService {
     await this.deps.repo.settleReading(id, outcome, this.now().toISOString()).catch((e) => console.error("reading not settled", e instanceof Error ? e.name : "unknown"));
   }
 
-  /** Marks the document as being read (uploaded / failed / stuck → extracting); refused (INVALID_STATE) otherwise. */
+  /**
+   * Marks the document as being read (uploaded / failed / stuck → extracting); refused (INVALID_STATE) otherwise. The
+   * claim records the first step, `received` (D-109).
+   */
   private claimExtraction(batchId: string): Promise<Batch> {
     const system = { userId: SYSTEM_USER, via: "system" as const };
-    return this.mutate(null, batchId, (b) => startExtraction(b, this.now()), system);
+    const { extractor } = this.deps;
+    return this.mutate(null, batchId, (b) => startExtraction(b, this.now(), { provider: extractor.provider, model: extractor.model }), system);
+  }
+
+  /**
+   * Records a step of the reading once it is true (D-109), for the page to follow. Best effort: the step is only shown,
+   * never relied on, so a step that cannot be written (another claim took over, the database is briefly unavailable)
+   * is logged and the reading carries on; the final save decides the outcome as before.
+   */
+  private async recordReadingStage(batchId: string, stage: ReadingStage): Promise<void> {
+    const system = { userId: SYSTEM_USER, via: "system" as const };
+    await this.mutate(null, batchId, (b) => markReadingStage(b, stage, this.now()), system).catch((e) =>
+      console.error("reading step not recorded", stage, e instanceof Error ? e.name : "unknown"),
+    );
   }
 
   /** Reads a claimed document and stores the validated result (or the failure). */
@@ -859,6 +876,8 @@ export class BatchService {
       if (!decision.ok) throw new ProviderCallRefused((await this.quotaRefused(decision, false)).message);
       providerCalled = true;
       callId = id;
+      // The request is about to be sent: from here the reader is working (D-109). Only the first attempt is a new step.
+      if (attempt === 1) await this.recordReadingStage(batchId, "reading");
     };
     const onUsage = (usage: ProviderTokens) => {
       if (callId) return this.deps.repo.recordProviderUsage(callId, usage).catch((e) => console.error("usage not recorded", e instanceof Error ? e.name : "unknown"));
@@ -870,7 +889,11 @@ export class BatchService {
       const context = await this.integrationContextFor(started);
       const bytes = await this.deps.storage.get(started.document.storageKey);
       if (!extractor.gatesRequests) await beforeRequest(1);
+      // A reader that needs no permission (offline, synthetic) is sent the document here.
+      if (!reservationId) await this.recordReadingStage(batchId, "reading");
       const output = await extractor.extract({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage });
+      // The answer arrived and passed validation (the extractor rejects anything else): the information is extracted.
+      await this.recordReadingStage(batchId, "read");
       const review = understandDocument(toReviewState(output, this.newId), output, context);
       understood = review;
       record = {

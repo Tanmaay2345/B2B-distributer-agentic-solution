@@ -8,15 +8,24 @@ import { RETAILERS_HREF } from "./opening";
 import type { AgentRowState } from "./review";
 
 /**
- * The agent working on an uploaded document, from the Figma motion "Agent editing table" (924:1740) (D-088). The server
- * reports three things: still reading, read and saved, or failed. The states follow those and nothing else: `reading`
- * lasts exactly as long as the server says so, `applying` shows the lines that are already saved row by row, and
- * `finishing` ("Its Done") is reached only from saved data. A read that was already shown is never replayed.
+ * The agent working on an uploaded document, from the Figma motion "Document to agent — Combined smooth motion"
+ * (1027:1754) (D-109; acts 3 as D-088's 924:1740). The states follow the server and nothing else:
+ * - `reading` (act 1, "Processing Document") lasts exactly as long as the server says `extracting`; the page shows the
+ *   step the server has recorded (received, reading, read), never one it has not.
+ * - `processed`, then `reviewing` steps 0–3 (act 2, "Review Document"), then `applying` (act 3) and `finishing`
+ *   ("Its Done") are reached only after the server has saved the lines (`in_review` with what it understood): each says
+ *   something already true of the saved data, so their transitions may be timed without claiming anything early.
+ * - `failed`: the reading under way failed or was given up on; never a completion.
+ * A read that was already shown is never replayed.
  */
 export interface IntegrationFlow {
-  phase: "off" | "reading" | "applying" | "finishing" | "done";
+  phase: "off" | "reading" | "processed" | "reviewing" | "applying" | "finishing" | "failed" | "done";
   shownRows: number;
+  /** Act 2's step, 0–3, while `reviewing`. */
+  reviewStep: number;
 }
+/** Act 2's steps (D-109): what the saved data shows, one after another. */
+export const REVIEW_STEPS = 4;
 
 const reducedMotion = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 
@@ -37,6 +46,8 @@ function markPlayed(id: string, readAt: string | undefined) {
   }
 }
 
+const at = (phase: IntegrationFlow["phase"], shownRows = 0, reviewStep = 0): IntegrationFlow => ({ phase, shownRows, reviewStep });
+
 export function useIntegrationFlow({
   id,
   enabled = true,
@@ -49,6 +60,8 @@ export function useIntegrationFlow({
   rowMs = 220,
   revealCapMs = 2400,
   holdMs = 1800,
+  settleMs = 900,
+  reviewStepMs = 900,
 }: {
   id: string;
   /** Off on screens that keep their own layout (the conversation). */
@@ -66,8 +79,12 @@ export function useIntegrationFlow({
   /** A long document still finishes its reveal in this time: the data is saved, nobody should wait for the animation. */
   revealCapMs?: number;
   holdMs?: number;
+  /** Act 1's completed bar is held this long once the server has saved (Figma frames 05–07). */
+  settleMs?: number;
+  /** Each of act 2's steps is shown this long; all are already true when the first appears (Figma frames 08–11). */
+  reviewStepMs?: number;
 }): IntegrationFlow {
-  const [flow, setFlow] = useState<IntegrationFlow>({ phase: enabled && requested ? "reading" : "off", shownRows: 0 });
+  const [flow, setFlow] = useState<IntegrationFlow>(at(enabled && requested ? "reading" : "off"));
   const total = review?.rows.length ?? 0;
   const finished = useRef(onDone);
   finished.current = onDone;
@@ -77,6 +94,8 @@ export function useIntegrationFlow({
   const [unread, setUnread] = useState(false);
   const watching = flow.phase === "reading" || (flow.phase === "off" && unread);
   const arrived = enabled && watching && status === "in_review" && Boolean(review?.understanding);
+  // The reading being watched failed, or the server gave up on it: say so, never complete (D-109).
+  const failing = enabled && (status === "extraction_failed" || (status === "extracting" && stuck));
   const skip = () => alreadyPlayed(id, readAt) || reducedMotion();
 
   useEffect(() => {
@@ -85,15 +104,29 @@ export function useIntegrationFlow({
 
   useEffect(() => {
     if (status === undefined) return;
-    if (reading) setFlow((f) => (f.phase === "reading" ? f : { phase: "reading", shownRows: 0 })); // also a retry, or a return visit mid-read
-    else if (arrived) setFlow({ phase: skip() ? "done" : "applying", shownRows: skip() ? total : 0 });
-    else if (flow.phase === "reading") setFlow({ phase: "off", shownRows: 0 }); // refused, failed, stuck or an older document: the page says why
+    if (reading) setFlow((f) => (f.phase === "reading" ? f : at("reading"))); // also a retry, or a return visit mid-read
+    else if (arrived) setFlow(skip() ? at("done", total) : at("processed"));
+    else if (flow.phase === "reading") setFlow(at(failing ? "failed" : "off")); // refused, failed, stuck or an older document
+    else if (flow.phase === "failed" && !failing) setFlow(at("off")); // entered by hand, cancelled, or read elsewhere: the page says so
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `skip` only reads the id and readAt already listed
-  }, [reading, arrived, status, flow.phase, total, id, readAt]);
+  }, [reading, arrived, failing, status, flow.phase, total, id, readAt]);
 
   useEffect(() => {
-    if (flow.phase === "applying") markPlayed(id, readAt);
+    if (flow.phase === "processed") markPlayed(id, readAt); // saved: from here a reload shows the tables
   }, [flow.phase, id, readAt]);
+
+  useEffect(() => {
+    if (flow.phase !== "processed") return;
+    const t = setTimeout(() => setFlow(at("reviewing")), settleMs);
+    return () => clearTimeout(t);
+  }, [flow.phase, settleMs]);
+
+  useEffect(() => {
+    if (flow.phase !== "reviewing") return;
+    const next = flow.reviewStep + 1 < REVIEW_STEPS ? at("reviewing", 0, flow.reviewStep + 1) : at("applying");
+    const t = setTimeout(() => setFlow(next), reviewStepMs);
+    return () => clearTimeout(t);
+  }, [flow.phase, flow.reviewStep, reviewStepMs]);
 
   useEffect(() => {
     if (flow.phase !== "applying") return;
@@ -115,13 +148,14 @@ export function useIntegrationFlow({
     if (flow.phase === "done") finished.current?.();
   }, [flow.phase]);
 
-  // Decided in this render, so the finished tables never flash before the rows are applied, and a mid-read return never shows a stale screen.
-  if (reading) return flow.phase === "reading" ? flow : { phase: "reading", shownRows: 0 };
-  if (arrived) return skip() ? { phase: "done", shownRows: total } : { phase: "applying", shownRows: 0 };
+  // Decided in this render, so the finished tables never flash before the steps, a mid-read return never shows a stale
+  // screen, and a failure never shows as still working.
+  if (reading) return flow.phase === "reading" ? flow : at("reading");
+  if (arrived) return skip() ? at("done", total) : at("processed");
+  if (flow.phase === "reading" && failing) return at("failed");
   return flow;
 }
 
-/** Each line's place in the reveal, in reading order. */
 export function agentRowStates(review: ReviewState, shown: number): ReadonlyMap<string, AgentRowState> {
   return new Map(review.rows.map((row, i) => [row.id, i < shown ? "done" : i === shown ? "current" : "pending"]));
 }

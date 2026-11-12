@@ -502,6 +502,40 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .agent-stage.finishing tr[data-agent] .item::before { opacity: 0; transition: opacity 900ms ease 500ms; }
 .agent-done { position: absolute; z-index: 4; left: 161px; top: 96px; margin: 0; padding: 0 6px; background: var(--surface); color: var(--agent-green); font-size: 24px; pointer-events: none; animation: agent-done 500ms ease-out both; }
 @keyframes agent-done { from { opacity: 0; } to { opacity: 1; } }
+
+/*
+ * Acts 1 and 2 of "Document to agent — Combined smooth motion" (Figma 1027:1754, D-109): the green bar over the blurred
+ * table. 389 × 80; the design's gradient (#71af3d at 70% to #b2d9ae at 91.3%) runs toward the left, the light fill
+ * (#c4f998) grows from the left; Lexend SemiBold 28 (the step) and 24 (the act). Enters 10px up over 550ms and moves
+ * between steps over 420ms, both on the design's cubic-bezier(0.22, 1, 0.36, 1). The fill only moves when the step does.
+ */
+.agent-stage.processing { min-height: 560px; overflow: hidden; }
+.agent-stage.processing .table-scroll { filter: blur(2px); pointer-events: none; user-select: none; }
+.agent-progress { position: absolute; z-index: 3; left: 50%; top: 250px; width: min(389px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 2px; transform: translateX(-50%); animation: agent-progress-in 550ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+@keyframes agent-progress-in { from { opacity: 0; transform: translate(-50%, 10px); } to { opacity: 1; transform: translate(-50%, 0); } }
+.agent-progress-step { margin: 0; color: #000; font-size: 28px; font-weight: 600; line-height: normal; overflow-wrap: anywhere; }
+.agent-progress-bar { position: relative; display: flex; align-items: center; justify-content: center; height: 80px; overflow: hidden; background: linear-gradient(270deg, #71af3d 70%, #b2d9ae 91.346%); }
+.agent-progress-fill { position: absolute; top: 0; bottom: 0; left: 0; overflow: hidden; background: #c4f998; transition: width 420ms cubic-bezier(0.22, 1, 0.36, 1); }
+.agent-progress-name { position: relative; padding: 0 25px; color: #000; font-size: 24px; font-weight: 600; line-height: normal; text-align: center; }
+/* While a step is under way the fill's edge moves, so a long reading does not look stuck. It is not progress: the fill's length is the step. */
+.agent-progress.working .agent-progress-fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent); transform: translateX(-100%); animation: agent-sheen 1600ms ease-in-out infinite; }
+@keyframes agent-sheen { to { transform: translateX(100%); } }
+.agent-progress.stopped .agent-progress-bar { filter: grayscale(1); opacity: 0.75; }
+.agent-progress.stopped .agent-progress-step { color: var(--danger); }
+.agent-status.stopped { color: var(--danger); }
+.agent-stopped-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+@media (max-width: 900px) {
+  .agent-stage.processing { min-height: 420px; }
+  .agent-progress { top: 120px; }
+  .agent-progress-step { font-size: 22px; }
+  .agent-progress-bar { height: 64px; }
+  .agent-progress-name { padding: 0 12px; font-size: 20px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-progress { animation: none; }
+  .agent-progress-fill { transition: none; }
+  .agent-progress.working .agent-progress-fill::after { display: none; }
+}
 @media (prefers-reduced-motion: reduce) {
   .agent-stage:not(.applying) tr[data-agent] .item::before, .agent-stage.intro tr[data-agent] .item::before, .agent-stage:not(.applying) .agent-cursor, .agent-stage.intro .agent-locate, .agent-done { animation: none; }
   .agent-stage .agent-locate { display: none; }

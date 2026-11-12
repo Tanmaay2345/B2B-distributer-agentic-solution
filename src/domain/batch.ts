@@ -1,6 +1,6 @@
 import { buildOrderDrafts, buildProposedAction, type ProposedAction } from "./orders";
 import { applyReviewOp, settleUnderstanding, type AnyOp } from "./review";
-import type { Batch, BatchStatus, ExtractionMeta, Issue, OrderDraft, ReviewState, StoredDocument } from "./types";
+import { READING_STAGES, type Batch, type BatchStatus, type ExtractionMeta, type Issue, type OrderDraft, type ReadingStage, type ReviewState, type StoredDocument } from "./types";
 import { hasBlocking, validateReview } from "./validation";
 
 export type BatchErrorCode =
@@ -68,11 +68,31 @@ export function canRetryExtraction(batch: Batch, now: Date): boolean {
   return batch.status === "extraction_failed" || isExtractionStale(batch, now);
 }
 
-export function startExtraction(batch: Batch, now: Date): Batch {
+/**
+ * Claims the document for reading. With the reader named, the claim also records the first step, `received` (D-109);
+ * the result of any earlier reading is cleared either way, so a retry starts from its own first step.
+ */
+export function startExtraction(batch: Batch, now: Date, reader?: { provider: string; model: string | null }): Batch {
   if (!(batch.status === "uploaded" || canRetryExtraction(batch, now))) {
     throw new BatchError("INVALID_STATE", `Cannot start extraction while the batch is "${batch.status}".`);
   }
-  return { ...batch, status: "extracting", extraction: null, updatedAt: now.toISOString() };
+  const at = now.toISOString();
+  const extraction: ExtractionMeta | null = reader ? { ...reader, demo: false, completedAt: null, error: null, progress: { stage: "received", at, since: at } } : null;
+  return { ...batch, status: "extracting", extraction, updatedAt: at };
+}
+
+/**
+ * Records a later step of a reading that is still under way (D-109). Steps only move forward: a repeated or earlier
+ * step leaves the batch as it is. Changes neither the revision nor the review, and adds no edit, so it never touches
+ * what approval is bound to (D-015). Refused unless the document is being read.
+ */
+export function markReadingStage(batch: Batch, stage: ReadingStage, now: Date): Batch {
+  requireStatus(batch, ["extracting"], "record a reading step");
+  const current = batch.extraction?.progress?.stage;
+  if (current && READING_STAGES.indexOf(stage) <= READING_STAGES.indexOf(current)) return batch;
+  const at = now.toISOString();
+  const base: ExtractionMeta = batch.extraction ?? { provider: "unknown", model: null, demo: false, completedAt: null, error: null };
+  return { ...batch, extraction: { ...base, progress: { stage, at, since: batch.extraction?.progress?.since ?? batch.updatedAt } }, updatedAt: at };
 }
 
 export function completeExtraction(batch: Batch, review: ReviewState, meta: Omit<ExtractionMeta, "completedAt" | "error">, now: Date): Batch {
@@ -95,7 +115,8 @@ export function failExtraction(batch: Batch, error: string, meta: { provider: st
   return {
     ...batch,
     status: "extraction_failed",
-    extraction: { ...meta, demo: false, completedAt: now.toISOString(), error },
+    // The step it had reached stays (D-109), so the page can show where the reading stopped.
+    extraction: { ...meta, demo: false, completedAt: now.toISOString(), error, ...(batch.extraction?.progress ? { progress: batch.extraction.progress } : {}) },
     updatedAt: now.toISOString(),
   };
 }

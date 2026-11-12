@@ -14,14 +14,14 @@ import { feedbackCells, type FeedbackCell, type FeedbackCells } from "@/componen
 import { RELOAD_CODES } from "@/components/workflow";
 import { navigationHref } from "@/components/workspace-command";
 import { placedRetailers } from "@/domain/integration";
-import { AgentApplying, AgentReading, AgentTitle } from "@/components/agent-table";
+import { AgentApplying, AgentReading, AgentReviewing, AgentStopped, AgentTitle } from "@/components/agent-table";
 import { VoiceStage } from "@/components/voice-stage";
 import { IDLE_SCENE, type VoiceScene } from "@/components/voice-scene";
 import { IntegrationResult, PlacementQuestionCard, UnderstoodCard, useIntegrationFlow } from "@/components/integration-flow";
 import { nextQuestion, type PlacementChoice } from "@/domain/integration";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
-import type { AuditEvent } from "@/domain/types";
+import type { AuditEvent, Batch } from "@/domain/types";
 import type { ActionOutcome, BatchView, ProposalDecision, WorkspaceData } from "@/server/service";
 import type { ReplyLanguage } from "@/server/voice/language";
 import type { Carry } from "@/server/voice/understand";
@@ -33,6 +33,8 @@ import { fieldAnchor } from "@/components/review";
 
 /** Refresh while the document is being read. An "uploaded" document is not being read (uploads do not start reading). */
 const POLL_STATUSES = new Set(["extracting"]);
+/** When the reading on screen was claimed (D-109): steps move `updatedAt` on, so a slow reading is measured from here. */
+const readingSince = (batch: Batch) => batch.extraction?.progress?.since ?? batch.updatedAt;
 
 /**
  * One document's retailer-wise tables with editing, typed and spoken commands, confirmation, undo and activity (D-074).
@@ -441,6 +443,8 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
   const undecided = commandPending || restored.length > 0;
   const reviewing = batch.status === "in_review";
   const agentApplying = flow.phase === "applying" || flow.phase === "finishing";
+  /** Acts 1 and 2 and a stopped reading (D-109): the agent has the page, nothing else is shown or asked. */
+  const agentProcessing = flow.phase === "reading" || flow.phase === "processed" || flow.phase === "reviewing" || flow.phase === "failed";
   const question = nextQuestion(batch.review);
   /** Says plainly that the values are a test answer key or sample data, not an AI reading (D-014). */
   const demoNotice = batch.extraction?.demo ? (
@@ -576,7 +580,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
           onCancel={() => setAskCancelUpload(false)}
         />
       )}
-      {!reviewing && flow.phase !== "reading" && docHeader(true)}
+      {!reviewing && !agentProcessing && docHeader(true)}
       {reviewing && <h1 className="visually-hidden">Review {batch.document.originalName}</h1>}
 
       {error && <ErrorNote error={error} />}
@@ -586,10 +590,24 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
       {!reviewing && demoNotice}
 
       {reviewing && batch.review && (flow.phase === "done" || placementAnswered) && <IntegrationResult review={batch.review} issues={issues} />}
-      {reviewing && !agentApplying && question && <PlacementQuestionCard key={`${question.target}@${batch.revision}`} question={question} busy={busy} onAnswer={answerPlacement} />}
+      {reviewing && !agentApplying && !agentProcessing && question && <PlacementQuestionCard key={`${question.target}@${batch.revision}`} question={question} busy={busy} onAnswer={answerPlacement} />}
 
       {flow.phase === "reading" ? (
-        <AgentReading key={batch.updatedAt} fileName={batch.document.originalName} startedAt={batch.updatedAt} unreachable={unreachable} />
+        <AgentReading key={readingSince(batch)} fileName={batch.document.originalName} startedAt={readingSince(batch)} unreachable={unreachable} stage={batch.extraction?.progress?.stage} />
+      ) : flow.phase === "processed" ? (
+        <AgentReading fileName={batch.document.originalName} startedAt={batch.updatedAt} unreachable={false} stage="done" />
+      ) : flow.phase === "reviewing" && batch.review ? (
+        <AgentReviewing review={batch.review} issues={issues} step={flow.reviewStep} />
+      ) : flow.phase === "failed" ? (
+        <AgentStopped
+          fileName={batch.document.originalName}
+          stage={batch.extraction?.progress?.stage}
+          reason={batch.status === "extracting" ? "The reading did not finish (the server may have restarted). You can retry it or enter the order manually." : (batch.extraction?.error ?? "The reason was not recorded.")}
+          busy={busy}
+          onRetry={() => void readDocument()}
+          onManual={() => act(() => postJson<BatchView>(`${base}/manual`, {}))}
+          onCancel={(e) => { trigger.current = e.currentTarget; setAskCancelUpload(true); }}
+        />
       ) : reviewing && batch.review && agentApplying ? (
         <>
           <UnderstoodCard review={batch.review} />

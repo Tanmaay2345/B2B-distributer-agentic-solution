@@ -157,6 +157,24 @@ export interface ExtractionMeta {
   demo: boolean;
   completedAt: string | null;
   error: string | null;
+  /** While the document is read (`extracting`), the last step the server has really finished; after a failure, the step it had reached (D-109). */
+  progress?: ReadingProgress;
+}
+
+/**
+ * Steps of a reading the server records as they happen (D-109), in order. Each is written only after it is true:
+ * `received` when the reading is claimed, `reading` when the request to the reader is sent, `read` when its answer
+ * has passed validation. Placing the lines under their retailers, checking them and saving them follow in one atomic
+ * save, which is what turns the status to `in_review`: there is no step for them because nothing is saved before it.
+ */
+export type ReadingStage = "received" | "reading" | "read";
+export const READING_STAGES: readonly ReadingStage[] = ["received", "reading", "read"];
+export interface ReadingProgress {
+  stage: ReadingStage;
+  /** When this step was recorded. */
+  at: string;
+  /** When this reading was claimed: the page measures a slow reading from here, not from the latest step. */
+  since: string;
 }
 
 export interface EditLogEntry {

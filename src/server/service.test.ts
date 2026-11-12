@@ -259,10 +259,9 @@ describe("storage and database failures", () => {
   it("an extraction stuck by a failed final save can be retried after it goes stale, not before", async () => {
     const { repo, service, advance } = setup();
     const { id } = await service.upload({ bytes: png(22), originalName: "a.png" });
-    // Let the "start" save succeed, then fail the completion save.
+    // Let the "start" save and the reading steps (D-109) succeed, then fail the completion save.
     const original = repo.saveBatch.bind(repo);
-    let calls = 0;
-    repo.saveBatch = (...args: Parameters<BatchRepository["saveBatch"]>) => (++calls === 2 ? Promise.reject(new Error("database unavailable")) : original(...args));
+    repo.saveBatch = (...args: Parameters<BatchRepository["saveBatch"]>) => (args[0].status === "in_review" ? Promise.reject(new Error("database unavailable")) : original(...args));
     await expect(service.runExtraction(id)).rejects.toThrow("database unavailable");
     repo.saveBatch = original;
 

@@ -2,31 +2,38 @@
 
 import { useLayoutEffect, useRef, useState } from "react";
 import { placedRetailers } from "@/domain/integration";
-import type { Issue, ReviewState } from "@/domain/types";
+import type { Issue, ReadingStage, ReviewState } from "@/domain/types";
 import { agentRowStates, type IntegrationFlow } from "./integration-flow";
 import { COL_WIDTHS, ROW_COLUMNS, ReviewEditor } from "./review";
 
 /**
- * The agent at work on the Retailer page, from the Figma motion "Agent editing table" (924:1740) (D-088).
+ * The agent at work on the Retailer page, from the Figma motion "Document to agent — Combined smooth motion"
+ * (1027:1754) (D-109), whose third act is D-088's "Agent editing table" (924:1740).
  *
- * Reading (frames 01–08): the design's blurred sample values would be invented data here, because nothing has been read
- * yet, so the rows are placeholder bars and nothing else. No percentage and no sub-steps are shown: the server reports
- * only that reading is under way. The loop keeps its place across a reload (`LOOP_MS`), so returning does not look like
- * a restart. Applying (frames 09–14): the real saved lines, from blurred to sharp, top to bottom. Frame 15: "Its Done".
+ * Act 1, "Processing Document" (frames 02–07), and act 2, "Review Document" (08–11): a green bar over the blurred
+ * table. Where the design has 10%, 40% and 80%, the page names the step instead (user, 2026-11-12): the server reports
+ * steps, not percentages. Act 1's bar shows only the step the server has recorded; act 2 starts only once the server
+ * has saved the lines, and each of its steps states something already true of the saved data. Before anything is read
+ * the table's values would be invented, so its rows are placeholder bars. Act 3 is `AgentApplying`.
  */
 
-/** The item column's band widths in frames 03, 05 and 07 (%, of the 174px column), one row per Figma row. */
-const BANDS = [
-  [55, 99, 99], [43, 9, 90], [60, 25, 93], [78, 10, 78], [39, 14, 100], [26, 7, 93], [35, 10, 10],
-  [53, 11, 11], [26, 7, 7], [100, 57, 19], [100, 57, 37], [100, 48, 12], [100, 28, 5],
-];
 /** The cell placeholders' widths, so the rows do not read as real, identical values. */
 const BARS = [64, 48, 72, 56];
-/** `.agent-loop` in globals.css. */
-const LOOP_MS = 12000;
-const INTRO_MS = 1300;
+/** The design's 13 rows. */
+const ROWS = 13;
 /** Reading usually takes under a minute; past that the status says so. The server decides when it has failed. */
 const SLOW_MS = 60_000;
+
+/** The light fill's length in the design's frames, of the bar's 389px (D-109): act 1 then act 2. */
+const ACT1_FILL: Record<ReadingStage | "done", number> = { received: 29 / 389, reading: 206 / 389, read: 337 / 389, done: 1 };
+const ACT2_FILL = [19 / 389, 206 / 389, 337 / 389, 1];
+/** What act 1's bar says above it, for each step the server records; the design's percentages, in words. */
+export const ACT1_STEP: Record<ReadingStage | "done", string> = {
+  received: "Upload received",
+  reading: "Reading the document",
+  read: "Information extracted",
+  done: "Document processed",
+};
 
 export function AgentCursor({ style }: { style?: React.CSSProperties }) {
   return (
@@ -46,8 +53,64 @@ export function AgentTitle({ retailers }: { retailers: string }) {
   );
 }
 
-/** While the server reads the document. Only ever shown while it reports `extracting`. */
-export function AgentReading({ fileName, startedAt, unreachable }: { fileName: string; startedAt: string; unreachable: boolean }) {
+/**
+ * The design's bar (D-109): 389 × 80, the darker gradient under a lighter fill that grows from the left, the act's name
+ * on it, and above it the step in words. Only the step is announced; the bar itself is a picture of it.
+ */
+export function ProgressBar({ act, step, fill, tone = "working" }: { act: "Processing Document" | "Review Document"; step: string; fill: number; tone?: "working" | "stopped" | "done" }) {
+  return (
+    <div className={`agent-progress ${tone}`} data-act={act}>
+      <p className="agent-progress-step">{step}</p>
+      <div className="agent-progress-bar" aria-hidden="true">
+        <span className="agent-progress-fill" style={{ width: `${Math.round(Math.min(1, Math.max(0, fill)) * 1000) / 10}%` }} />
+        <span className="agent-progress-name">{act}</span>
+      </div>
+    </div>
+  );
+}
+
+/** The blurred table the bar sits on. Nothing has been read into it, so its cells are placeholder bars. */
+function PlaceholderTable() {
+  return (
+    <div className="table-scroll" aria-hidden="true">
+      <table className="items" style={{ width: COL_WIDTHS.reduce((a, b) => a + b, 0) }}>
+        <colgroup>
+          {COL_WIDTHS.map((w, i) => <col key={i} style={{ width: w }} />)}
+        </colgroup>
+        <thead>
+          <tr>
+            {ROW_COLUMNS.map((c) => <th key={c.key}>{c.header}</th>)}
+            <th className="left">Delivery date</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {Array.from({ length: ROWS }, (_, row) => (
+            <tr key={row}>
+              {ROW_COLUMNS.map((column, ci) => (
+                <td key={column.key} className={ci > 0 ? "divided" : undefined}>
+                  {ci === 0 ? (
+                    <div className="item"><span className="agent-bar" style={{ width: `${BARS[row % BARS.length]}%` }} /></div>
+                  ) : (
+                    <div className="cell"><span className="agent-bar" style={{ width: `${BARS[(row + ci) % BARS.length]}%` }} /></div>
+                  )}
+                </td>
+              ))}
+              <td className="divided left"><div className="cell"><span className="agent-bar" style={{ width: `${BARS[(row + 1) % BARS.length]}%` }} /></div></td>
+              <td className="row-actions" />
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/**
+ * Act 1, while the server reads the document. Only ever shown while it reports `extracting`, at the step it has
+ * recorded (`received` until it says otherwise); `done` once it has saved the lines (the bar complete, frames 05–07).
+ */
+export function AgentReading({ fileName, startedAt, unreachable, stage = "received" }: { fileName: string; startedAt: string; unreachable: boolean; stage?: ReadingStage | "done" }) {
   const [opened] = useState(() => Date.now());
   const elapsed = Math.max(0, opened - Date.parse(startedAt) || 0);
   const [slow, setSlow] = useState(elapsed > SLOW_MS);
@@ -57,51 +120,84 @@ export function AgentReading({ fileName, startedAt, unreachable }: { fileName: s
     return () => clearTimeout(t);
   }, [slow, elapsed]);
 
-  const stage = { "--agent-offset": `${-(elapsed % LOOP_MS)}ms` } as React.CSSProperties;
+  const done = stage === "done";
+  const status = done
+    ? `${fileName} is processed and saved. Checking what I found.`
+    : unreachable
+      ? "I can't reach the server right now. The reading carries on there, and I'll keep checking."
+      : stage === "read"
+        ? `Information extracted from ${fileName}. Placing it under each retailer and saving it.`
+        : slow
+          ? `Still reading ${fileName}. This one is taking longer than usual.`
+          : `Upload successful. I'm reading ${fileName} to find its retailers and products.`;
   return (
-    <section aria-label="The agent is reading your document" aria-busy="true">
+    <section aria-label="The agent is processing your document" aria-busy={!done}>
       <AgentTitle retailers="Finding the store name…" />
-      <p className="agent-status" role="status">
-        {unreachable
-          ? "I can't reach the server right now. The reading carries on there, and I'll keep checking."
-          : slow
-            ? `Still reading ${fileName}. This one is taking longer than usual.`
-            : `Upload successful. I'm reading ${fileName} to find its retailers and products.`}
-      </p>
-      <div className={`agent-stage${elapsed < INTRO_MS ? " intro" : ""}`} style={stage}>
-        <span className="agent-locate" aria-hidden="true" />
-        <div className="table-scroll" aria-hidden="true">
-          <table className="items" style={{ width: COL_WIDTHS.reduce((a, b) => a + b, 0) }}>
-            <colgroup>
-              {COL_WIDTHS.map((w, i) => <col key={i} style={{ width: w }} />)}
-            </colgroup>
-            <thead>
-              <tr>
-                {ROW_COLUMNS.map((c) => <th key={c.key}>{c.header}</th>)}
-                <th className="left">Delivery date</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {BANDS.map(([a, b, c], row) => (
-                <tr key={row} data-agent="pending" style={{ "--b1": `${a}%`, "--b2": `${b}%`, "--b3": `${c}%` } as React.CSSProperties}>
-                  {ROW_COLUMNS.map((column, ci) => (
-                    <td key={column.key} className={ci > 0 ? "divided" : undefined}>
-                      {ci === 0 ? (
-                        <div className="item"><span className="agent-bar" style={{ width: `${BARS[row % BARS.length]}%` }} /></div>
-                      ) : (
-                        <div className="cell"><span className="agent-bar" style={{ width: `${BARS[(row + ci) % BARS.length]}%` }} /></div>
-                      )}
-                    </td>
-                  ))}
-                  <td className="divided left"><div className="cell"><span className="agent-bar" style={{ width: `${BARS[(row + 1) % BARS.length]}%` }} /></div></td>
-                  <td className="row-actions" />
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <AgentCursor />
+      <p className="agent-status" role="status">{status}</p>
+      <div className="agent-stage processing">
+        <PlaceholderTable />
+        <ProgressBar act="Processing Document" step={ACT1_STEP[stage]} fill={ACT1_FILL[stage]} tone={done ? "done" : "working"} />
+      </div>
+    </section>
+  );
+}
+
+/** Act 2's steps, each a fact of the saved data (D-109). */
+export function reviewSteps(review: ReviewState, issues: Issue[]): string[] {
+  const stores = placedRetailers(review).length;
+  const lines = review.rows.length;
+  const open = issues.filter((i) => i.severity === "blocking").length;
+  return [
+    `${stores} retailer${stores === 1 ? "" : "s"} identified`,
+    `${lines} product line${lines === 1 ? "" : "s"} placed under ${stores === 1 ? "its retailer" : "their retailers"}`,
+    open ? `${open} detail${open === 1 ? " needs" : "s need"} your input` : "Every required detail found",
+    "Saved to the retailer tables",
+  ];
+}
+
+/** Act 2, after the server has saved the lines: what it found, step by step. Nothing here can be changed. */
+export function AgentReviewing({ review, issues, step }: { review: ReviewState; issues: Issue[]; step: number }) {
+  const steps = reviewSteps(review, issues);
+  const at = Math.min(Math.max(step, 0), steps.length - 1);
+  const retailers = placedRetailers(review).map((r) => r.name).join(", ");
+  return (
+    <section aria-label="The agent is reviewing what it saved" aria-busy="true">
+      <AgentTitle retailers={retailers || "Store to confirm"} />
+      <p className="agent-status" role="status">{steps[at]}.</p>
+      <div className="agent-stage processing">
+        <PlaceholderTable />
+        <ProgressBar act="Review Document" step={steps[at]} fill={ACT2_FILL[at]} tone={at === steps.length - 1 ? "done" : "working"} />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * The reading under way failed, or the server gave up on it (D-109): the bar stops where the server's last step left
+ * it, the server's reason is shown, and the page offers the same ways on as before. Never a completion.
+ */
+export function AgentStopped({ fileName, stage, reason, busy, onRetry, onManual, onCancel }: {
+  fileName: string;
+  stage: ReadingStage | undefined;
+  reason: string;
+  busy: boolean;
+  onRetry: () => void;
+  onManual: () => void;
+  onCancel: (e: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const last = stage ?? "received";
+  return (
+    <section aria-label="Processing stopped">
+      <AgentTitle retailers="Not read" />
+      <p className="agent-status stopped" role="alert">{`${fileName} could not be processed. ${reason}`}</p>
+      <div className="agent-stage processing stopped">
+        <PlaceholderTable />
+        <ProgressBar act="Processing Document" step="Processing stopped" fill={ACT1_FILL[last]} tone="stopped" />
+      </div>
+      <div className="agent actions agent-stopped-actions">
+        <button className="btn primary" disabled={busy} onClick={onRetry}>Retry extraction</button>
+        <button className="btn" disabled={busy} onClick={onManual}>Enter manually instead</button>
+        <button className="btn danger" disabled={busy} onClick={onCancel}>Cancel upload</button>
       </div>
     </section>
   );

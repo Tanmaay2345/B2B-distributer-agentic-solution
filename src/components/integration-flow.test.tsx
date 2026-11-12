@@ -26,7 +26,7 @@ const output = (name: string, rows = 2): ExtractionOutput => ({
 });
 const review = (name = "Raju General Store", known = ["Raju General Store"]): ReviewState => understandDocument(toReviewState(output(name), () => `id-${++n}`), output(name), { knownRetailers: known, earlier: [] });
 
-const flowProps = { id: "doc-1", requested: true, rowMs: 10, revealCapMs: 10_000, holdMs: 50 };
+const flowProps = { id: "doc-1", requested: true, rowMs: 10, revealCapMs: 10_000, holdMs: 50, settleMs: 30, reviewStepMs: 20 };
 type Status = "extracting" | "in_review" | "extraction_failed" | "uploaded";
 const hook = (initial: { status: Status; review?: ReviewState | null; stuck?: boolean; requested?: boolean; readAt?: string }, onDone?: () => void) =>
   renderHook((p: typeof initial) => useIntegrationFlow({ ...flowProps, onDone, review: null, ...p }), { initialProps: initial });
@@ -40,6 +40,13 @@ describe("the agent follows the server", () => {
     act(() => void vi.advanceTimersByTime(600_000));
     expect(result.current).toMatchObject({ phase: "reading", shownRows: 0 });
     rerender({ status: "in_review", review: r, readAt: "t1" });
+    // D-109: saved, so act 1 completes, then act 2 states what the saved data shows, then act 3 applies the lines.
+    expect(result.current).toMatchObject({ phase: "processed", shownRows: 0 });
+    act(() => void vi.advanceTimersByTime(30));
+    for (let step = 0; step < 4; step++) {
+      expect(result.current).toMatchObject({ phase: "reviewing", reviewStep: step });
+      act(() => void vi.advanceTimersByTime(20));
+    }
     expect(result.current).toMatchObject({ phase: "applying", shownRows: 0 });
     act(() => void vi.advanceTimersByTime(10));
     expect(result.current).toMatchObject({ phase: "applying", shownRows: 1 });
@@ -52,23 +59,48 @@ describe("the agent follows the server", () => {
     expect(onDone).toHaveBeenCalledTimes(1);
   });
 
-  it("a failed reading ends it: done is never reached", () => {
+  it("a failed reading stops, says so, and never reaches a completion (D-109)", () => {
     vi.useFakeTimers();
     const onDone = vi.fn();
     const { result, rerender } = hook({ status: "extracting" }, onDone);
     rerender({ status: "extraction_failed" });
-    expect(result.current.phase).toBe("off");
+    expect(result.current.phase).toBe("failed");
     act(() => void vi.advanceTimersByTime(60_000));
-    expect(result.current.phase).toBe("off");
+    expect(result.current.phase).toBe("failed");
     expect(onDone).not.toHaveBeenCalled();
   });
 
   it("a read the server gave up on stops looking busy, and a retry shows the agent again", () => {
     const { result, rerender } = hook({ status: "extracting" });
     rerender({ status: "extracting", stuck: true });
-    expect(result.current.phase).toBe("off");
+    expect(result.current.phase).toBe("failed");
     rerender({ status: "extracting", stuck: false });
     expect(result.current.phase).toBe("reading");
+  });
+
+  it("after a failure, entering the order by hand leaves the stopped screen for the page", () => {
+    const { result, rerender } = hook({ status: "extracting" });
+    rerender({ status: "extraction_failed" });
+    expect(result.current.phase).toBe("failed");
+    rerender({ status: "in_review", review: { ...review(), understanding: undefined } as ReviewState });
+    expect(result.current.phase).toBe("off");
+  });
+
+  it("act 2 never starts while the server reads, however long (D-109)", () => {
+    vi.useFakeTimers();
+    const { result } = hook({ status: "extracting" });
+    for (let i = 0; i < 20; i++) {
+      act(() => void vi.advanceTimersByTime(30_000));
+      expect(result.current.phase).toBe("reading");
+    }
+  });
+
+  it("with reduced motion the saved tables show at once", () => {
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("reduce"), media: q }) as MediaQueryList); // jsdom has none
+    const { result, rerender } = hook({ status: "extracting" });
+    rerender({ status: "in_review", review: review(), readAt: "rm" });
+    expect(result.current.phase).toBe("done");
+    vi.unstubAllGlobals();
   });
 
   it("retrying after a failure shows the agent again, and the new result is applied", () => {
@@ -77,13 +109,13 @@ describe("the agent follows the server", () => {
     rerender({ status: "extracting", requested: false });
     expect(result.current.phase).toBe("reading");
     rerender({ status: "in_review", review: review(), readAt: "retry", requested: false });
-    expect(result.current.phase).toBe("applying");
+    expect(result.current.phase).toBe("processed");
   });
 
   it("a retry that finishes between two status checks is still applied", () => {
     const { result, rerender } = hook({ status: "extraction_failed", requested: false });
     rerender({ status: "in_review", review: review(), readAt: "instant", requested: false });
-    expect(result.current.phase).toBe("applying");
+    expect(result.current.phase).toBe("processed");
   });
 
   it("returning to a document mid-read shows the agent even without the upload link", () => {
@@ -95,18 +127,18 @@ describe("the agent follows the server", () => {
     const r = review();
     const first = hook({ status: "extracting" });
     first.rerender({ status: "in_review", review: r, readAt: "once" });
-    expect(first.result.current.phase).toBe("applying");
+    expect(first.result.current.phase).toBe("processed");
     act(() => void vi.advanceTimersByTime(1));
     first.unmount();
     expect(hook({ status: "in_review", review: r, readAt: "once" }).result.current.phase).toBe("done");
     const other = hook({ status: "in_review", review: r, readAt: "a later read" });
-    expect(other.result.current.phase).toBe("applying");
+    expect(other.result.current.phase).toBe("processed");
   });
 
   it("works when the browser refuses storage", () => {
     const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked"); });
     const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
-    expect(hook({ status: "in_review", review: review(), readAt: "x" }).result.current.phase).toBe("applying");
+    expect(hook({ status: "in_review", review: review(), readAt: "x" }).result.current.phase).toBe("processed");
     get.mockRestore();
     set.mockRestore();
   });

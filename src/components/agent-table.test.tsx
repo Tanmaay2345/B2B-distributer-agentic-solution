@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { toReviewState, type ExtractionOutput } from "@/domain/extraction";
 import { documentBeingRead } from "@/domain/opening";
 import { understandDocument } from "@/domain/integration";
-import { AgentApplying, AgentReading } from "./agent-table";
+import { validateReview } from "@/domain/validation";
+import { AgentApplying, AgentReading, AgentReviewing, AgentStopped, reviewSteps } from "./agent-table";
 
 afterEach(() => {
   cleanup();
@@ -51,11 +52,30 @@ describe("while the server reads", () => {
     expect(screen.getByRole("status").textContent).toBe("Still reading slip.jpg. This one is taking longer than usual.");
   });
 
-  it("a return visit continues the loop where it would be, without the opening", () => {
-    const { container } = render(<AgentReading fileName="slip.jpg" startedAt={new Date(Date.now() - 30_000).toISOString()} unreachable={false} />);
-    const stage = container.querySelector<HTMLElement>(".agent-stage")!;
-    expect(stage.className).not.toContain("intro");
-    expect(Number.parseInt(stage.style.getPropertyValue("--agent-offset"))).toBeLessThan(-5000);
+  // D-109: the design's 10% / 40% / 80% are the server's steps, in words, and the fill is only as long as the step.
+  const bar = (c: HTMLElement) => ({ step: c.querySelector(".agent-progress-step")?.textContent, act: c.querySelector(".agent-progress-name")?.textContent, fill: Number.parseFloat((c.querySelector<HTMLElement>(".agent-progress-fill")!).style.width) });
+  it.each([
+    [undefined, "Upload received", 7.5],
+    ["received", "Upload received", 7.5],
+    ["reading", "Reading the document", 53],
+    ["read", "Information extracted", 86.6],
+  ] as const)("the server's step %s: the bar says %s, filled as in the design's frame", (stage, step, fill) => {
+    const { container } = render(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage={stage} />);
+    expect(bar(container)).toEqual({ step, act: "Processing Document", fill });
+    expect(container.querySelector(".agent-progress")?.className).toContain("working");
+    expect(container.querySelector("section")?.getAttribute("aria-busy")).toBe("true");
+  });
+
+  it("the bar is complete only when told the lines are saved", () => {
+    const { container } = render(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage="done" />);
+    expect(bar(container)).toEqual({ step: "Document processed", act: "Processing Document", fill: 100 });
+    expect(screen.getByRole("status").textContent).toBe("slip.jpg is processed and saved. Checking what I found.");
+    expect(container.querySelector("section")?.getAttribute("aria-busy")).toBe("false");
+  });
+
+  it("once the answer is in, says the lines are being placed and saved, not that they are saved", () => {
+    render(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage="read" />);
+    expect(screen.getByRole("status").textContent).toBe("Information extracted from slip.jpg. Placing it under each retailer and saving it.");
   });
 
   it("says when the server cannot be reached, without claiming the reading failed", () => {
@@ -67,7 +87,7 @@ describe("while the server reads", () => {
 
 describe("while saved lines are applied", () => {
   it("shows the real lines, the real store, and how far it has got", () => {
-    const { container } = render(<AgentApplying flow={{ phase: "applying", shownRows: 1 }} review={review} issues={[]} needsAnswer={false} />);
+    const { container } = render(<AgentApplying flow={{ phase: "applying", shownRows: 1, reviewStep: 0 }} review={review} issues={[]} needsAnswer={false} />);
     expect(screen.getByRole("heading", { level: 1 }).textContent).toContain("Retailer / Raju General Store");
     expect(screen.getByRole("status").textContent).toContain("2 of 2 lines");
     expect(container.textContent).toContain("Colgate 100g");
@@ -76,18 +96,55 @@ describe("while saved lines are applied", () => {
   });
 
   it("offers no way to change or approve anything", () => {
-    const { container } = render(<AgentApplying flow={{ phase: "applying", shownRows: 0 }} review={review} issues={[]} needsAnswer={false} />);
+    const { container } = render(<AgentApplying flow={{ phase: "applying", shownRows: 0, reviewStep: 0 }} review={review} issues={[]} needsAnswer={false} />);
     expect(container.querySelector("select")).toBeNull();
     for (const b of container.querySelectorAll("button")) expect((b as HTMLButtonElement).disabled).toBe(true);
     expect(container.textContent).not.toMatch(/approve/i);
   });
 
   it("says done only in the finishing state, and asks when an answer is needed", () => {
-    const { container, rerender } = render(<AgentApplying flow={{ phase: "finishing", shownRows: 2 }} review={review} issues={[]} needsAnswer={false} />);
+    const { container, rerender } = render(<AgentApplying flow={{ phase: "finishing", shownRows: 2, reviewStep: 0 }} review={review} issues={[]} needsAnswer={false} />);
     expect(container.querySelector(".agent-done")?.textContent).toBe("Its Done");
-    rerender(<AgentApplying flow={{ phase: "finishing", shownRows: 2 }} review={review} issues={[]} needsAnswer />);
+    rerender(<AgentApplying flow={{ phase: "finishing", shownRows: 2, reviewStep: 0 }} review={review} issues={[]} needsAnswer />);
     expect(container.querySelector(".agent-done")?.textContent).toBe("One question");
     expect(screen.getByRole("status").textContent).toContain("I need one answer from you");
+  });
+});
+
+describe("act 2: what the saved data shows (D-109)", () => {
+  it("each step is a fact of the saved lines: retailers, lines under them, what is missing, saved", () => {
+    expect(reviewSteps(review, validateReview(review))).toEqual(["1 retailer identified", "2 product lines placed under its retailer", "Every required detail found", "Saved to the retailer tables"]);
+    const unclear = { ...review, rows: review.rows.map((r, i) => (i === 0 ? { ...r, quantity: { status: "unclear" as const, value: null, raw: "4?" } } : r)) } as typeof review;
+    expect(reviewSteps(unclear, validateReview(unclear))[2]).toBe("1 detail needs your input");
+  });
+
+  it("shows the step on the Review bar, and the store's name; nothing can be changed", () => {
+    const { container } = render(<AgentReviewing review={review} issues={[]} step={1} />);
+    expect(container.querySelector(".agent-progress-name")?.textContent).toBe("Review Document");
+    expect(container.querySelector(".agent-progress-step")?.textContent).toBe("2 product lines placed under its retailer");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toContain("Raju General Store");
+    expect(container.querySelector("button, select, input")).toBeNull();
+  });
+});
+
+describe("a stopped reading (D-109)", () => {
+  const props = { fileName: "slip.jpg", reason: "The document could not be read.", busy: false, onRetry: vi.fn(), onManual: vi.fn(), onCancel: vi.fn() };
+
+  it("stops the bar where the server's last step left it, says why, and is never a completion", () => {
+    const { container } = render(<AgentStopped {...props} stage="reading" />);
+    expect(container.querySelector(".agent-progress-step")?.textContent).toBe("Processing stopped");
+    expect(Number.parseFloat(container.querySelector<HTMLElement>(".agent-progress-fill")!.style.width)).toBe(53);
+    expect(container.querySelector(".agent-progress")?.className).toContain("stopped");
+    expect(screen.getByRole("alert").textContent).toBe("slip.jpg could not be processed. The document could not be read.");
+    expect(container.textContent).not.toMatch(/Its Done|processed and saved|Saved to/);
+  });
+
+  it("offers the same ways on: retry, enter by hand, or cancel", () => {
+    render(<AgentStopped {...props} stage={undefined} />);
+    screen.getByRole("button", { name: "Retry extraction" }).click();
+    screen.getByRole("button", { name: "Enter manually instead" }).click();
+    screen.getByRole("button", { name: "Cancel upload" }).click();
+    expect([props.onRetry, props.onManual, props.onCancel].map((f) => f.mock.calls.length)).toEqual([1, 1, 1]);
   });
 });
 
