@@ -56,8 +56,26 @@ export interface RetailerProduct {
  */
 export const RETAILER_DETAILS_NOT_RECORDED = ["Category", "Contact", "Address"] as const;
 
+/**
+ * A slip's own list numbering in front of a store's name (D-111): "1) ", "(2) ", "3. ", "4: ", "5] ", "6 - " or a
+ * bullet. A number with no such mark is part of the name ("786 General Store", "7 Eleven Mart", "1st Choice"), and so
+ * is one followed by another digit ("3.5 Star Mart") or joined by a hyphen ("24-7 Mart").
+ */
+const LIST_MARKER = /^\s*(?:\(\s*\d{1,3}\s*\)|\d{1,3}\s*[.):\]](?!\d)|\d{1,3}\s*[-–—](?=\s)|[•·▪◦‣*\-–—](?=\s))\s*/u;
+
+/**
+ * A retailer's name without the slip's list numbering, with its spacing tidied (D-111). Only the start of a store's
+ * name is touched; product names, quantities and other fields never pass through here. A name that would be left
+ * empty is kept as it was.
+ */
+export function stripListMarker(name: string): string {
+  const tidy = (s: string) => s.replace(/\s+/g, " ").trim();
+  return tidy(name.replace(LIST_MARKER, "")) || tidy(name);
+}
+
+/** The name a retailer is recognised by: list numbering, case and spacing aside (D-083, D-111). */
 export function retailerKey(name: string): string {
-  return name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+  return stripListMarker(name.normalize("NFKC")).toLowerCase();
 }
 
 /** Retailer sections waiting for a person to say which store they are: they belong to no retailer yet (D-083). */

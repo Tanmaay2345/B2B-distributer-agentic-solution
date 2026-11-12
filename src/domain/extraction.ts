@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { numberField, textField, unitField } from "./fields";
+import { stripListMarker } from "./retailers";
 import { DOCUMENT_TYPES, PRESENCE_STATES, type ProductRow, type RetailerGroup, type ReviewState } from "./types";
 
 /**
@@ -96,7 +97,8 @@ export function toReviewState(output: ExtractionOutput, newId: () => string): Re
     const id = newId();
     groups.push({
       id,
-      retailerName: textField(g.retailer_name.status, g.retailer_name.value, g.retailer_name.raw, "extracted"),
+      // The slip's list numbering ("1) ") is not part of the store's name (D-111); the literal reading stays in `raw`.
+      retailerName: textField(g.retailer_name.status, g.retailer_name.value === null ? null : stripListMarker(g.retailer_name.value), g.retailer_name.raw, "extracted"),
       deliveryOrInstructions: textField(
         g.delivery_date_or_instructions.status,
         g.delivery_date_or_instructions.value,

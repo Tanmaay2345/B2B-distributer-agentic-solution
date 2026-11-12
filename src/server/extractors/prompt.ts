@@ -24,7 +24,7 @@ Every field has a status:
 - "not_applicable": the page explicitly says it does not apply (for example "nil", "no scheme", or a dash in that column).
 
 Field rules:
-- retailer_name: the store name as written (keep the salesperson's spelling; do not expand abbreviations).
+- retailer_name: the store name as written (keep the salesperson's spelling; do not expand abbreviations). Leave out the page's own list or section numbering and bullet marks in front of it ("1) Raju General Store" is "Raju General Store"); keep a number that is part of the store's name ("786 General Store").
 - product_name: as written, including brand, variant and pack size if present. Do not correct or standardise names.
 - quantity: digits only in "value" (e.g. "12"); keep fractions or ranges as "unclear".
 - unit: the unit as written (e.g. "cs", "box", "pkt", "pcs"). If no unit is written, the status is "missing".

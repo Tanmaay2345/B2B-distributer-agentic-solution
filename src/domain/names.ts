@@ -1,3 +1,4 @@
+import { stripListMarker } from "./retailers";
 /**
  * Spelling-tolerant name comparison, shared by the voice commands (a heard name against a stored one) and by document
  * integration (a name read from a document against the retailers and products on record, D-083).
@@ -76,7 +77,7 @@ function allAlike(a: string[], b: string[]): boolean {
  * employee is asked, and a store is never merged on it (D-083).
  */
 export function retailerNamesAlike(a: string, b: string): boolean {
-  const [x, y] = [words(a), words(b)];
+  const [x, y] = [words(stripListMarker(a)), words(stripListMarker(b))]; // list numbering is not part of a name (D-111)
   const own = (w: string[]) => w.filter((t) => !GENERIC_RETAILER_WORDS.has(t));
   if (allAlike(own(x), own(y))) return true;
   return levelled(x.join(" "), y.join(" ")) >= 0.8;
