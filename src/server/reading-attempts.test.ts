@@ -127,3 +127,57 @@ describe("every reader's answer passes the same validation in the service (D-114
     expect(view.orders).toEqual([]); // reading never approves or populates
   });
 });
+
+describe("what kind of 503 it was is recorded, without the provider's text (D-114, from the D-111 run of 2026-11-12)", () => {
+  // Shapes the SDK produces: `.error` is the parsed body (or the raw text), `.body` the raw text, `.contentType` its type.
+  const httpError = (status: number, body: string, contentType: string, retryAfter: string | null) =>
+    Object.assign(new Error(`${status} ${body.slice(0, 40)}`), {
+      status,
+      body,
+      contentType,
+      error: (() => { try { return JSON.parse(body); } catch { return body || undefined; } })(),
+      headers: new Headers({ "content-type": contentType, ...(retryAfter ? { "retry-after": retryAfter } : {}) }),
+    });
+  const failThrice = (err: () => Error) => {
+    const create = vi.fn(async () => Promise.reject(err()));
+    return { create, extractor: new GeminiExtractor({ apiKey: "test-key", client: { interactions: { create } } as unknown as GeminiClient, sleep: async () => {} }) };
+  };
+  let doc = 100;
+  const failure = async (extractor: Extractor) => {
+    const { a, id, events } = await readOnce(extractor, ++doc);
+    const after = events.find((e) => e.action === "extraction_failed")!.after as { error: string; attempts: { providerStatus: string | null; bodyKind: string | null; retryAfterSeconds: number | null; waitSeconds: number | null }[] };
+    return { view: await a.view(id), after, events };
+  };
+
+  it("Google's own UNAVAILABLE error: recorded as such, and the page says the model is busy", async () => {
+    const { create, extractor } = failThrice(() => httpError(503, JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: "This model is currently experiencing high demand" } }), "application/json", null));
+    const { view, after, events } = await failure(extractor);
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(after.attempts.map((x) => [x.providerStatus, x.bodyKind])).toEqual([["UNAVAILABLE", "google_error"], ["UNAVAILABLE", "google_error"], ["UNAVAILABLE", "google_error"]]);
+    expect(view.batch.extraction!.error).toMatch(/high demand/);
+    expect(JSON.stringify(events)).not.toContain("experiencing");
+  });
+
+  it("a 503 HTML page with Retry-After 30 (not Google's error): body kind 'html', the 30 s waits, and no 'high demand' claim", async () => {
+    const { create, extractor } = failThrice(() => httpError(503, "<html><body>Service Unavailable</body></html>", "text/html; charset=UTF-8", "30"));
+    const { view, after, events } = await failure(extractor);
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(after.attempts).toMatchObject([
+      { providerStatus: null, bodyKind: "html", retryAfterSeconds: 30, waitSeconds: 30 },
+      { providerStatus: null, bodyKind: "html", retryAfterSeconds: 30, waitSeconds: 30 },
+      { providerStatus: null, bodyKind: "html", retryAfterSeconds: 30, waitSeconds: null },
+    ]);
+    expect(view.batch.extraction!.error).toMatch(/^Gemini is temporarily unavailable \(503\)\. Nothing was read/);
+    expect(view.batch.extraction!.error).not.toMatch(/high demand/);
+    expect(JSON.stringify(events)).not.toContain("Service Unavailable");
+    expect(view.batch.review).toBeNull();
+  });
+
+  it("a 503 with an empty body or plain text is told apart", async () => {
+    const empty = await failure(failThrice(() => httpError(503, "", "", null)).extractor);
+    expect(empty.after.attempts[0].bodyKind).toBe("empty");
+    const text = await failure(failThrice(() => httpError(503, "upstream connect error", "text/plain", null)).extractor);
+    expect(text.after.attempts[0].bodyKind).toBe("text");
+    expect(JSON.stringify(text.events)).not.toContain("upstream connect");
+  });
+});

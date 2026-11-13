@@ -337,7 +337,7 @@ export class GeminiExtractor implements Extractor {
     console.error("gemini extraction timed out:", JSON.stringify(attempts.map((a) => ({ n: a.n, seconds: Math.round(a.seconds), outcome: a.outcome, httpStatus: a.error?.httpStatus ?? null }))));
     const busy = attempts.find((a) => a.error?.httpStatus === 503 || a.error?.httpStatus === 429)?.error;
     if (!busy) return fallback;
-    const said = busy.httpStatus === 503 ? `HTTP 503 ("high demand")` : "HTTP 429 (rate limit)";
+    const said = busy.httpStatus === 503 ? (busy.status === "UNAVAILABLE" ? `HTTP 503 ("high demand")` : "HTTP 503") : "HTTP 429 (rate limit)";
     return new ExtractionError(`Gemini (${this.model}) is overloaded at Google: it answered ${said} and then did not finish within ${Math.round(this.timeoutMs / 1000)} s. Nothing was read. Retry later, or enter the order manually.`);
   }
 
@@ -361,7 +361,7 @@ export class GeminiExtractor implements Extractor {
    * Never includes the API key; the provider's own text is shown only for 400 (it names the bad field).
    */
   private toExtractionError(d: ProviderErrorDetails): ExtractionError {
-    console.error("gemini extraction error:", JSON.stringify({ httpStatus: d.httpStatus, status: d.status, errorName: d.errorName, causeCodes: d.causeCodes, quota: d.quota, retryAfterSeconds: d.retryAfterSeconds, retryDelaySeconds: d.retryDelaySeconds, message: d.message }));
+    console.error("gemini extraction error:", JSON.stringify({ httpStatus: d.httpStatus, status: d.status, bodyKind: d.bodyKind, errorName: d.errorName, causeCodes: d.causeCodes, quota: d.quota, retryAfterSeconds: d.retryAfterSeconds, retryDelaySeconds: d.retryDelaySeconds, message: d.message }));
     const s = d.httpStatus;
     if (s === 401 || s === 403) {
       return new ExtractionError("Gemini rejected the server's credentials. Check GEMINI_API_KEY and the project's API access. Retrying will not help; enter the order manually and ask an administrator.");
@@ -381,9 +381,9 @@ export class GeminiExtractor implements Extractor {
       return new ExtractionError(`Gemini model "${this.model}" was not found or is not available to this project (404). Check GEMINI_MODEL; retrying will not help. Enter the order manually meanwhile.`);
     }
     if (s !== null && s >= 500) {
-      const busy = s === 503 || d.status === "UNAVAILABLE";
+      // "High demand" only when Google's own error says UNAVAILABLE; a bare 503 (no Google error body) may come from a front end.
       return new ExtractionError(
-        busy
+        d.status === "UNAVAILABLE"
           ? `Gemini is temporarily unavailable (${s}): the model is busy at Google (high demand). Nothing was read. Retry in a few minutes, or enter the order manually.`
           : `Gemini is temporarily unavailable (${s}). Nothing was read. Retry in a few minutes, or enter the order manually.`,
       );
@@ -409,6 +409,7 @@ function attemptRecord(a: GeminiAttempt, answer: { servedModel: string | null; t
     outcome: a.stopReason === "request not permitted" ? "refused" : a.outcome,
     httpStatus: a.error?.httpStatus ?? null,
     providerStatus: a.error?.status ?? null,
+    bodyKind: a.error?.bodyKind ?? null,
     errorName: a.error?.errorName ?? null,
     causeCodes: a.error?.causeCodes ?? [],
     retryAfterSeconds: a.error?.retryAfterSeconds ?? a.error?.retryDelaySeconds ?? null,

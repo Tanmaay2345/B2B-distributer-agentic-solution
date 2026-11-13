@@ -29,7 +29,14 @@ export interface ProviderErrorDetails {
   errorName: string | null;
   /** System/undici codes found along the error's cause chain (e.g. UND_ERR_CONNECT_TIMEOUT, ENOTFOUND). */
   causeCodes: string[];
+  /**
+   * What the error response's body was, never its text (D-114): Google's { error: { code, status } } envelope, other
+   * JSON, an HTML page, plain text, or nothing. Tells a model-capacity 503 from one sent by a proxy or front end.
+   */
+  bodyKind: ErrorBodyKind | null;
 }
+
+export type ErrorBodyKind = "google_error" | "json_other" | "html" | "text" | "empty";
 
 const MAX_MESSAGE = 300;
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
@@ -63,8 +70,16 @@ function envelope(source: unknown): Record<string, unknown> | null {
   return null;
 }
 
+function bodyKindOf(body: unknown, parsed: unknown, found: boolean): ErrorBodyKind {
+  if (found) return "google_error";
+  if (body === undefined || body === null || (typeof body === "string" && !body.trim())) return "empty";
+  if (typeof body !== "string" || parsed !== null) return "json_other";
+  return /^\s*</.test(body) ? "html" : "text";
+}
+
 export function providerErrorFromBody(body: unknown, httpStatus: number | null, headers: { get(name: string): string | null } | null | undefined, redact: (s: string) => string = (s) => s): ProviderErrorDetails {
-  const e = envelope(typeof body === "string" ? safeJson(body) : body);
+  const parsed = typeof body === "string" ? safeJson(body) : body;
+  const e = envelope(parsed);
   const quota: QuotaViolation[] = [];
   let retryDelay: number | null = null;
   for (const d of Array.isArray(e?.details) ? e!.details : []) {
@@ -95,6 +110,7 @@ export function providerErrorFromBody(body: unknown, httpStatus: number | null, 
     retryDelaySeconds: retryDelay,
     errorName: null,
     causeCodes: [],
+    bodyKind: bodyKindOf(body, parsed, e !== null),
   };
 }
 
@@ -117,10 +133,18 @@ export function describeGeminiError(error: unknown, redact: (s: string) => strin
   if (status !== null) {
     // Interactions errors carry the parsed body in `.error`; the older ApiError only in its message.
     const body = e.error !== undefined ? e.error : error instanceof Error ? safeJson(error.message.replace(/^[^{]*/, "")) : null;
-    return providerErrorFromBody(body, status, obj(e.headers) as { get(name: string): string | null } | null, redact);
+    const d = providerErrorFromBody(body, status, obj(e.headers) as { get(name: string): string | null } | null, redact);
+    if (d.bodyKind !== "google_error") {
+      // The SDK keeps the raw body and its content type: classify by those (never stored), e.g. an HTML 503 from a front end.
+      const raw = typeof e.body === "string" ? e.body : typeof e.error === "string" ? e.error : null;
+      const type = typeof e.contentType === "string" ? e.contentType.toLowerCase() : "";
+      if (type.includes("html") || (raw !== null && /^\s*</.test(raw))) d.bodyKind = "html";
+      else if (raw !== null && raw.trim() && d.bodyKind === "empty") d.bodyKind = safeJson(raw) !== null ? "json_other" : "text";
+    }
+    return d;
   }
   const aborted = name === "AbortError" || name === "APIUserAbortError" || name === "RequestAbortedError";
-  return { kind: aborted ? "aborted" : "network", httpStatus: null, status: null, message: null, quota: [], retryAfterSeconds: null, retryDelaySeconds: null, errorName: name, causeCodes: causeCodes(error) };
+  return { kind: aborted ? "aborted" : "network", httpStatus: null, status: null, message: null, quota: [], retryAfterSeconds: null, retryDelaySeconds: null, errorName: name, causeCodes: causeCodes(error), bodyKind: null };
 }
 
 /** Codes only (upper-case identifiers), never messages: those can contain URLs. Follows `cause` (and AggregateError members) a few levels deep. */

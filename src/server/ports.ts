@@ -158,6 +158,8 @@ export interface ProviderAttemptRecord {
   httpStatus: number | null;
   /** The provider's status name, e.g. UNAVAILABLE, RESOURCE_EXHAUSTED. */
   providerStatus: string | null;
+  /** What the error response's body was (never its text): google_error, json_other, html, text or empty. */
+  bodyKind: "google_error" | "json_other" | "html" | "text" | "empty" | null;
   /** For failures without an HTTP answer: the error class and system codes (e.g. UND_ERR_CONNECT_TIMEOUT). */
   errorName: string | null;
   causeCodes: string[];
