@@ -159,6 +159,11 @@ export interface ExtractionMeta {
   error: string | null;
   /** While the document is read (`extracting`), the last step the server has really finished; after a failure, the step it had reached (D-109). */
   progress?: ReadingProgress;
+  /**
+   * The reading that holds the document (D-115): set when it is claimed. Every later step of that reading (progress,
+   * result, failure) is refused once a newer claim has replaced it, so an old reading can never finish a new one.
+   */
+  claimId?: string;
 }
 
 /**

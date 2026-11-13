@@ -69,10 +69,21 @@ export function canRetryExtraction(batch: Batch, now: Date): boolean {
 }
 
 /**
+ * Refuses a step of a reading whose claim was replaced by a newer one (D-115): a reading that is still running after the
+ * document was claimed again (it counted as stuck) must not record progress, a result or a failure on the new claim.
+ * A reading without a claim id (claimed before D-115) is not checked, as before.
+ */
+function requireClaim(batch: Batch, claimId: string | undefined) {
+  if (claimId !== undefined && batch.extraction?.claimId !== claimId) {
+    throw new BatchError("INVALID_STATE", "This reading was replaced by a newer reading of the same document; its result is not used.");
+  }
+}
+
+/**
  * Claims the document for reading. With the reader named, the claim also records the first step, `received` (D-109);
  * the result of any earlier reading is cleared either way, so a retry starts from its own first step.
  */
-export function startExtraction(batch: Batch, now: Date, reader?: { provider: string; model: string | null }): Batch {
+export function startExtraction(batch: Batch, now: Date, reader?: { provider: string; model: string | null; claimId?: string }): Batch {
   if (!(batch.status === "uploaded" || canRetryExtraction(batch, now))) {
     throw new BatchError("INVALID_STATE", `Cannot start extraction while the batch is "${batch.status}".`);
   }
@@ -86,8 +97,9 @@ export function startExtraction(batch: Batch, now: Date, reader?: { provider: st
  * step leaves the batch as it is. Changes neither the revision nor the review, and adds no edit, so it never touches
  * what approval is bound to (D-015). Refused unless the document is being read.
  */
-export function markReadingStage(batch: Batch, stage: ReadingStage, now: Date): Batch {
+export function markReadingStage(batch: Batch, stage: ReadingStage, now: Date, claimId?: string): Batch {
   requireStatus(batch, ["extracting"], "record a reading step");
+  requireClaim(batch, claimId);
   const current = batch.extraction?.progress?.stage;
   if (current && READING_STAGES.indexOf(stage) <= READING_STAGES.indexOf(current)) return batch;
   const at = now.toISOString();
@@ -97,6 +109,7 @@ export function markReadingStage(batch: Batch, stage: ReadingStage, now: Date): 
 
 export function completeExtraction(batch: Batch, review: ReviewState, meta: Omit<ExtractionMeta, "completedAt" | "error">, now: Date): Batch {
   requireStatus(batch, ["extracting"], "complete extraction");
+  requireClaim(batch, meta.claimId);
   const at = now.toISOString();
   const revision = batch.revision + 1;
   return {
@@ -110,8 +123,9 @@ export function completeExtraction(batch: Batch, review: ReviewState, meta: Omit
   };
 }
 
-export function failExtraction(batch: Batch, error: string, meta: { provider: string; model: string | null }, now: Date): Batch {
+export function failExtraction(batch: Batch, error: string, meta: { provider: string; model: string | null; claimId?: string }, now: Date): Batch {
   requireStatus(batch, ["extracting"], "fail extraction");
+  requireClaim(batch, meta.claimId);
   return {
     ...batch,
     status: "extraction_failed",

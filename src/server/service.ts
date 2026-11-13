@@ -170,6 +170,9 @@ export type VoiceLimitsConfig = typeof DEFAULT_VOICE_LIMITS;
 const VOICE_LEASE_MS = 2 * 60 * 1000;
 /** A reading abandoned by a dead server frees its slot after this. Longer than the provider time limit, retries included. */
 export const READING_LEASE_MS = 5 * 60 * 1000;
+/** A reading's outcome is saved up to this many times (D-115), waiting in between: brief trouble, not an outage. */
+export const READING_SAVE_ATTEMPTS = 3;
+export const READING_SAVE_BACKOFF_MS = [1000, 3000] as const;
 
 class RateLimiter {
   private hits = new Map<string, number[]>();
@@ -404,6 +407,8 @@ export interface ServiceDeps {
   usageAdmins?: ReadonlySet<string>;
   now?: () => Date;
   newId?: () => string;
+  /** Waits between attempts to save a reading's outcome (D-115); replaced in tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** Result of a direct manual edit: applied immediately, or turned into a proposal that needs confirmation. */
@@ -543,6 +548,7 @@ function fromChosenValue(value: string, carry: Carry): Interpretation {
 export class BatchService {
   private now: () => Date;
   private newId: () => string;
+  private sleep: (ms: number) => Promise<void>;
   private limiter: RateLimiter;
   private demoLimits: { readingsPerDay: number; readingsPerMinute: number };
   private readingLimits: ReadingLimitsConfig;
@@ -554,6 +560,7 @@ export class BatchService {
   constructor(private deps: ServiceDeps) {
     this.now = deps.now ?? (() => new Date());
     this.newId = deps.newId ?? (() => crypto.randomUUID());
+    this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.limiter = new RateLimiter(deps.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE, this.now);
     this.demoLimits = deps.demoLimits ?? DEFAULT_DEMO_LIMITS;
     this.readingLimits = deps.readingLimits ?? DEFAULT_READING_LIMITS;
@@ -836,7 +843,9 @@ export class BatchService {
   private claimExtraction(batchId: string): Promise<Batch> {
     const system = { userId: SYSTEM_USER, via: "system" as const };
     const { extractor } = this.deps;
-    return this.mutate(null, batchId, (b) => startExtraction(b, this.now(), { provider: extractor.provider, model: extractor.model }), system);
+    // A fresh claim id per reading (D-115): only this reading may record its steps and its outcome on the document.
+    const claimId = this.newId();
+    return this.mutate(null, batchId, (b) => startExtraction(b, this.now(), { provider: extractor.provider, model: extractor.model, claimId }), system);
   }
 
   /**
@@ -844,9 +853,9 @@ export class BatchService {
    * never relied on, so a step that cannot be written (another claim took over, the database is briefly unavailable)
    * is logged and the reading carries on; the final save decides the outcome as before.
    */
-  private async recordReadingStage(batchId: string, stage: ReadingStage): Promise<void> {
+  private async recordReadingStage(batchId: string, stage: ReadingStage, claimId?: string): Promise<void> {
     const system = { userId: SYSTEM_USER, via: "system" as const };
-    await this.mutate(null, batchId, (b) => markReadingStage(b, stage, this.now()), system).catch((e) =>
+    await this.mutate(null, batchId, (b) => markReadingStage(b, stage, this.now(), claimId), system).catch((e) =>
       console.error("reading step not recorded", stage, e instanceof Error ? e.name : "unknown"),
     );
   }
@@ -856,6 +865,8 @@ export class BatchService {
     const batchId = started.id;
     const system = { userId: SYSTEM_USER, via: "system" as const };
     const { extractor } = this.deps;
+    /** This reading's claim (D-115); absent on a document claimed before D-115. */
+    const claimId = started.extraction?.claimId;
     let outcome: (b: Batch) => Batch;
     let record: ExtractionRecord | undefined;
     let failure: string | null = null;
@@ -879,7 +890,7 @@ export class BatchService {
       providerCalled = true;
       callId = id;
       // The request is about to be sent: from here the reader is working (D-109). Only the first attempt is a new step.
-      if (attempt === 1) await this.recordReadingStage(batchId, "reading");
+      if (attempt === 1) await this.recordReadingStage(batchId, "reading", claimId);
     };
     const onUsage = (usage: ProviderTokens) => {
       if (callId) return this.deps.repo.recordProviderUsage(callId, usage).catch((e) => console.error("usage not recorded", e instanceof Error ? e.name : "unknown"));
@@ -892,7 +903,7 @@ export class BatchService {
       const bytes = await this.deps.storage.get(started.document.storageKey);
       if (!extractor.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
-      if (!reservationId) await this.recordReadingStage(batchId, "reading");
+      if (!reservationId) await this.recordReadingStage(batchId, "reading", claimId);
       const answer = await extractor.extract({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage, onAttempts: (a) => (attempts = a) });
       // The same rules for every reader (D-114): whatever a provider returned is checked here again before anything is
       // placed or saved, so no reader, fallback or future adapter can hand the domain data that skipped validation.
@@ -900,7 +911,7 @@ export class BatchService {
       if (!checked.success) throw new ExtractionError(`The ${extractor.provider} reading did not match the expected structure. Nothing was saved. Please retry or enter the order manually.`);
       const output = checked.data;
       // The answer arrived and passed validation (the extractor rejects anything else): the information is extracted.
-      await this.recordReadingStage(batchId, "read");
+      await this.recordReadingStage(batchId, "read", claimId);
       const review = understandDocument(toReviewState(output, this.newId), output, context);
       understood = review;
       record = {
@@ -913,30 +924,65 @@ export class BatchService {
         createdAt: this.now().toISOString(),
         output,
       };
-      outcome = (b) => completeExtraction(b, review, { provider: extractor.provider, model: extractor.model, demo: extractor.demo }, this.now());
+      outcome = (b) => completeExtraction(b, review, { provider: extractor.provider, model: extractor.model, demo: extractor.demo, ...(claimId ? { claimId } : {}) }, this.now());
     } catch (error) {
       const expected = error instanceof ExtractionError || error instanceof ExtractionRejectedError;
       failure = expected ? (error as Error).message : "Extraction failed unexpectedly. Please retry or enter the order manually.";
       if (!expected) console.error("extraction error", error instanceof Error ? error.message : "unknown");
       const message = failure;
-      outcome = (b) => failExtraction(b, message, { provider: extractor.provider, model: extractor.model }, this.now());
+      outcome = (b) => failExtraction(b, message, { provider: extractor.provider, model: extractor.model, ...(claimId ? { claimId } : {}) }, this.now());
     }
     /** How the reading went, request by request (D-114): the model asked for, the one that answered, and each attempt. */
     const reading = { model: extractor.model, servedModel: attempts.find((a) => a.servedModel)?.servedModel ?? null, attempts };
-    // Reached the provider: counted, succeeded or not, because it may be billed. Never reached it: given back.
-    await this.settleReading(reservationId, !providerCalled ? "released" : failure === null ? "succeeded" : "failed");
+    // Reached the provider: counted, succeeded or not, because it may be billed. Never reached it: given back. Settled only
+    // after the save (D-115): until then the reservation keeps the document's one reading slot, so no second reading can
+    // start while this one's result is still being stored.
+    const settlement: ReservationOutcome = !providerCalled ? "released" : failure === null ? "succeeded" : "failed";
     try {
-      return await this.mutate(null, batchId, outcome, system, {
+      return await this.saveReading(batchId, outcome, system, {
         extraction: record,
         extraEvents: (b) =>
           failure === null
             ? understood ? [this.understoodEvent(b, system, understood, reading)] : []
             : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure}`, { after: { provider: extractor.provider, error: failure, ...reading } })],
+        discarded: { provider: extractor.provider, model: extractor.model, outcome: failure === null ? "read" : "failed", reading },
       });
-    } catch (error) {
-      // Batch was cancelled while extracting: discard the result rather than resurrecting it.
-      if (error instanceof ServiceError && error.code === "INVALID_STATE") return (await this.deps.repo.getBatch(batchId))!;
-      throw error;
+    } finally {
+      await this.settleReading(reservationId, settlement);
+    }
+  }
+
+  /**
+   * Stores a reading's outcome (D-115). A save that does not go through (the database briefly unavailable, or another
+   * write between loading and saving the document) is tried again, so a reading that was paid for is not thrown away for
+   * a moment's trouble. A document that is no longer this reading's (cancelled, or claimed again by a newer reading) keeps
+   * what it has: the outcome is not saved, and the audit trail says so.
+   */
+  private async saveReading(
+    batchId: string,
+    outcome: (b: Batch) => Batch,
+    system: { userId: string; via: ChangeVia },
+    opts: { extraction?: ExtractionRecord; extraEvents: (next: Batch) => AuditEvent[]; discarded: { provider: string; model: string | null; outcome: "read" | "failed"; reading: unknown } },
+  ): Promise<Batch> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.mutate(null, batchId, outcome, system, { extraction: opts.extraction, extraEvents: opts.extraEvents });
+      } catch (error) {
+        if (error instanceof ServiceError && error.code === "INVALID_STATE") {
+          const current = (await this.deps.repo.getBatch(batchId))!;
+          const why = current.status === "cancelled" ? "the document was cancelled while it was read" : current.status === "extracting" ? "a newer reading of the document had started" : `the document is now "${current.status}"`;
+          await this.deps.repo
+            .appendAuditEvents([this.event(current, system, "reading_discarded", `A reading's ${opts.discarded.outcome === "read" ? "result" : "failure"} was not saved: ${why}`, { after: { reason: why, ...opts.discarded } })])
+            .catch((e) => console.error("discarded reading not audited", e instanceof Error ? e.name : "unknown"));
+          return current;
+        }
+        if (attempt >= READING_SAVE_ATTEMPTS) {
+          console.error("reading not saved", attempt, error instanceof Error ? error.name : "unknown");
+          throw error;
+        }
+        console.error("reading save failed, retrying", attempt, error instanceof Error ? error.name : "unknown");
+        await this.sleep(READING_SAVE_BACKOFF_MS[attempt - 1] ?? READING_SAVE_BACKOFF_MS.at(-1)!);
+      }
     }
   }
 
