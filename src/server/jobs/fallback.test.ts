@@ -167,6 +167,7 @@ describe("other Gemini failures (D-121)", () => {
     expect(view.canRetryExtraction).toBe(true);
     expect(await stepsOf(s, id)).toEqual(["read_document=succeeded", "fallback_read=succeeded", "save_reading=succeeded"]);
     expect(calls).toEqual({ gemini: 1, fallback: 1 });
+    expect(view.batch.extraction).toMatchObject({ provider: "test-ocr", model: "ocr-1" }); // named after the reader that failed last
     advance(60 * 60 * 1000);
     expect(await s.recoverJobs(id)).toBe(0);
   });

@@ -1025,6 +1025,8 @@ export class BatchService {
         reserved instanceof ServiceError
           ? { result: null, failure: { message: reserved.message, category: "limit_refused" }, attempts: [], providerCalled: false, reservationId: null }
           : await this.readDocument(batch, reserved, fallback);
+      // D-122: whoever read it is named, a failed fallback read too (not the primary that failed before it).
+      if (fallback) read = { ...read, reader: { provider: fallback.provider, model: fallback.model } };
       if (fallback && read.result) {
         // The fallback's answer says what it replaced and why (D-119 fallbackFrom), so the review warns about it.
         const from = step.input.fallbackFrom as { provider: string; model: string | null; category: string };
@@ -1213,7 +1215,7 @@ export class BatchService {
     let record: ExtractionRecord | undefined;
     let failure = read.failure;
     /** Who answered: the primary, or the backup reader after a provider-side failure (D-119). */
-    const answeredBy = read.result ? { provider: read.result.source.provider, model: read.result.source.model } : { provider: extractor.provider, model: extractor.model };
+    const answeredBy = read.result ? { provider: read.result.source.provider, model: read.result.source.model } : (read.reader ?? { provider: extractor.provider, model: extractor.model });
     let understood: ReviewState | null = null;
     if (!failure && read.result && context) {
       try {
@@ -1231,7 +1233,7 @@ export class BatchService {
       outcome = (b) => completeExtraction(b, review, { provider: answeredBy.provider, model: answeredBy.model, demo: extractor.demo, ...(claimId ? { claimId } : {}), ...(fallbackFrom ? { fallbackFrom } : {}) }, this.now());
     } else {
       const message = failure!.message;
-      outcome = (b) => failExtraction(b, message, { provider: extractor.provider, model: extractor.model, ...(claimId ? { claimId } : {}) }, this.now());
+      outcome = (b) => failExtraction(b, message, { provider: answeredBy.provider, model: answeredBy.model, ...(claimId ? { claimId } : {}) }, this.now());
     }
     const attempts = read.attempts;
     const servedModel = attempts.find((a) => a.servedModel)?.servedModel ?? null;
@@ -3020,6 +3022,8 @@ export interface ReadOutcome {
   attempts: ProviderAttemptRecord[];
   providerCalled: boolean;
   reservationId: string | null;
+  /** D-122: the reader that made this read, when it was not the primary (the fallback path's reader). */
+  reader?: { provider: string; model: string | null };
   /**
    * D-119: whether an answer reached the shared check and what it decided. `not_reached`: no answer came back (the
    * provider failed, or nothing was sent); `rejected`: an answer came back and did not pass (`problem` says which part).

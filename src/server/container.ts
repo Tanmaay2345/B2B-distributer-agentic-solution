@@ -11,12 +11,14 @@ import { DisabledExtractor, MisconfiguredExtractor } from "./extractors/disabled
 import { FixtureExtractor } from "./extractors/fixture";
 import { GeminiExtractor } from "./extractors/gemini";
 import { SyntheticExtractor } from "./extractors/synthetic";
+import { CloudVisionOcr } from "./ocr/cloud-vision";
+import { ocrDocumentReader } from "./ocr/ocr-reader";
 import { GeminiCommandInterpreter, misconfiguredInterpreter } from "./voice/gemini-interpreter";
 import { GnaniSpeechToText, type GnaniFormat, type GnaniModel } from "./voice/gnani";
 import { GnaniTextToSpeech, type GnaniTtsModel } from "./voice/gnani-tts";
 import { DisabledSpeechToText, MockSpeechToText, MockTextToSpeech, RuleBasedInterpreter } from "./voice/offline";
 import { SPEECH_LANGUAGES, type CommandInterpreter, type SpeechLanguage, type SpeechToText, type TextToSpeech } from "./voice/ports";
-import type { BatchRepository, Extractor } from "./ports";
+import type { BatchRepository, DocumentReader, Extractor } from "./ports";
 import { AgentService } from "./agent/orchestrator";
 import { BatchService, DEFAULT_DEMO_LIMITS, DEFAULT_ORG_LIMITS, DEFAULT_READING_LIMITS, DEFAULT_VOICE_LIMITS, type ReadingLimitsConfig, type VoiceLimitsConfig } from "./service";
 import { previewDatabaseProblem } from "./supabase-project";
@@ -279,6 +281,8 @@ export function getService(): BatchService {
       jobScope: jobScope(),
       // D-119: a backup reader only when explicitly configured (unset: the primary alone, as before).
       ...fallbackExtractorConfig(),
+      // D-121/D-122: the fallback path's reader for document jobs, only when explicitly configured.
+      ...fallbackDocumentReaderConfig(),
       // D-120: drafts saved at validation, only when explicitly turned on (needs the D-120 migration).
       liveDrafts: process.env.LIVE_DRAFTS?.trim() === "on",
     });
@@ -320,4 +324,29 @@ export function fallbackExtractorConfig(env: NodeJS.ProcessEnv = process.env): {
     return {};
   }
   return { fallbackExtractor: createExtractor(backup) };
+}
+
+/**
+ * D-122: the fallback path's reader (OCR + structuring rules), only with FALLBACK_READER=cloud-vision and a key. It is
+ * used only by document jobs (DOCUMENT_JOBS=on), and only after Gemini failed in a way that allows a fallback (D-121).
+ * Unset (default): no fallback. Misconfigured: no fallback, and the reason logged (never the key).
+ */
+export function fallbackDocumentReaderConfig(env: NodeJS.ProcessEnv = process.env): { fallbackDocumentReader?: DocumentReader } {
+  const chosen = env.FALLBACK_READER?.trim().toLowerCase();
+  if (!chosen || chosen === "off" || chosen === "disabled") return {};
+  if (chosen !== "cloud-vision") {
+    console.error("FALLBACK_READER must be cloud-vision or off; no fallback reader is used.");
+    return {};
+  }
+  if (!env.GOOGLE_CLOUD_VISION_API_KEY?.trim()) {
+    console.error("FALLBACK_READER=cloud-vision needs GOOGLE_CLOUD_VISION_API_KEY; no fallback reader is used.");
+    return {};
+  }
+  const raw = env.OCR_MIN_CONFIDENCE?.trim();
+  const minConfidence = raw ? Number(raw) : undefined;
+  if (minConfidence !== undefined && !(minConfidence > 0 && minConfidence <= 1)) {
+    console.error("OCR_MIN_CONFIDENCE must be a number above 0 and at most 1; no fallback reader is used.");
+    return {};
+  }
+  return { fallbackDocumentReader: ocrDocumentReader(new CloudVisionOcr({ apiKey: env.GOOGLE_CLOUD_VISION_API_KEY }), { minConfidence }) };
 }
