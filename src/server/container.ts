@@ -277,6 +277,8 @@ export function getService(): BatchService {
       documentJobs: process.env.DOCUMENT_JOBS?.trim() === "on",
       // D-118: Preview and Production share one database; each deployment's runners work only on its own jobs.
       jobScope: jobScope(),
+      // D-119: a backup reader only when explicitly configured (unset: the primary alone, as before).
+      ...fallbackExtractorConfig(),
     });
   }
   return globalForService.batchService;
@@ -301,4 +303,19 @@ export function getAuthContext(): AuthContext {
 export function jobScope(env: NodeJS.ProcessEnv = process.env): string {
   const chosen = (env.JOB_RUNNER_SCOPE ?? env.VERCEL_ENV ?? "development").trim().toLowerCase();
   return /^[a-z][a-z0-9-]{0,39}$/.test(chosen) ? chosen : "development";
+}
+
+/**
+ * D-119: the backup reader, only when EXTRACTION_FALLBACK_PROVIDER names a provider other than the primary (the same one
+ * again would only read the same document twice through the same outage) and other than "disabled".
+ */
+export function fallbackExtractorConfig(env: NodeJS.ProcessEnv = process.env): { fallbackExtractor?: Extractor } {
+  const backup = env.EXTRACTION_FALLBACK_PROVIDER?.trim();
+  const primary = env.EXTRACTION_PROVIDER?.trim() || "disabled";
+  if (!backup || backup === "disabled") return {};
+  if (backup === primary) {
+    console.error("EXTRACTION_FALLBACK_PROVIDER is the same as EXTRACTION_PROVIDER; no backup reader is used.");
+    return {};
+  }
+  return { fallbackExtractor: createExtractor(backup) };
 }

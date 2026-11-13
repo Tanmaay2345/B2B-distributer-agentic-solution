@@ -18,6 +18,7 @@ import {
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
+import { estimateCost } from "@/domain/provider-prices";
 import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import { JobRunner, type JobRunnerTimings } from "./jobs/runner";
 import { JobDispatcher, type DispatchLimits } from "./jobs/dispatcher";
@@ -40,7 +41,8 @@ import { latestRetailerDocument } from "@/domain/opening";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { newChallenge, newPass, verifySolution } from "./demo-pass";
 import { inspectDocument } from "./document-limits";
-import { ExtractionError, ProviderCallRefused, readerFromExtractor, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor, type ProviderAttemptRecord, type ProviderTokens } from "./ports";
+import { fallbackReader } from "./extractors/fallback";
+import { ExtractionError, ProviderCallRefused, readerFromExtractor, type DocumentReader, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor, type ProviderAttemptRecord, type ProviderTokens } from "./ports";
 import {
   FOCUSED_LINE,
   InterpreterError,
@@ -422,6 +424,11 @@ export interface ServiceDeps {
   jobTimings?: Partial<JobRunnerTimings>;
   /** How much one scheduler run may take on (D-118). */
   dispatchLimits?: Partial<DispatchLimits>;
+  /**
+   * D-119: a backup reader, tried only after the primary failed for a provider-side reason (FAILURE_POLICY). Unset by
+   * default (EXTRACTION_FALLBACK_PROVIDER): readings then use the primary alone, exactly as before.
+   */
+  fallbackExtractor?: Extractor;
   /**
    * Which deployment this is, for document jobs (D-118): production, preview or development. Jobs are created with it and
    * runners claim only jobs with it, because Preview and Production share one database (D-070).
@@ -1074,6 +1081,9 @@ export class BatchService {
     let callId: string | null = null;
     /** Every request this reading sent or was refused (D-114), for the audit trail. Readers that do not report them leave it empty. */
     let attempts: ProviderAttemptRecord[] = [];
+    const t0 = this.now().getTime();
+    const seconds = () => Math.round((this.now().getTime() - t0) / 10) / 100;
+    let rejected: "structure" | "evidence" | null = null;
     /** One atomic permission per real request: the hard cap (D-085). Nothing is sent without it. */
     const beforeRequest = async (attempt: number) => {
       if (!reservationId) return;
@@ -1098,20 +1108,29 @@ export class BatchService {
       // Unreachable by the routes above; it keeps this the one place a paid provider is called, and only with a reservation.
       if (this.extractionInfo().external && !reservationId) throw new Error("paid reading without a reservation");
       const bytes = await this.deps.storage.get(started.document.storageKey);
-      if (!extractor.gatesRequests) await beforeRequest(1);
+      const reader = this.reader();
+      if (!reader.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
       if (!reservationId) await this.recordReadingStage(batchId, "reading", claimId);
       // Every reader answers with the same versioned result (D-116); today's extractor is wrapped without changing it.
-      const result = await readerFromExtractor(extractor).read({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage, onAttempts: (a) => (attempts = a) });
+      const result = await reader.read({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage, onAttempts: (a) => (attempts = a) });
       // The same rules for every reader (D-114): whatever a provider returned is checked here again before anything is
       // placed or saved, so no reader, fallback or future adapter can hand the domain data that skipped validation.
       const checked = checkExtractionResult(result);
-      if (!checked.ok) throw new ExtractionError(`The ${extractor.provider} reading did not match the expected structure. Nothing was saved. Please retry or enter the order manually.`, "malformed_output");
+      if (!checked.ok) {
+        rejected = checked.problem;
+        // Named after the reader that answered: the backup reader, when it did (D-119).
+        const who = (result as { source?: { provider?: unknown } } | null)?.source?.provider;
+        throw new ExtractionError(`The ${typeof who === "string" ? who : extractor.provider} reading did not match the expected structure. Nothing was saved. Please retry or enter the order manually.`, "malformed_output");
+      }
       // The answer arrived and passed validation (the extractor rejects anything else): the information is extracted.
       await this.recordReadingStage(batchId, "read", claimId);
-      return { result: checked.result, failure: null, attempts, providerCalled, reservationId };
+      return { result: checked.result, failure: null, attempts, providerCalled, reservationId, validation: { outcome: "accepted", problem: null }, durationSeconds: seconds() };
     } catch (error) {
-      return { ...unexpectedReadFailure(error, reservationId), attempts, providerCalled };
+      const failed = unexpectedReadFailure(error, reservationId);
+      // An answer the adapter itself could not accept (not JSON, wrong structure) was also rejected by validation.
+      const problem = rejected ?? (failed.failure?.category === "malformed_output" ? "structure" : null);
+      return { ...failed, attempts, providerCalled, validation: problem ? { outcome: "rejected", problem } : { outcome: "not_reached", problem: null }, durationSeconds: seconds() };
     }
   }
 
@@ -1125,27 +1144,45 @@ export class BatchService {
     let outcome: (b: Batch) => Batch;
     let record: ExtractionRecord | undefined;
     let failure = read.failure;
+    /** Who answered: the primary, or the backup reader after a provider-side failure (D-119). */
+    const answeredBy = read.result ? { provider: read.result.source.provider, model: read.result.source.model } : { provider: extractor.provider, model: extractor.model };
     let understood: ReviewState | null = null;
     if (!failure && read.result && context) {
       try {
         const output = read.result.output;
         const review = understandDocument(toReviewState(output, this.newId), output, context);
         understood = review;
-        record = { id: this.newId(), batchId, orgId, provider: extractor.provider, model: extractor.model, demo: extractor.demo, createdAt: this.now().toISOString(), output };
+        record = { id: this.newId(), batchId, orgId, provider: answeredBy.provider, model: answeredBy.model, demo: extractor.demo, createdAt: this.now().toISOString(), output };
       } catch (error) {
         failure = unexpectedReadFailure(error, read.reservationId).failure;
       }
     } else if (!failure) failure = { message: "Extraction failed unexpectedly. Please retry or enter the order manually.", category: "unknown" };
     if (failure === null && understood) {
       const review = understood;
-      outcome = (b) => completeExtraction(b, review, { provider: extractor.provider, model: extractor.model, demo: extractor.demo, ...(claimId ? { claimId } : {}) }, this.now());
+      const fallbackFrom = read.result?.source.fallbackFrom;
+      outcome = (b) => completeExtraction(b, review, { provider: answeredBy.provider, model: answeredBy.model, demo: extractor.demo, ...(claimId ? { claimId } : {}), ...(fallbackFrom ? { fallbackFrom } : {}) }, this.now());
     } else {
       const message = failure!.message;
       outcome = (b) => failExtraction(b, message, { provider: extractor.provider, model: extractor.model, ...(claimId ? { claimId } : {}) }, this.now());
     }
     const attempts = read.attempts;
-    /** How the reading went, request by request (D-114): the model asked for, the one that answered, and each attempt. */
-    const reading = { model: extractor.model, servedModel: attempts.find((a) => a.servedModel)?.servedModel ?? null, attempts };
+    const servedModel = attempts.find((a) => a.servedModel)?.servedModel ?? null;
+    /**
+     * How the reading went, request by request (D-114, D-119): who read it, the model asked for and the one that answered,
+     * each attempt, how long it took, what validation decided, and an estimated cost at list price (null when the model's
+     * price is not known; never guessed).
+     */
+    const reading = {
+      provider: answeredBy.provider,
+      model: answeredBy.model,
+      ...(read.result?.source.fallbackFrom ? { fallbackFrom: read.result.source.fallbackFrom } : {}),
+      servedModel,
+      attempts,
+      durationSeconds: read.durationSeconds ?? null,
+      validation: read.validation ?? { outcome: failure === null ? "accepted" : "not_reached", problem: null },
+      // Priced per reader: requests to the primary and to a backup are each priced at their own model.
+      cost: readingCost(attempts, servedModel ?? answeredBy.model, extractor, this.deps.fallbackExtractor, this.now()),
+    };
     // Reached the provider: counted, succeeded or not, because it may be billed. Never reached it: given back. Settled only
     // after the save (D-115): until then the reservation keeps the document's one reading slot, so no second reading can
     // start while this one's result is still being stored.
@@ -1156,7 +1193,7 @@ export class BatchService {
         extraEvents: (b) =>
           failure === null
             ? understood ? [this.understoodEvent(b, system, understood, reading)] : []
-            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure.message}`, { after: { provider: extractor.provider, error: failure.message, category: failure.category, ...reading } })],
+            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure.message}`, { after: { ...reading, error: failure.message, category: failure.category } })],
         discarded: { provider: extractor.provider, model: extractor.model, outcome: failure === null ? "read" : "failed", reading },
       });
     } finally {
@@ -1206,7 +1243,7 @@ export class BatchService {
   }
 
   /** The audit record of what was understood and where each retailer was placed. */
-  private understoodEvent(batch: Batch, who: { userId: string; via: ChangeVia }, review: ReviewState, reading?: { model: string | null; servedModel: string | null; attempts: ProviderAttemptRecord[] }): AuditEvent {
+  private understoodEvent(batch: Batch, who: { userId: string; via: ChangeVia }, review: ReviewState, reading?: { model: string | null; servedModel: string | null; attempts: ProviderAttemptRecord[] } & Record<string, unknown>): AuditEvent {
     const u = review.understanding!;
     const name = (groupId: string) => review.groups.find((g) => g.id === groupId)?.retailerName;
     const kinds = Object.values(u.comparisons).map((c) => c.kind);
@@ -2557,8 +2594,17 @@ export class BatchService {
 
   extractionInfo(): { provider: string; enabled: boolean; external: boolean } {
     const provider = this.deps.extractor.provider;
-    // Only known offline extractors count as free; anything else is treated as external and paid.
-    return { provider, enabled: provider !== "disabled", external: !["disabled", "fixture", "synthetic"].includes(provider) };
+    // Only known offline extractors count as free; anything else is treated as external and paid. A paid backup reader
+    // makes reading paid too (D-119): it may be called for the same document.
+    const paid = (p: string) => !["disabled", "fixture", "synthetic"].includes(p);
+    const backup = this.deps.fallbackExtractor?.provider;
+    return { provider, enabled: provider !== "disabled", external: paid(provider) || (backup !== undefined && paid(backup)) };
+  }
+
+  /** The reader of every reading: the primary alone, or with the backup reader when one is configured (D-119). */
+  private reader(): DocumentReader {
+    const primary = readerFromExtractor(this.deps.extractor);
+    return this.deps.fallbackExtractor ? fallbackReader(primary, readerFromExtractor(this.deps.fallbackExtractor)) : primary;
   }
 
   list(actor: Actor) {
@@ -2806,6 +2852,25 @@ function fieldErrorsOf(error: { issues: { path: PropertyKey[]; message: string; 
   return out;
 }
 
+/**
+ * The estimated cost of one reading (D-119): each reader's requests at its own model's list price. Null when no price is
+ * known for a reader that used tokens (never guessed).
+ */
+function readingCost(attempts: ProviderAttemptRecord[], answeredModel: string | null, primary: Extractor, backup: Extractor | undefined, at: Date) {
+  const byReader = new Map<string, ProviderAttemptRecord[]>();
+  for (const a of attempts) byReader.set(a.provider ?? primary.provider, [...(byReader.get(a.provider ?? primary.provider) ?? []), a]);
+  if (byReader.size <= 1) return estimateCost(answeredModel, attempts.map((a) => a.tokens), at);
+  let usd = 0;
+  for (const [provider, list] of byReader) {
+    if (!list.some((a) => a.tokens)) continue;
+    const model = list.find((a) => a.servedModel)?.servedModel ?? (provider === backup?.provider ? backup.model : primary.model);
+    const part = estimateCost(model, list.map((a) => a.tokens), at);
+    if (!part) return null;
+    usd += part.usd;
+  }
+  return { usd: Math.round(usd * 1_000_000) / 1_000_000, pricedAs: "per reader", inputTokens: 0, billedOutputTokens: 0, source: "list prices per reader" };
+}
+
 /** The reservation id of a restarted read attempt: derived, so the next attempt can settle it without storing it. */
 function attemptReservationId(stepId: string, attempt: number): string {
   const h = createHash("sha256").update(`job-step-reservation:${stepId}:${attempt}`).digest("hex");
@@ -2819,6 +2884,13 @@ export interface ReadOutcome {
   attempts: ProviderAttemptRecord[];
   providerCalled: boolean;
   reservationId: string | null;
+  /**
+   * D-119: whether an answer reached the shared check and what it decided. `not_reached`: no answer came back (the
+   * provider failed, or nothing was sent); `rejected`: an answer came back and did not pass (`problem` says which part).
+   */
+  validation?: { outcome: "accepted" | "rejected" | "not_reached"; problem: "structure" | "evidence" | null };
+  /** D-119: from the reservation to the checked answer (or the failure), in seconds. */
+  durationSeconds?: number;
 }
 
 /** The failure a reading ended with, as people see it and with its category (D-116). */

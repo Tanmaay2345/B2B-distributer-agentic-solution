@@ -185,6 +185,10 @@ export interface ProviderAttemptRecord {
   seconds: number;
   /** `refused`: the request was not sent (no permission under the reading limits). */
   outcome: "answered" | "error" | "timed_out" | "refused";
+  /** Why this request failed (D-119); null for the answered one. */
+  category: ExtractionFailureCategory | null;
+  /** The reader this request went to, when a reading used more than one (D-119 fallback). */
+  provider?: string;
   httpStatus: number | null;
   /** The provider's status name, e.g. UNAVAILABLE, RESOURCE_EXHAUSTED. */
   providerStatus: string | null;

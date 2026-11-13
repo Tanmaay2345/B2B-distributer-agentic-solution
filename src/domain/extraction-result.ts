@@ -46,6 +46,8 @@ export const ExtractionResultSchema = z.object({
     model: z.string().max(120).nullable(),
     /** The model the provider said answered, when it says (D-114). */
     servedModel: z.string().max(120).nullable(),
+    /** D-119: this reader answered because the primary failed for this provider-side reason. */
+    fallbackFrom: z.object({ provider: z.string().min(1).max(80), model: z.string().max(120).nullable(), category: z.string().min(1).max(60) }).optional(),
   }),
   output: ExtractionOutputSchema,
   evidence: z.object({ fields: z.array(FieldEvidenceSchema).max(5000) }).optional(),

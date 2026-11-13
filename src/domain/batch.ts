@@ -169,7 +169,7 @@ export function applyEdit(batch: Batch, op: AnyOp, expectedRevision: number, now
 
 export function reviewSummary(batch: Batch): { issues: Issue[]; proposed: ProposedAction | null } {
   if (!batch.review || batch.status !== "in_review") return { issues: batch.review ? validateReview(batch.review) : [], proposed: null };
-  const issues = validateReview(batch.review);
+  const issues = [...backupReaderIssue(batch), ...validateReview(batch.review)];
   const blocking = issues.filter((i) => i.severity === "blocking").length;
   return {
     issues,
@@ -257,4 +257,14 @@ export function batchMetrics(batch: Batch): {
     totalSeconds: secs(batch.createdAt, end),
     ordersCreated: batch.population?.orderIds.length ?? 0,
   };
+}
+
+/**
+ * D-119: a reading answered by the backup reader is said so in the review, first, so the person checking knows another
+ * reader produced every line. A warning: approval still needs that person, as for every reading.
+ */
+function backupReaderIssue(batch: Batch): Issue[] {
+  const from = batch.extraction?.fallbackFrom;
+  if (!from || batch.status !== "in_review") return [];
+  return [{ code: "READ_BY_BACKUP_READER", severity: "warning", message: `Read by the backup reader (${batch.extraction!.provider}) because ${from.provider} was not available (${from.category.replace(/_/g, " ")}). Check every retailer, product, quantity and unit against the paper before approving.` }];
 }

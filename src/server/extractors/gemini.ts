@@ -1,4 +1,5 @@
 import "server-only";
+import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import { ExtractionOutputSchema, type ExtractionOutput } from "@/domain/extraction";
 import { ExtractionError, ProviderCallRefused, type Extractor, type ExtractorInput, type ProviderAttemptRecord, type ProviderTokens } from "../ports";
 import { describeGeminiError, isHardQuota, type ProviderErrorDetails } from "./gemini-errors";
@@ -363,8 +364,9 @@ export class GeminiExtractor implements Extractor {
   private toExtractionError(d: ProviderErrorDetails): ExtractionError {
     console.error("gemini extraction error:", JSON.stringify({ httpStatus: d.httpStatus, status: d.status, bodyKind: d.bodyKind, errorName: d.errorName, causeCodes: d.causeCodes, quota: d.quota, retryAfterSeconds: d.retryAfterSeconds, retryDelaySeconds: d.retryDelaySeconds, message: d.message }));
     const s = d.httpStatus;
+    const category = failureCategory(d);
     if (s === 401 || s === 403) {
-      return new ExtractionError("Gemini rejected the server's credentials. Check GEMINI_API_KEY and the project's API access. Retrying will not help; enter the order manually and ask an administrator.", "credentials");
+      return new ExtractionError("Gemini rejected the server's credentials. Check GEMINI_API_KEY and the project's API access. Retrying will not help; enter the order manually and ask an administrator.", category);
     }
     if (s === 429) {
       const wait = d.retryAfterSeconds ?? d.retryDelaySeconds;
@@ -372,14 +374,14 @@ export class GeminiExtractor implements Extractor {
         isHardQuota(d)
           ? "Gemini quota for this project is used up (daily or zero limit). Check the project's tier and limits in AI Studio; meanwhile enter the order manually."
           : `Gemini rate limit or quota reached${wait !== null ? ` (Google asked to wait ${Math.round(wait)} s)` : ""}. Nothing was read. Wait a minute and retry, or enter the order manually.`,
-        isHardQuota(d) ? "quota_exhausted" : "rate_limited",
+        category,
       );
     }
     if (s === 400) {
-      return new ExtractionError(`Gemini could not process this request: ${(d.message ?? "invalid request").slice(0, 300)}`, "invalid_request");
+      return new ExtractionError(`Gemini could not process this request: ${(d.message ?? "invalid request").slice(0, 300)}`, category);
     }
     if (s === 404) {
-      return new ExtractionError(`Gemini model "${this.model}" was not found or is not available to this project (404). Check GEMINI_MODEL; retrying will not help. Enter the order manually meanwhile.`, "model_unavailable");
+      return new ExtractionError(`Gemini model "${this.model}" was not found or is not available to this project (404). Check GEMINI_MODEL; retrying will not help. Enter the order manually meanwhile.`, category);
     }
     if (s !== null && s >= 500) {
       // "High demand" only when Google's own error says UNAVAILABLE; a bare 503 (no Google error body) may come from a front end.
@@ -387,18 +389,34 @@ export class GeminiExtractor implements Extractor {
         d.status === "UNAVAILABLE"
           ? `Gemini is temporarily unavailable (${s}): the model is busy at Google (high demand). Nothing was read. Retry in a few minutes, or enter the order manually.`
           : `Gemini is temporarily unavailable (${s}). Nothing was read. Retry in a few minutes, or enter the order manually.`,
-        s === 503 || d.status === "UNAVAILABLE" ? "provider_unavailable" : "provider_error",
+        category,
       );
     }
     if (s !== null) {
-      return new ExtractionError(`Gemini request failed (${s}). Please retry.`, s === 408 ? "provider_timeout" : "provider_error");
+      return new ExtractionError(`Gemini request failed (${s}). Please retry.`, category);
     }
-    return new ExtractionError("Could not reach Gemini. Check the server's network connection and retry.", "network");
+    return new ExtractionError("Could not reach Gemini. Check the server's network connection and retry.", category);
   }
 
   private redact(text: string): string {
     return this.apiKey ? text.split(this.apiKey).join("[REDACTED]") : text;
   }
+}
+
+/**
+ * The category of one failed request (D-116, recorded per attempt from D-119). The single source for both the attempt's
+ * record and the error the reading ends with, so the two can never disagree.
+ */
+export function failureCategory(d: ProviderErrorDetails): ExtractionFailureCategory {
+  const s = d.httpStatus;
+  if (s === 401 || s === 403) return "credentials";
+  if (s === 429) return isHardQuota(d) ? "quota_exhausted" : "rate_limited";
+  if (s === 400) return "invalid_request";
+  if (s === 404) return "model_unavailable";
+  if (s !== null && s >= 500) return s === 503 || d.status === "UNAVAILABLE" ? "provider_unavailable" : "provider_error";
+  if (s === 408) return "provider_timeout";
+  if (s !== null) return "provider_error";
+  return "network";
 }
 
 /** An adapter attempt as the audit trail keeps it (D-114): codes and timings only, never the provider's message. */
@@ -409,6 +427,7 @@ function attemptRecord(a: GeminiAttempt, answer: { servedModel: string | null; t
     startedSeconds: round(a.startedSeconds),
     seconds: round(a.seconds),
     outcome: a.stopReason === "request not permitted" ? "refused" : a.outcome,
+    category: a.stopReason === "request not permitted" ? "limit_refused" : a.outcome === "timed_out" ? "provider_timeout" : a.error ? failureCategory(a.error) : null,
     httpStatus: a.error?.httpStatus ?? null,
     providerStatus: a.error?.status ?? null,
     bodyKind: a.error?.bodyKind ?? null,

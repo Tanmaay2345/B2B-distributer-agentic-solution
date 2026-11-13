@@ -25,6 +25,7 @@ import { geminiFetch } from "@/server/extractors/gemini-fetch";
 import { sniffMimeType } from "@/server/service";
 import { formatStreamTiming, streamingTimingClient, type StreamingSdk, type StreamTiming } from "@/eval/gemini-stream";
 import { formatAttempts, traceFetch, type HttpAttempt } from "@/eval/http-trace";
+import { computeBenchmark, renderBenchmark } from "@/eval/benchmark";
 import { fieldLevelReport, renderReport, type FieldReport } from "@/eval/report";
 import { scoreExtraction, type CaseScore } from "@/eval/score";
 import { documentPath, expectedOutput, loadCases, SYNTHETIC_DIR } from "@/eval/synthetic";
@@ -152,10 +153,15 @@ async function main() {
     );
   }
 
+  // D-119: the headline reliability metrics of this run (accuracy, association, first-attempt success, recovery,
+  // failure rate, latency, estimated cost).
+  const benchmark = computeBenchmark(results, extractor.model);
+  console.log(`\n${renderBenchmark(benchmark, kind)}`);
+
   const outDir = arg("out") ? path.resolve(arg("out")!) : path.join(SYNTHETIC_DIR, "..", "results", kind);
   mkdirSync(outDir, { recursive: true });
   const stem = path.join(outDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${provider}${synthetic ? "" : "-private"}`);
-  writeFileSync(`${stem}.json`, JSON.stringify({ kind, provider, model: extractor.model, demo: extractor.demo, at: new Date().toISOString(), documentSet: synthetic ? "synthetic" : "private", syntheticOnly: synthetic, results }, null, 2));
+  writeFileSync(`${stem}.json`, JSON.stringify({ kind, provider, model: extractor.model, demo: extractor.demo, at: new Date().toISOString(), documentSet: synthetic ? "synthetic" : "private", syntheticOnly: synthetic, benchmark, results }, null, 2));
   writeFileSync(
     `${stem}.md`,
     renderReport({
@@ -165,7 +171,7 @@ async function main() {
       real: kind === "real",
       documentSet: synthetic ? "synthetic (fictional slips)" : `private (${path.basename(setDir)}; sanitized real documents, verified by hand)`,
       cases: results.map((r) => ({ id: r.id, report: r.report, error: r.error })),
-    }),
+    }) + `\n${renderBenchmark(benchmark, kind)}`,
   );
   console.log(`\nDetails: ${path.relative(process.cwd(), stem)}.json · report: ${path.relative(process.cwd(), stem)}.md`);
 }

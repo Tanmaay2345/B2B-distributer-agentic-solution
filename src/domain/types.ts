@@ -129,7 +129,9 @@ export type IssueCode =
   | "DUPLICATE_PRODUCT_ROW"
   | "RETAILER_NOT_CONFIRMED"
   | "SIMILAR_PRODUCT"
-  | "POSSIBLE_DUPLICATE_DOCUMENT";
+  | "POSSIBLE_DUPLICATE_DOCUMENT"
+  /** D-119: the lines were read by the backup reader because the primary could not serve. */
+  | "READ_BY_BACKUP_READER";
 
 export type BatchStatus =
   | "uploaded"
@@ -164,6 +166,11 @@ export interface ExtractionMeta {
    * result, failure) is refused once a newer claim has replaced it, so an old reading can never finish a new one.
    */
   claimId?: string;
+  /**
+   * D-119: the reading was answered by the backup reader because the primary could not serve (provider, model, why).
+   * The review says so, so the person checking knows another reader produced these lines.
+   */
+  fallbackFrom?: { provider: string; model: string | null; category: string };
 }
 
 /**
