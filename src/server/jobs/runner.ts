@@ -1,0 +1,118 @@
+import { STEP_RETRY_BACKOFF_MS, type ClaimedStep, type StepCompletion } from "@/domain/jobs";
+import type { BatchRepository } from "../ports";
+
+/**
+ * The durable document job runner (D-117, harness Phase 2). A library, not a process: whoever calls `runJob` or
+ * `recover` (the upload's `after()`, a status check, later a scheduler) works through the steps that are due, one claim
+ * at a time, and stops. Nothing assumes the caller lives longer than one request.
+ *
+ *   * claim      — the repository hands out a due step with a new claim id and a lease (atomic; two callers never get
+ *                  the same step). A running step whose lease ran out (its worker stopped) is due again.
+ *   * heartbeat  — while a step runs, its lease is renewed; a renewal that fails means another worker took over.
+ *   * fencing    — the step's end is written only while the worker still holds the claim; the business write itself is
+ *                  fenced by the document's D-115 claim id, so a stale worker can change neither the job nor the document.
+ *   * retries    — a step that throws (infrastructure trouble) is tried again later, at most `maxAttempts` starts in all,
+ *                  counting starts that crashed; then the job fails and the document says so.
+ *
+ * What a step does is the executor's business (BatchService): the runner never reads documents or saves readings itself.
+ */
+
+export interface JobStepExecutor {
+  /** Runs the claimed step. Throws only for trouble that a later attempt may not have (database, storage). */
+  executeStep(claimed: ClaimedStep): Promise<StepCompletion>;
+  /** The step will not be tried again: record on the document why the reading stopped (best effort). */
+  abandon(claimed: ClaimedStep, reason: string): Promise<void>;
+}
+
+export interface JobRunnerTimings {
+  /** How long a claim holds without a heartbeat. Longer than one paid reading (Gemini stops at 120 s). */
+  leaseMs: number;
+  heartbeatMs: number;
+  /** Steps one call works through at most (a job has two today). */
+  maxStepsPerRun: number;
+}
+
+export const DEFAULT_JOB_TIMINGS: JobRunnerTimings = { leaseMs: 3 * 60 * 1000, heartbeatMs: 30 * 1000, maxStepsPerRun: 6 };
+
+export class JobRunner {
+  private timings: JobRunnerTimings;
+
+  constructor(
+    private repo: BatchRepository,
+    private executor: JobStepExecutor,
+    private clock: { now: () => Date; newId: () => string },
+    timings: Partial<JobRunnerTimings> = {},
+  ) {
+    this.timings = { ...DEFAULT_JOB_TIMINGS, ...timings };
+  }
+
+  /** Works through one job's due steps. Returns how many steps this call ran. */
+  runJob(jobId: string): Promise<number> {
+    return this.run({ jobId });
+  }
+
+  /** Picks up due or abandoned steps, of one document or of any (recovery after interrupted requests). */
+  recover(filter: { batchId?: string } = {}): Promise<number> {
+    return this.run(filter);
+  }
+
+  private async run(filter: { jobId?: string; batchId?: string }): Promise<number> {
+    let ran = 0;
+    while (ran < this.timings.maxStepsPerRun) {
+      const claim = await this.repo.claimStep(filter, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
+      if (!claim) break;
+      ran++;
+      await this.execute(claim);
+    }
+    return ran;
+  }
+
+  private async execute(claim: ClaimedStep): Promise<void> {
+    const { step, claimId } = claim;
+    if (step.attempt > step.maxAttempts) {
+      // Started too often without finishing (each start crashed or was cut off): stop here, say so on the document.
+      await this.giveUp(claim, `the ${step.step.replace("_", " ")} step was interrupted ${step.attempt - 1} times`);
+      return;
+    }
+    let lost = false;
+    const heartbeat = setInterval(() => {
+      const until = new Date(this.clock.now().getTime() + this.timings.leaseMs).toISOString();
+      void this.repo
+        .renewStepLease(step.id, claimId, until)
+        .then((ok) => {
+          if (!ok) lost = true;
+        })
+        .catch(() => undefined); // a missed renewal is not fatal: the next one or the end will tell
+    }, this.timings.heartbeatMs);
+    let completion: StepCompletion;
+    try {
+      completion = await this.executor.executeStep(claim);
+    } catch (error) {
+      // Only the error's class and code are stored (members of the organisation can read job steps): a database or
+      // storage message can carry values, never the provider's text, which readings already reduce to categories.
+      const code = (error as { code?: unknown })?.code;
+      const message = `${error instanceof Error ? error.name : "unknown error"}${typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? ` (${code})` : ""}`;
+      console.error("job step failed", step.step, step.attempt, error instanceof Error ? error.name : "unknown");
+      if (step.attempt >= step.maxAttempts) {
+        clearInterval(heartbeat);
+        await this.giveUp(claim, `the ${step.step.replace("_", " ")} step failed ${step.attempt} times`);
+        return;
+      }
+      const wait = STEP_RETRY_BACKOFF_MS[Math.min(step.attempt - 1, STEP_RETRY_BACKOFF_MS.length - 1)];
+      completion = { status: "retry", nextRunAt: new Date(this.clock.now().getTime() + wait).toISOString(), errorCategory: "step_error", errorMessage: message.slice(0, 500) };
+    } finally {
+      clearInterval(heartbeat);
+    }
+    const saved = await this.repo.completeStep(step.id, claimId, completion, this.clock.now());
+    if (!saved || lost) {
+      // Another worker holds the step now (this one was too slow, or the job was cancelled or replaced): nothing of ours
+      // was written to the job, and the document is protected by its own claim id.
+      console.error("job step result not recorded: claim lost", step.step, step.attempt);
+    }
+  }
+
+  private async giveUp(claim: ClaimedStep, reason: string): Promise<void> {
+    await this.executor.abandon(claim, reason).catch((e) => console.error("abandoned job not recorded on the document", e instanceof Error ? e.name : "unknown"));
+    await this.repo.completeStep(claim.step.id, claim.claimId, { status: "failed", errorCategory: "job_step_exhausted", errorMessage: reason, job: { status: "failed", failureCategory: "job_step_exhausted" } }, this.clock.now());
+  }
+}

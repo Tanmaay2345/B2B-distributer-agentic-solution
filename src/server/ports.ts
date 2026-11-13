@@ -1,6 +1,7 @@
 import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import { toExtractionResult, type ExtractionResult, type ReaderKind } from "@/domain/extraction-result";
 import type { ExtractionOutput, ExtractionRecord } from "@/domain/extraction";
+import type { ClaimedStep, DocumentJob, JobStatus, JobStep, StepCompletion } from "@/domain/jobs";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import type { AgentTask } from "@/domain/agent";
 import type { DemoPassDecision, DemoPassRequest, ProviderLimits, ReservationDecision, ReservationOutcome, ReservationRequest, UsageDay, VoiceKind, VoiceReservationRequest } from "@/domain/reading-quota";
@@ -108,6 +109,27 @@ export interface BatchRepository {
    * with the same requestId, in ONE atomic step with its audit events (P1). Refused inserts write
    * nothing. In SQL this is a transaction (or a partial unique index on the owner's active task).
    */
+  // Document jobs (D-117). Every write that belongs to a step is conditional on the worker's claim id.
+  /**
+   * Stores a new job with its first step. Refused while the document has another active job, unless that job is named
+   * in `supersede` (the document was claimed again because the job had stopped): it is then marked superseded in the
+   * same transaction.
+   */
+  createJob(job: DocumentJob, first: JobStep, supersede?: string): Promise<{ ok: true } | { ok: false; reason: "active"; activeJobId: string }>;
+  getJob(id: string): Promise<{ job: DocumentJob; steps: JobStep[] } | null>;
+  /** The document's jobs, newest first, only within `orgId`. */
+  listJobs(orgId: string, batchId: string): Promise<{ job: DocumentJob; steps: JobStep[] }[]>;
+  /**
+   * Claims one step that is due (pending and due, or running with an expired lease) of an active job, optionally only of
+   * one job or one document: a new claim id, a fresh lease and the next attempt, atomically. Null when nothing is due.
+   */
+  claimStep(filter: { jobId?: string; batchId?: string }, claimId: string, now: Date, leaseMs: number): Promise<ClaimedStep | null>;
+  /** Extends the lease while the worker still holds the claim. False: the claim was lost; stop. */
+  renewStepLease(stepId: string, claimId: string, until: string): Promise<boolean>;
+  /** Ends the worker's attempt (and possibly the job, or adds the next step) atomically, only while it holds the claim. */
+  completeStep(stepId: string, claimId: string, completion: StepCompletion, now: Date): Promise<boolean>;
+  /** Moves an active job to an end state (cancelled, superseded); its unfinished steps are cancelled. */
+  endJob(jobId: string, to: Extract<JobStatus, "cancelled" | "superseded" | "failed">, now: Date, failureCategory?: DocumentJob["failureCategory"]): Promise<boolean>;
   insertAgentTask(task: AgentTask, events: AuditEvent[], requestId: string | null, now: Date): Promise<{ ok: true } | { ok: false; reason: "active"; activeTaskId: string } | { ok: false; reason: "duplicate_request"; taskId: string }>;
   /**
    * Updates a task only if its stored revision still equals `expectedRevision` (optimistic

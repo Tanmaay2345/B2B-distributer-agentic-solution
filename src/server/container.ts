@@ -273,6 +273,8 @@ export function getService(): BatchService {
       voiceLimits: voiceLimits(),
       usageAdmins: usageAdmins(),
       orgLimits: orgLimits(),
+      // D-117: durable document jobs, only when explicitly turned on (needs the document_jobs migration).
+      documentJobs: process.env.DOCUMENT_JOBS?.trim() === "on",
     });
   }
   return globalForService.batchService;

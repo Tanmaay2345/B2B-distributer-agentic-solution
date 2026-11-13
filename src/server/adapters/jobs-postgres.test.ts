@@ -1,0 +1,190 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ExtractionOutput } from "@/domain/extraction";
+import { JOB_POLICY_VERSION, newStep, type DocumentJob } from "@/domain/jobs";
+import type { Extractor } from "../ports";
+import { BatchService } from "../service";
+import { DEFAULT_JOB_TIMINGS } from "../jobs/runner";
+import { LocalDocumentStorage } from "./local";
+import { createTestDatabase, pgAdminUrl, type TestDatabase } from "./pg-test-db";
+import { PostgresRepository } from "./postgres";
+
+/**
+ * D-117 on the real PostgreSQL schema (the migration applied by the test setup). Separate repositories have separate
+ * connection pools, the way separate serverless instances do: nothing here can pass through an in-process lock.
+ */
+const hasPostgres = (() => {
+  try {
+    return Boolean(pgAdminUrl());
+  } catch {
+    return false;
+  }
+})();
+
+const f = (value: string) => ({ status: "present" as const, value, raw: value });
+const none = { status: "missing" as const, value: null, raw: null };
+const SLIP: ExtractionOutput = {
+  is_sales_document: true,
+  retailer_groups: [{ retailer_name: f("Raju General Store"), delivery_date_or_instructions: none, rows: [{ product_name: f("Maggi Masala 70g"), quantity: f("40"), unit: f("pcs"), selling_rate: none, discount_or_scheme: none }] }],
+  unassigned_rows: [],
+  document_notes: [],
+};
+const PNG = (n: number) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, n & 255, n >> 8]);
+const LEASE = DEFAULT_JOB_TIMINGS.leaseMs;
+
+describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
+  let db: TestDatabase;
+  let dir: string;
+  let a: { orgId: string; userId: string };
+  let b: { orgId: string; userId: string };
+  let n = 0;
+  let clock: Date;
+  const pools: PostgresRepository[] = [];
+  const pool = () => {
+    const r = PostgresRepository.connect(db.url);
+    pools.push(r);
+    return r;
+  };
+
+  beforeAll(async () => {
+    db = await createTestDatabase();
+    dir = await mkdtemp(path.join(tmpdir(), "jobs-pg-"));
+    a = await db.addAccount("Distributor A");
+    b = await db.addAccount("Distributor B");
+  });
+  afterAll(async () => {
+    for (const r of pools) await r.close();
+    await db?.drop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  });
+  beforeEach(() => {
+    clock = new Date("2026-11-13T09:00:00.000Z");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  const service = (repo: PostgresRepository, read: () => Promise<ExtractionOutput>) => {
+    const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: read };
+    return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, sleep: async () => {}, documentJobs: true });
+  };
+  /** A stored document with a job whose first step is due, written directly (no reading). */
+  const jobWithDueStep = async (repo: PostgresRepository, org = a) => {
+    const s = service(repo, async () => SLIP).forActor(org);
+    const batch = await s.upload({ bytes: PNG(++n), originalName: `slip-${n}.png` });
+    const job: DocumentJob = { id: randomUUID(), orgId: org.orgId, batchId: batch.id, status: "queued", failureCategory: null, batchClaimId: randomUUID(), createdBy: org.userId, createdAt: clock.toISOString(), updatedAt: clock.toISOString(), quotaContext: { demo: false, userId: org.userId, clientKey: `user:${org.userId}`, networkKey: null }, policyVersion: JOB_POLICY_VERSION };
+    const step = newStep(job.id, org.orgId, "read_document", 1, randomUUID(), clock);
+    expect(await repo.createJob(job, step)).toEqual({ ok: true });
+    return { batch, job, step };
+  };
+
+  it("two servers claiming the same step at the same moment: exactly one gets it, every time", async () => {
+    const one = pool();
+    const two = pool();
+    for (let round = 0; round < 15; round++) {
+      const { batch } = await jobWithDueStep(one);
+      const claims = await Promise.all([one.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE), two.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE), one.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE)]);
+      expect(claims.filter(Boolean)).toHaveLength(1);
+    }
+  });
+
+  it("an expired lease is taken over with a new claim; the old claim can neither renew nor finish", async () => {
+    const repo = pool();
+    const { batch } = await jobWithDueStep(repo);
+    const first = (await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE))!;
+    expect(await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE)).toBeNull();
+    const later = new Date(clock.getTime() + LEASE + 1);
+    const second = (await pool().claimStep({ batchId: batch.id }, randomUUID(), later, LEASE))!;
+    expect(second.step.attempt).toBe(2);
+    expect(await repo.renewStepLease(first.step.id, first.claimId, later.toISOString())).toBe(false);
+    expect(await repo.completeStep(first.step.id, first.claimId, { status: "succeeded", output: { stale: true }, outputSchema: "x" }, later)).toBe(false);
+    expect(await repo.completeStep(second.step.id, second.claimId, { status: "succeeded", output: { ok: true }, outputSchema: "x", job: { status: "needs_review" } }, later)).toBe(true);
+    const stored = (await repo.getJob(first.job.id))!;
+    expect(stored.job.status).toBe("needs_review");
+    expect(stored.steps[0]).toMatchObject({ status: "succeeded", output: { ok: true }, claimId: null, attempt: 2 });
+    expect(stored.steps[0].history.map((h) => h.outcome)).toEqual(["lease_expired", "succeeded"]);
+    expect(await repo.claimStep({ batchId: batch.id }, randomUUID(), later, LEASE)).toBeNull(); // a finished step is never handed out again
+  });
+
+  it("one active job per document, also when two servers create one at once; superseding is atomic", async () => {
+    const one = pool();
+    const two = pool();
+    const { batch, job } = await jobWithDueStep(one);
+    const another = (id = randomUUID()): [DocumentJob, ReturnType<typeof newStep>] => {
+      const j = { ...job, id, batchClaimId: randomUUID() };
+      return [j, newStep(j.id, j.orgId, "read_document", 1, randomUUID(), clock)];
+    };
+    const [x, y] = await Promise.all([one.createJob(...another()), two.createJob(...another())]);
+    expect([x, y]).toEqual([{ ok: false, reason: "active", activeJobId: job.id }, { ok: false, reason: "active", activeJobId: job.id }]);
+    const [next, step] = another();
+    expect(await two.createJob(next, step, job.id)).toEqual({ ok: true });
+    const jobs = await one.listJobs(a.orgId, batch.id);
+    const byId = Object.fromEntries(jobs.map((j) => [j.job.id, j]));
+    expect(byId[next.id].job.status).toBe("queued");
+    expect(byId[job.id].job.status).toBe("superseded");
+    expect(byId[job.id].steps[0].status).toBe("cancelled"); // its unfinished step can no longer be claimed or finished
+  });
+
+  it("jobs are listed only within their organisation; both tables have row-level security", async () => {
+    const repo = pool();
+    const { batch } = await jobWithDueStep(repo, a);
+    expect(await repo.listJobs(b.orgId, batch.id)).toEqual([]);
+    expect(await repo.listJobs(a.orgId, batch.id)).toHaveLength(1);
+    const rls = await db.sql`select relname, relrowsecurity from pg_class where relname in ('document_jobs', 'document_job_steps') order by relname`;
+    expect(rls.map((r) => [r.relname, r.relrowsecurity])).toEqual([["document_job_steps", true], ["document_jobs", true]]);
+    const writable = await db.sql`select has_table_privilege('authenticated', 'public.document_jobs', 'insert') as i, has_table_privilege('anon', 'public.document_job_steps', 'select') as s`;
+    expect(writable[0]).toEqual({ i: false, s: false });
+  });
+
+  it("finishing a step while another request ends the job, many times at once: never a deadlock, always one winner", async () => {
+    const one = pool();
+    const two = pool();
+    const three = pool();
+    for (let round = 0; round < 20; round++) {
+      const { batch, job } = await jobWithDueStep(one);
+      const claim = (await one.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE))!;
+      const [finished, ended, again] = await Promise.all([
+        two.completeStep(claim.step.id, claim.claimId, { status: "succeeded", output: {}, outputSchema: "x", job: { status: "needs_review" } }, clock),
+        three.endJob(job.id, "superseded", clock),
+        one.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE),
+      ]);
+      expect(again).toBeNull();
+      expect([finished, ended].filter(Boolean)).toHaveLength(1);
+      const stored = (await one.getJob(job.id))!;
+      if (finished) expect(stored).toMatchObject({ job: { status: "needs_review" }, steps: [{ status: "succeeded" }] });
+      else expect(stored).toMatchObject({ job: { status: "superseded" }, steps: [{ status: "cancelled" }] });
+    }
+  });
+
+  it("end to end: a request stops while saving; another server resumes it; one read, one save, the review as before", async () => {
+    let reads = 0;
+    const read = async () => (reads++, SLIP);
+    const first = service(pool(), read).forActor(a);
+    const batch = await first.upload({ bytes: PNG(++n), originalName: `slip-${n}.png` });
+    const started = await first.startReading(batch.id, { allowPaid: true });
+    // The first server runs only the read step and dies before saving (simulated: the job's save step is left claimed).
+    const repo = pool();
+    const svcInternals = service(repo, read) as unknown as { runner: { recover(f: { batchId: string }): Promise<number> } };
+    expect(started.batch.status).toBe("extracting");
+    const readClaim = (await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE))!;
+    expect(readClaim.step.step).toBe("read_document");
+    // Run that step through the service of a second instance, then let its lease run out mid-save by claiming the save.
+    const exec = service(pool(), read) as unknown as { executeJobStep(c: unknown): Promise<Parameters<PostgresRepository["completeStep"]>[2]> };
+    const completion = await exec.executeJobStep(readClaim);
+    expect(await repo.completeStep(readClaim.step.id, readClaim.claimId, completion, clock)).toBe(true);
+    const saveClaim = (await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE))!; // claimed, then the server dies
+    expect(saveClaim.step.step).toBe("save_reading");
+    clock = new Date(clock.getTime() + LEASE + 1000);
+    expect(await svcInternals.runner.recover({ batchId: batch.id })).toBe(1);
+    const view = await first.view(batch.id);
+    expect(view.batch.status).toBe("in_review");
+    expect(view.batch.review!.groups.map((g) => g.retailerName.value)).toEqual(["Raju General Store"]);
+    expect(reads).toBe(1);
+    const [job] = await first.jobs(batch.id);
+    expect(job).toMatchObject({ status: "needs_review", steps: [{ step: "read_document", attempt: 1 }, { step: "save_reading", attempt: 2, status: "succeeded" }] });
+    const understood = await db.sql`select count(*)::int as n from audit_events where batch_id = ${batch.id}::uuid and action = 'document_understood'`;
+    expect(understood[0].n).toBe(1);
+    expect(view.orders).toEqual([]); // nothing approved
+  });
+});

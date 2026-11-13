@@ -17,7 +17,9 @@ import {
   startManualReview,
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
-import { checkExtractionResult } from "@/domain/extraction-result";
+import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
+import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type StepCompletion } from "@/domain/jobs";
+import { JobRunner, type JobRunnerTimings } from "./jobs/runner";
 import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import type { DemoPassDecision, ReadingLimits, ReservationDecision, ReservationOutcome, UsageDay, VoiceKind } from "@/domain/reading-quota";
 import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
@@ -411,6 +413,12 @@ export interface ServiceDeps {
   newId?: () => string;
   /** Waits between attempts to save a reading's outcome (D-115); replaced in tests. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * D-117: read documents through durable jobs (`DOCUMENT_JOBS=on`). Off by default: readings then run exactly as
+   * before. Needs the document_jobs migration.
+   */
+  documentJobs?: boolean;
+  jobTimings?: Partial<JobRunnerTimings>;
 }
 
 /** Result of a direct manual edit: applied immediately, or turned into a proposal that needs confirmation. */
@@ -558,6 +566,7 @@ export class BatchService {
   private orgLimits: { readingsPerDay: number };
   private inflightTranscriptions = new Map<string, Promise<Transcription>>();
   private lastPurge = 0;
+  private runner: JobRunner;
 
   constructor(private deps: ServiceDeps) {
     this.now = deps.now ?? (() => new Date());
@@ -568,6 +577,12 @@ export class BatchService {
     this.readingLimits = deps.readingLimits ?? DEFAULT_READING_LIMITS;
     this.voiceLimits = deps.voiceLimits ?? DEFAULT_VOICE_LIMITS;
     this.orgLimits = deps.orgLimits ?? DEFAULT_ORG_LIMITS;
+    this.runner = new JobRunner(
+      deps.repo,
+      { executeStep: (c) => this.executeJobStep(c), abandon: (c, reason) => this.abandonJob(c, reason) },
+      { now: () => this.now(), newId: () => this.newId() },
+      deps.jobTimings,
+    );
   }
 
   /** A view of the service bound to one actor (used by routes and tests). */
@@ -576,6 +591,11 @@ export class BatchService {
       upload: (input: { bytes: Uint8Array; originalName: string }) => this.upload(actor, input),
       runExtraction: async (batchId: string) => {
         await this.requireBatch(actor, batchId);
+        if (this.deps.documentJobs) {
+          const { job } = await this.enqueueReading(actor, batchId);
+          await this.runner.runJob(job.id);
+          return this.requireBatch(actor, batchId);
+        }
         const { started, reservationId } = await this.beginReading(actor, batchId);
         return this.finishExtraction(started, reservationId);
       },
@@ -596,8 +616,27 @@ export class BatchService {
         if (info.external && opts.allowPaid !== true) {
           throw new ServiceError("PAID_CONFIRMATION_REQUIRED", `Reading this document sends it to a paid external service (${info.provider}). Confirm before it is read.`, { provider: info.provider });
         }
+        if (this.deps.documentJobs) {
+          // D-117: the reading becomes a durable job; `finish` works through its steps, and anyone can resume it later.
+          const { started, job } = await this.enqueueReading(actor, batchId);
+          return { batch: started, finish: async () => (await this.runner.runJob(job.id), (await this.deps.repo.getBatch(batchId))!) };
+        }
         const { started, reservationId } = await this.beginReading(actor, batchId);
         return { batch: started, finish: () => this.finishExtraction(started, reservationId) };
+      },
+      /** The document's reading jobs, newest first (D-117): states and attempts only, no claim ids. */
+      jobs: async (batchId: string): Promise<JobSummary[]> => {
+        await this.requireBatch(actor, batchId);
+        return (await this.deps.repo.listJobs(actor.orgId, batchId)).map(({ job, steps }) => jobSummary(job, steps));
+      },
+      /**
+       * Resumes this document's job if a step is due or was abandoned by an interrupted request (D-117). Cheap when there
+       * is nothing to do; safe to call from many requests at once (every step is claimed atomically).
+       */
+      recoverJobs: async (batchId: string): Promise<number> => {
+        if (!this.deps.documentJobs) return 0; // jobs off: nothing to resume, and no extra read on every status check
+        await this.requireBatch(actor, batchId);
+        return this.runner.recover({ batchId });
       },
       startManualEntry: (batchId: string) => this.startManualEntry(actor, batchId),
       answerPlacement: (batchId: string, input: { target: string | null; choice: PlacementChoice; expectedRevision: number }) => this.answerPlacement(actor, batchId, input),
@@ -862,18 +901,149 @@ export class BatchService {
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Durable document jobs (D-117). The runner (src/server/jobs/runner.ts) claims steps; these do the work.
+
+  /**
+   * Claims the document for reading (reservation and D-115 claim, exactly as before) and records the reading as a job
+   * whose first step is the paid read. A job left active by an interrupted reading that the document no longer belongs
+   * to (it was claimed again just now) is marked superseded in the same write.
+   */
+  private async enqueueReading(actor: Actor, batchId: string): Promise<{ started: Batch; job: DocumentJob }> {
+    const { started, reservationId } = await this.beginReading(actor, batchId);
+    const orgId = orgOf(started);
+    const claimId = started.extraction?.claimId;
+    try {
+      if (!claimId) throw new Error("document claimed without a claim id");
+      const now = this.now();
+      const at = now.toISOString();
+      const demo = actor.demoWorkspace === true;
+      const job: DocumentJob = {
+        id: this.newId(),
+        orgId,
+        batchId,
+        status: "queued",
+        failureCategory: null,
+        batchClaimId: claimId,
+        createdBy: actor.userId,
+        createdAt: at,
+        updatedAt: at,
+        // Server-derived, the same values a reservation stores (D-084): what a retry after a crash needs to reserve again.
+        quotaContext: { demo, userId: actor.userId, clientKey: demo ? (actor.clientKey ?? "demo:no-pass") : `user:${actor.userId}`, networkKey: demo ? (actor.networkKey ?? "network:unknown") : null },
+        policyVersion: JOB_POLICY_VERSION,
+      };
+      const first = newStep(job.id, orgId, "read_document", 1, this.newId(), now, { reservationId });
+      const active = (await this.deps.repo.listJobs(orgId, batchId)).find((j) => ACTIVE_JOB_STATUSES.has(j.job.status));
+      const created = await this.deps.repo.createJob(job, first, active?.job.id);
+      if (!created.ok) throw new ServiceError("INVALID_STATE", "This document is already being read.");
+      return { started, job };
+    } catch (error) {
+      // Nothing was read: the document is not left "being read" by a job that does not exist.
+      await this.saveReadOutcome(batchId, orgId, claimId, { ...unexpectedReadFailure(error, reservationId) }, null).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** One step of a document job. Throws only for trouble a later attempt may not have; the runner retries those. */
+  private async executeJobStep({ job, step }: ClaimedStep): Promise<StepCompletion> {
+    const batch = await this.deps.repo.getBatch(job.batchId);
+    // A job only ever works on a document of its own organisation (it is created from one, and checked again here).
+    if (!batch || orgOf(batch) !== job.orgId) return { status: "failed", errorCategory: "job_document_missing", errorMessage: "The document of this job was not found.", job: { status: "failed", failureCategory: "unknown" } };
+    const ended = this.jobEndedFor(batch, job, null);
+    if (ended) return ended;
+    if (batch.status !== "extracting") return { status: "failed", errorCategory: "job_document_state", errorMessage: `The document is "${batch.status}".`, job: { status: "failed", failureCategory: "unknown" } };
+
+    if (step.step === "read_document") {
+      const reserved = step.attempt === 1 ? ((step.input.reservationId as string | null | undefined) ?? null) : await this.reserveForJob(job, step);
+      const read: ReadOutcome =
+        reserved instanceof ServiceError
+          ? { result: null, failure: { message: reserved.message, category: "limit_refused" }, attempts: [], providerCalled: false, reservationId: null }
+          : await this.readDocument(batch, reserved);
+      return { status: "succeeded", output: read, outputSchema: "read-outcome@1", next: newStep(job.id, job.orgId, "save_reading", 2, this.newId(), this.now()) };
+    }
+
+    // save_reading: the read step's stored result, placed and saved (never read again).
+    const read = (await this.deps.repo.getJob(job.id))?.steps.find((s) => s.step === "read_document" && s.status === "succeeded")?.output as ReadOutcome | undefined;
+    if (!read) return { status: "failed", errorCategory: "job_input_missing", errorMessage: "The reading's result is missing.", job: { status: "failed", failureCategory: "unknown" } };
+    const context = read.result ? await this.integrationContextFor(batch) : null;
+    const saved = await this.saveReadOutcome(batch.id, job.orgId, job.batchClaimId, read, context);
+    return this.jobEndedFor(saved, job, read.failure?.category ?? null) ?? { status: "failed", errorCategory: "job_document_state", errorMessage: `The document is "${saved.status}" after saving.`, job: { status: "failed", failureCategory: "unknown" } };
+  }
+
+  /**
+   * The job's end when the document already shows it: saved by this job (an earlier attempt saved and then stopped
+   * before recording it), cancelled, or claimed by a newer reading. Null while the document is still this job's to read.
+   */
+  private jobEndedFor(batch: Batch, job: DocumentJob, category: ExtractionFailureCategory | null): StepCompletion | null {
+    const done = (status: "needs_review" | "failed" | "cancelled" | "superseded", failureCategory: DocumentJob["failureCategory"] = null): StepCompletion => ({
+      status: "succeeded",
+      output: { documentStatus: batch.status },
+      outputSchema: "job-end@1",
+      job: { status, failureCategory },
+    });
+    if (batch.status === "cancelled") return done("cancelled");
+    if (batch.extraction?.claimId !== job.batchClaimId) return done("superseded");
+    if (batch.status === "in_review") return done("needs_review");
+    if (batch.status === "extraction_failed") return done("failed", category ?? "unknown");
+    return null;
+  }
+
+  /**
+   * A new reservation for a read restarted after a crash, from the context stored at the start (never a raw address).
+   * The interrupted attempt's reservation is settled first: its worker has lost the step, so it no longer holds the
+   * document's one reading slot (otherwise the restart would be refused until that reservation's lease ran out). It
+   * stays counted (`failed`): its request may have been billed.
+   */
+  private async reserveForJob(job: DocumentJob, step: JobStep): Promise<string | null | ServiceError> {
+    if (!this.extractionInfo().external) return null;
+    const previous = step.attempt === 2 ? ((step.input.reservationId as string | null | undefined) ?? null) : attemptReservationId(step.id, step.attempt - 1);
+    if (previous) await this.settleReading(previous, "failed");
+    const q = job.quotaContext;
+    const actor: Actor = { userId: q.userId, orgId: job.orgId, ...(q.demo ? { demoWorkspace: true as const, clientKey: q.clientKey, networkKey: q.networkKey ?? undefined } : {}) };
+    const id = attemptReservationId(step.id, step.attempt);
+    const request = { ...this.quotaRequest(actor, job.orgId), id, batchId: job.batchId };
+    const decision = await this.deps.repo.reserveReading(request); // unavailable: thrown, the runner tries again later
+    if (!decision.ok) return this.quotaRefused(decision, q.demo);
+    return id;
+  }
+
+  /** The runner gave up on a step: the document says the reading stopped, unless it is no longer this job's. */
+  private async abandonJob({ job }: ClaimedStep, reason: string): Promise<void> {
+    const batch = await this.deps.repo.getBatch(job.batchId);
+    if (!batch || orgOf(batch) !== job.orgId || batch.status !== "extracting" || batch.extraction?.claimId !== job.batchClaimId) return;
+    console.error("document job abandoned", reason);
+    const failure = { message: "The reading was interrupted and could not be completed. Retry, or enter the order manually.", category: "unknown" as const };
+    await this.saveReadOutcome(batch.id, job.orgId, job.batchClaimId, { result: null, failure, attempts: [], providerCalled: false, reservationId: null }, null);
+  }
+
+  private async endActiveJobs(orgId: string, batchId: string, to: "cancelled" | "superseded"): Promise<void> {
+    const jobs = await this.deps.repo.listJobs(orgId, batchId).catch(() => []);
+    for (const { job } of jobs) if (ACTIVE_JOB_STATUSES.has(job.status)) await this.deps.repo.endJob(job.id, to, this.now()).catch(() => false);
+  }
+
   /** Reads a claimed document and stores the validated result (or the failure). */
   private async finishExtraction(started: Batch, reservationId: string | null): Promise<Batch> {
+    // Loaded before reading, so a failure here never wastes a paid reading.
+    let context: IntegrationContext;
+    try {
+      context = await this.integrationContextFor(started);
+    } catch (error) {
+      return this.saveReadOutcome(started.id, orgOf(started), started.extraction?.claimId, unexpectedReadFailure(error, reservationId), null);
+    }
+    const read = await this.readDocument(started, reservationId);
+    return this.saveReadOutcome(started.id, orgOf(started), started.extraction?.claimId, read, context);
+  }
+
+  /**
+   * The reading itself (D-117 splits it from the save, so a job can store it as a step's result and save later without
+   * reading again): the paid request under its reservation, and the D-114/D-116 check of the answer. Never throws for
+   * a reading that failed: the failure, with its category, is the outcome.
+   */
+  private async readDocument(started: Batch, reservationId: string | null): Promise<ReadOutcome> {
     const batchId = started.id;
-    const system = { userId: SYSTEM_USER, via: "system" as const };
     const { extractor } = this.deps;
     /** This reading's claim (D-115); absent on a document claimed before D-115. */
     const claimId = started.extraction?.claimId;
-    let outcome: (b: Batch) => Batch;
-    let record: ExtractionRecord | undefined;
-    let failure: string | null = null;
-    let failureCategory: ExtractionFailureCategory | null = null;
-    let understood: ReviewState | null = null;
     let providerCalled = false;
     let callId: string | null = null;
     /** Every request this reading sent or was refused (D-114), for the audit trail. Readers that do not report them leave it empty. */
@@ -901,8 +1071,6 @@ export class BatchService {
     try {
       // Unreachable by the routes above; it keeps this the one place a paid provider is called, and only with a reservation.
       if (this.extractionInfo().external && !reservationId) throw new Error("paid reading without a reservation");
-      // Loaded before reading, so a failure here never wastes a paid reading.
-      const context = await this.integrationContextFor(started);
       const bytes = await this.deps.storage.get(started.document.storageKey);
       if (!extractor.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
@@ -913,48 +1081,60 @@ export class BatchService {
       // placed or saved, so no reader, fallback or future adapter can hand the domain data that skipped validation.
       const checked = checkExtractionResult(result);
       if (!checked.ok) throw new ExtractionError(`The ${extractor.provider} reading did not match the expected structure. Nothing was saved. Please retry or enter the order manually.`, "malformed_output");
-      const output = checked.result.output;
       // The answer arrived and passed validation (the extractor rejects anything else): the information is extracted.
       await this.recordReadingStage(batchId, "read", claimId);
-      const review = understandDocument(toReviewState(output, this.newId), output, context);
-      understood = review;
-      record = {
-        id: this.newId(),
-        batchId,
-        orgId: orgOf(started),
-        provider: extractor.provider,
-        model: extractor.model,
-        demo: extractor.demo,
-        createdAt: this.now().toISOString(),
-        output,
-      };
-      outcome = (b) => completeExtraction(b, review, { provider: extractor.provider, model: extractor.model, demo: extractor.demo, ...(claimId ? { claimId } : {}) }, this.now());
+      return { result: checked.result, failure: null, attempts, providerCalled, reservationId };
     } catch (error) {
-      const expected = error instanceof ExtractionError || error instanceof ExtractionRejectedError;
-      failure = expected ? (error as Error).message : "Extraction failed unexpectedly. Please retry or enter the order manually.";
-      // Why, for the audit trail and (from the job runner on) for deciding what happens next (D-116). Recorded only.
-      failureCategory = expected ? (error as ExtractionError | ExtractionRejectedError).category : "unknown";
-      if (!expected) console.error("extraction error", error instanceof Error ? error.message : "unknown");
-      const message = failure;
+      return { ...unexpectedReadFailure(error, reservationId), attempts, providerCalled };
+    }
+  }
+
+  /**
+   * Places, checks and stores a reading's outcome (or its failure) on the document, fenced by the reading's claim id
+   * (D-115), then settles the reservation. `context` is the organisation's records to place the retailers against.
+   */
+  private async saveReadOutcome(batchId: string, orgId: string, claimId: string | undefined, read: ReadOutcome, context: IntegrationContext | null): Promise<Batch> {
+    const system = { userId: SYSTEM_USER, via: "system" as const };
+    const { extractor } = this.deps;
+    let outcome: (b: Batch) => Batch;
+    let record: ExtractionRecord | undefined;
+    let failure = read.failure;
+    let understood: ReviewState | null = null;
+    if (!failure && read.result && context) {
+      try {
+        const output = read.result.output;
+        const review = understandDocument(toReviewState(output, this.newId), output, context);
+        understood = review;
+        record = { id: this.newId(), batchId, orgId, provider: extractor.provider, model: extractor.model, demo: extractor.demo, createdAt: this.now().toISOString(), output };
+      } catch (error) {
+        failure = unexpectedReadFailure(error, read.reservationId).failure;
+      }
+    } else if (!failure) failure = { message: "Extraction failed unexpectedly. Please retry or enter the order manually.", category: "unknown" };
+    if (failure === null && understood) {
+      const review = understood;
+      outcome = (b) => completeExtraction(b, review, { provider: extractor.provider, model: extractor.model, demo: extractor.demo, ...(claimId ? { claimId } : {}) }, this.now());
+    } else {
+      const message = failure!.message;
       outcome = (b) => failExtraction(b, message, { provider: extractor.provider, model: extractor.model, ...(claimId ? { claimId } : {}) }, this.now());
     }
+    const attempts = read.attempts;
     /** How the reading went, request by request (D-114): the model asked for, the one that answered, and each attempt. */
     const reading = { model: extractor.model, servedModel: attempts.find((a) => a.servedModel)?.servedModel ?? null, attempts };
     // Reached the provider: counted, succeeded or not, because it may be billed. Never reached it: given back. Settled only
     // after the save (D-115): until then the reservation keeps the document's one reading slot, so no second reading can
     // start while this one's result is still being stored.
-    const settlement: ReservationOutcome = !providerCalled ? "released" : failure === null ? "succeeded" : "failed";
+    const settlement: ReservationOutcome = !read.providerCalled ? "released" : failure === null ? "succeeded" : "failed";
     try {
       return await this.saveReading(batchId, outcome, system, {
         extraction: record,
         extraEvents: (b) =>
           failure === null
             ? understood ? [this.understoodEvent(b, system, understood, reading)] : []
-            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure}`, { after: { provider: extractor.provider, error: failure, category: failureCategory, ...reading } })],
+            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure.message}`, { after: { provider: extractor.provider, error: failure.message, category: failure.category, ...reading } })],
         discarded: { provider: extractor.provider, model: extractor.model, outcome: failure === null ? "read" : "failed", reading },
       });
     } finally {
-      await this.settleReading(reservationId, settlement);
+      await this.settleReading(read.reservationId, settlement);
     }
   }
 
@@ -1087,6 +1267,7 @@ export class BatchService {
     if (current.status === "cancelled") return { batch: current, alreadyCancelled: true };
     try {
       const batch = await this.mutate(actor, batchId, (b) => cancelBatch(b, this.now()), { userId: actor.userId, via: "manual" });
+      if (this.deps.documentJobs) await this.endActiveJobs(actor.orgId, batchId, "cancelled");
       return { batch, alreadyCancelled: false };
     } catch (error) {
       // Lost a race with another cancel of the same upload: report the same success.
@@ -2597,6 +2778,37 @@ function fieldErrorsOf(error: { issues: { path: PropertyKey[]; message: string; 
     out[key] ??= issue.code === "unrecognized_keys" ? `Field not permitted: ${issue.message}` : issue.message;
   }
   return out;
+}
+
+/** The reservation id of a restarted read attempt: derived, so the next attempt can settle it without storing it. */
+function attemptReservationId(stepId: string, attempt: number): string {
+  const h = createHash("sha256").update(`job-step-reservation:${stepId}:${attempt}`).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${((parseInt(h[16], 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** A reading's result before it is saved (D-117): stored as the read_document step's output, so it is never read twice. */
+export interface ReadOutcome {
+  result: ExtractionResult | null;
+  failure: { message: string; category: ExtractionFailureCategory } | null;
+  attempts: ProviderAttemptRecord[];
+  providerCalled: boolean;
+  reservationId: string | null;
+}
+
+/** The failure a reading ended with, as people see it and with its category (D-116). */
+function unexpectedReadFailure(error: unknown, reservationId: string | null): ReadOutcome {
+  const expected = error instanceof ExtractionError || error instanceof ExtractionRejectedError;
+  if (!expected) console.error("extraction error", error instanceof Error ? error.message : "unknown");
+  return {
+    result: null,
+    failure: {
+      message: expected ? (error as Error).message : "Extraction failed unexpectedly. Please retry or enter the order manually.",
+      category: expected ? (error as ExtractionError | ExtractionRejectedError).category : "unknown",
+    },
+    attempts: [],
+    providerCalled: false,
+    reservationId,
+  };
 }
 
 export type { Action };

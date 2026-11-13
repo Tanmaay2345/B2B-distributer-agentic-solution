@@ -1,0 +1,178 @@
+import type { ExtractionFailureCategory } from "./extraction-failure";
+
+/**
+ * Durable document jobs (D-117, harness Phase 2). A job is one attempt to turn an uploaded document into a reviewable
+ * reading; its steps run one after another, each claimed by one worker at a time under a lease. Pure types and rules:
+ * the repository stores them, the runner (src/server/jobs/runner.ts) moves them, BatchService does the business work.
+ *
+ * Phase 2 runs today's Gemini path only: read_document (the paid reading, its result stored as the step's output) then
+ * save_reading (placement, validation and the one-transaction save, fenced by the document's D-115 claim id). OCR and
+ * delayed provider retries come in later phases; nothing here routes on failure categories yet.
+ */
+
+export const JOB_STATUSES = ["queued", "running", "needs_review", "failed", "cancelled", "superseded"] as const;
+export type JobStatus = (typeof JOB_STATUSES)[number];
+/** At most one job per document is active (unique in the database). */
+export const ACTIVE_JOB_STATUSES: ReadonlySet<JobStatus> = new Set(["queued", "running"]);
+
+export const STEP_STATUSES = ["pending", "running", "succeeded", "failed", "cancelled"] as const;
+export type StepStatus = (typeof STEP_STATUSES)[number];
+
+export const JOB_STEPS = ["read_document", "save_reading"] as const;
+export type JobStepName = (typeof JOB_STEPS)[number];
+
+/** Bump when the steps or their rules change; stored on every job. */
+export const JOB_POLICY_VERSION = 1;
+
+/**
+ * How often a step may be started. A paid read is restarted at most once after a crash (each start is a paid reading
+ * under the existing limits); saving is cheap and is retried more often (e.g. the database briefly unavailable).
+ */
+export const STEP_MAX_ATTEMPTS: Record<JobStepName, number> = { read_document: 2, save_reading: 5 };
+/** Waits before a step whose attempt failed for an infrastructure reason is tried again (by attempt number). */
+export const STEP_RETRY_BACKOFF_MS = [5_000, 30_000, 120_000, 300_000] as const;
+
+/** Server-derived context needed to reserve a paid reading again after a crash (never a raw address or a pass). */
+export interface JobQuotaContext {
+  demo: boolean;
+  userId: string;
+  /** Demo: the keyed hash of the visitor's pass; signed in: `user:<id>`. The same value reading_reservations stores. */
+  clientKey: string;
+  networkKey: string | null;
+}
+
+export interface DocumentJob {
+  id: string;
+  orgId: string;
+  batchId: string;
+  status: JobStatus;
+  failureCategory: ExtractionFailureCategory | "job_step_exhausted" | null;
+  /** The document's D-115 claim id: only this job may save a reading on that claim. */
+  batchClaimId: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  quotaContext: JobQuotaContext;
+  policyVersion: number;
+}
+
+export interface StepAttempt {
+  attempt: number;
+  claimId: string;
+  startedAt: string;
+  endedAt: string | null;
+  /** succeeded / failed / retry / lease_expired (the worker stopped renewing; another took over) / exhausted. */
+  outcome: "succeeded" | "failed" | "retry" | "lease_expired" | "exhausted" | null;
+  detail: string | null;
+}
+
+export interface JobStep {
+  id: string;
+  jobId: string;
+  orgId: string;
+  step: JobStepName;
+  /** Position in the job: 1, 2, … */
+  seq: number;
+  status: StepStatus;
+  attempt: number;
+  maxAttempts: number;
+  claimId: string | null;
+  leaseUntil: string | null;
+  nextRunAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  input: Record<string, unknown>;
+  output: unknown;
+  outputSchema: string | null;
+  errorCategory: string | null;
+  errorMessage: string | null;
+  history: StepAttempt[];
+}
+
+/** What a worker gets when it claims a step. */
+export interface ClaimedStep {
+  job: DocumentJob;
+  step: JobStep;
+  claimId: string;
+}
+
+/** A step's end, written only while the worker still holds its claim. */
+export type StepCompletion =
+  | { status: "succeeded"; output: unknown; outputSchema: string; next?: JobStep; job?: { status: JobStatus; failureCategory?: DocumentJob["failureCategory"] } }
+  | { status: "retry"; nextRunAt: string; errorCategory: string; errorMessage: string }
+  | { status: "failed"; errorCategory: string; errorMessage: string; job: { status: JobStatus; failureCategory?: DocumentJob["failureCategory"] } };
+
+export function newStep(jobId: string, orgId: string, step: JobStepName, seq: number, id: string, now: Date, input: Record<string, unknown> = {}): JobStep {
+  return {
+    id,
+    jobId,
+    orgId,
+    step,
+    seq,
+    status: "pending",
+    attempt: 0,
+    maxAttempts: STEP_MAX_ATTEMPTS[step],
+    claimId: null,
+    leaseUntil: null,
+    nextRunAt: now.toISOString(),
+    startedAt: null,
+    finishedAt: null,
+    input,
+    output: null,
+    outputSchema: null,
+    errorCategory: null,
+    errorMessage: null,
+    history: [],
+  };
+}
+
+/** A step a worker may take: due and pending, or running with a lease that has run out (its worker stopped). */
+export function isClaimable(step: Pick<JobStep, "status" | "nextRunAt" | "leaseUntil">, now: Date): boolean {
+  if (step.status === "pending") return Date.parse(step.nextRunAt) <= now.getTime();
+  return step.status === "running" && step.leaseUntil !== null && Date.parse(step.leaseUntil) < now.getTime();
+}
+
+/** The claim itself, as both repositories apply it: a new claim id, a fresh lease, the next attempt number. */
+export function claimed(step: JobStep, claimId: string, now: Date, leaseMs: number): JobStep {
+  const at = now.toISOString();
+  const history = step.history.map((h) => (h.endedAt === null ? { ...h, endedAt: at, outcome: "lease_expired" as const } : h));
+  return {
+    ...step,
+    status: "running",
+    attempt: step.attempt + 1,
+    claimId,
+    leaseUntil: new Date(now.getTime() + leaseMs).toISOString(),
+    startedAt: step.startedAt ?? at,
+    history: [...history, { attempt: step.attempt + 1, claimId, startedAt: at, endedAt: null, outcome: null, detail: null }],
+  };
+}
+
+/** Applies a completion to the step (the repository checks the claim first). */
+export function completed(step: JobStep, c: StepCompletion, now: Date): JobStep {
+  const at = now.toISOString();
+  const close = (outcome: StepAttempt["outcome"], detail: string | null) => step.history.map((h) => (h.claimId === step.claimId && h.endedAt === null ? { ...h, endedAt: at, outcome, detail } : h));
+  if (c.status === "succeeded") return { ...step, status: "succeeded", claimId: null, leaseUntil: null, finishedAt: at, output: c.output, outputSchema: c.outputSchema, errorCategory: null, errorMessage: null, history: close("succeeded", null) };
+  if (c.status === "retry") return { ...step, status: "pending", claimId: null, leaseUntil: null, nextRunAt: c.nextRunAt, errorCategory: c.errorCategory, errorMessage: c.errorMessage.slice(0, 500), history: close("retry", c.errorCategory) };
+  return { ...step, status: "failed", claimId: null, leaseUntil: null, finishedAt: at, errorCategory: c.errorCategory, errorMessage: c.errorMessage.slice(0, 500), history: close("failed", c.errorCategory) };
+}
+
+/** Summary for the page and the API: no claim ids, no quota context. */
+export interface JobSummary {
+  id: string;
+  status: JobStatus;
+  failureCategory: DocumentJob["failureCategory"];
+  createdAt: string;
+  updatedAt: string;
+  steps: { step: JobStepName; status: StepStatus; attempt: number; maxAttempts: number; errorCategory: string | null; startedAt: string | null; finishedAt: string | null }[];
+}
+
+export function jobSummary(job: DocumentJob, steps: JobStep[]): JobSummary {
+  return {
+    id: job.id,
+    status: job.status,
+    failureCategory: job.failureCategory,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    steps: [...steps].sort((a, b) => a.seq - b.seq).map((s) => ({ step: s.step, status: s.status, attempt: s.attempt, maxAttempts: s.maxAttempts, errorCategory: s.errorCategory, startedAt: s.startedAt, finishedAt: s.finishedAt })),
+  };
+}

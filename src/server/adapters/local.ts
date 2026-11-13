@@ -3,6 +3,7 @@ import path from "node:path";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
+import { ACTIVE_JOB_STATUSES, claimed, completed, isClaimable, type DocumentJob, type JobStep, type StepCompletion } from "@/domain/jobs";
 import type { AuditEvent, Batch, OrderDraft } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras, DocumentStorage } from "../ports";
 import { decideDemoPass, decideProviderCall, decideReservation, usageDays, type DemoPassRequest, type ProviderUsage, type ReadingAttempt, type ReservationOutcome, type ReservationRequest, type VoiceKind, type VoiceReservationRequest } from "@/domain/reading-quota";
@@ -55,6 +56,9 @@ interface DbShape {
   /** Added in v1.5; files written earlier simply lack it and read as empty. */
   clarifications: Record<string, Clarification>;
   agentTasks: Record<string, AgentTask & { requestId?: string | null }>;
+  /** D-117; files written earlier lack them and read as empty. */
+  documentJobs?: Record<string, DocumentJob>;
+  documentJobSteps?: Record<string, JobStep>;
 }
 
 const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditEvents: [], proposals: {}, transcriptions: {}, clarifications: {}, agentTasks: {} });
@@ -489,5 +493,115 @@ export class JsonFileRepository implements BatchRepository {
       await this.write(db);
       return { ok: true as const };
     });
+  }
+  // -------------------------------------------------------------------------
+  // Document jobs (D-117). One process at a time (exclusive), like the rest of this store: enough for development and
+  // tests; the PostgreSQL adapter gives the same guarantees across servers.
+
+  createJob(job: DocumentJob, first: JobStep, supersede?: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const jobs = (db.documentJobs ??= {});
+      const steps = (db.documentJobSteps ??= {});
+      const active = Object.values(jobs).find((j) => j.batchId === job.batchId && ACTIVE_JOB_STATUSES.has(j.status));
+      if (active && active.id !== supersede) return { ok: false as const, reason: "active" as const, activeJobId: active.id };
+      if (jobs[job.id] || steps[first.id]) throw new Error("Document job id already exists");
+      if (active) endLocalJob(db, active.id, "superseded", job.createdAt, null);
+      jobs[job.id] = job;
+      steps[first.id] = first;
+      await this.write(db);
+      return { ok: true as const };
+    });
+  }
+
+  getJob(id: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const job = db.documentJobs?.[id];
+      return job ? { job, steps: stepsOf(db, id) } : null;
+    });
+  }
+
+  listJobs(orgId: string, batchId: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      return Object.values(db.documentJobs ?? {})
+        .filter((j) => j.orgId === orgId && j.batchId === batchId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map((job) => ({ job, steps: stepsOf(db, job.id) }));
+    });
+  }
+
+  claimStep(filter: { jobId?: string; batchId?: string }, claimId: string, now: Date, leaseMs: number) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const jobs = db.documentJobs ?? {};
+      const due = Object.values(db.documentJobSteps ?? {})
+        .filter((s) => {
+          const job = jobs[s.jobId];
+          return job && ACTIVE_JOB_STATUSES.has(job.status) && (!filter.jobId || job.id === filter.jobId) && (!filter.batchId || job.batchId === filter.batchId) && isClaimable(s, now);
+        })
+        .sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt) || a.seq - b.seq)[0];
+      if (!due) return null;
+      const step = claimed(due, claimId, now, leaseMs);
+      db.documentJobSteps![step.id] = step;
+      const job = { ...jobs[step.jobId], status: "running" as const, updatedAt: now.toISOString() };
+      db.documentJobs![job.id] = job;
+      await this.write(db);
+      return { job, step, claimId };
+    });
+  }
+
+  renewStepLease(stepId: string, claimId: string, until: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const step = db.documentJobSteps?.[stepId];
+      if (!step || step.status !== "running" || step.claimId !== claimId) return false;
+      db.documentJobSteps![stepId] = { ...step, leaseUntil: until };
+      await this.write(db);
+      return true;
+    });
+  }
+
+  completeStep(stepId: string, claimId: string, completion: StepCompletion, now: Date) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const step = db.documentJobSteps?.[stepId];
+      const job = step && db.documentJobs?.[step.jobId];
+      if (!step || !job || step.status !== "running" || step.claimId !== claimId || !ACTIVE_JOB_STATUSES.has(job.status)) return false;
+      if (completion.status === "succeeded" && completion.next && db.documentJobSteps![completion.next.id]) throw new Error("Document job step id already exists");
+      db.documentJobSteps![stepId] = completed(step, completion, now);
+      const at = now.toISOString();
+      if (completion.status === "succeeded" && completion.next) db.documentJobSteps![completion.next.id] = completion.next;
+      if (completion.status !== "retry" && completion.job) {
+        db.documentJobs![job.id] = { ...job, status: completion.job.status, failureCategory: completion.job.failureCategory ?? job.failureCategory, updatedAt: at };
+      } else db.documentJobs![job.id] = { ...job, updatedAt: at };
+      await this.write(db);
+      return true;
+    });
+  }
+
+  endJob(jobId: string, to: "cancelled" | "superseded" | "failed", now: Date, failureCategory: DocumentJob["failureCategory"] = null) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const job = db.documentJobs?.[jobId];
+      if (!job || !ACTIVE_JOB_STATUSES.has(job.status)) return false;
+      endLocalJob(db, jobId, to, now.toISOString(), failureCategory);
+      await this.write(db);
+      return true;
+    });
+  }
+}
+
+function stepsOf(db: DbShape, jobId: string): JobStep[] {
+  return Object.values(db.documentJobSteps ?? {}).filter((s) => s.jobId === jobId).sort((a, b) => a.seq - b.seq);
+}
+
+/** Ends a job and cancels its unfinished steps, so their workers' claims no longer hold. */
+function endLocalJob(db: DbShape, jobId: string, to: DocumentJob["status"], at: string, failureCategory: DocumentJob["failureCategory"]) {
+  const job = db.documentJobs![jobId];
+  db.documentJobs![jobId] = { ...job, status: to, failureCategory: failureCategory ?? job.failureCategory, updatedAt: at };
+  for (const s of stepsOf(db, jobId)) {
+    if (s.status === "pending" || s.status === "running") db.documentJobSteps![s.id] = { ...s, status: "cancelled", claimId: null, leaseUntil: null, finishedAt: at };
   }
 }

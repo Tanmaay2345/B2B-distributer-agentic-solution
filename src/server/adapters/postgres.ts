@@ -3,6 +3,7 @@ import { SYNTHETIC_ORG_PREFIX } from "../synthetic-session";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
+import { claimed, completed, type DocumentJob, type JobStep, type StepCompletion } from "@/domain/jobs";
 import type { AuditEvent, Batch, EditLogEntry, OrderDraft, OrderLine } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras } from "../ports";
 import { decideDemoPass, decideProviderCall, decideReservation, usageDays, type DemoPassDecision, type DemoPassRequest, type ProviderUsage, type ReadingAttempt, type ReservationDecision, type ReservationOutcome, type ReservationRequest, type UsageDay, type VoiceKind, type VoiceReservationRequest } from "@/domain/reading-quota";
@@ -773,6 +774,145 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
       return { proposals: p.length, transcriptions: t.length, clarifications: c.length };
     });
   }
+
+  // -------------------------------------------------------------------------
+  // Document jobs (D-117). A claim locks the step row (FOR UPDATE SKIP LOCKED), so two servers ticking at the same moment
+  // never take the same step; every later write of the step names the claim id and is refused once another worker holds it.
+
+  async createJob(job: DocumentJob, first: JobStep, supersede?: string) {
+    try {
+      return await this.sql.begin(async (tx) => {
+        const [active] = await tx`select id from document_jobs where batch_id = ${job.batchId}::uuid and status in ('queued', 'running') for update`;
+        if (active && String(active.id) !== supersede) return { ok: false as const, reason: "active" as const, activeJobId: String(active.id) };
+        if (active) await this.endJobTx(tx, String(active.id), "superseded", job.createdAt, null);
+        await tx`
+          insert into document_jobs (id, org_id, batch_id, status, failure_category, batch_claim_id, created_by, created_at, updated_at, quota_context, policy_version)
+          values (${job.id}::uuid, ${job.orgId}::uuid, ${job.batchId}::uuid, ${job.status}, ${job.failureCategory}, ${job.batchClaimId}, ${job.createdBy},
+                  ${job.createdAt}, ${job.updatedAt}, ${this.json(tx, job.quotaContext)}, ${job.policyVersion})`;
+        await this.insertStep(tx, first);
+        return { ok: true as const };
+      });
+    } catch (e) {
+      // A racing request created the active job first (unique per document).
+      if (isUniqueViolation(e)) {
+        const [active] = await this.sql`select id from document_jobs where batch_id = ${job.batchId}::uuid and status in ('queued', 'running')`;
+        if (active) return { ok: false as const, reason: "active" as const, activeJobId: String(active.id) };
+      }
+      throw e;
+    }
+  }
+
+  async getJob(id: string) {
+    const [row] = await this.sql`select * from document_jobs where id = ${id}::uuid`.catch(invalidIdAsEmpty);
+    if (!row) return null;
+    return { job: toJob(row), steps: (await this.sql`select * from document_job_steps where job_id = ${id}::uuid order by seq`).map(toStep) };
+  }
+
+  async listJobs(orgId: string, batchId: string) {
+    const jobs = await this.sql`select * from document_jobs where org_id = ${orgId}::uuid and batch_id = ${batchId}::uuid order by created_at desc`.catch(invalidIdAsEmpty);
+    if (!jobs.length) return [];
+    const steps = (await this.sql`select * from document_job_steps where job_id = any(${jobs.map((j) => String(j.id))}::uuid[]) order by seq`).map(toStep);
+    return jobs.map((r) => {
+      const job = toJob(r);
+      return { job, steps: steps.filter((st) => st.jobId === job.id) };
+    });
+  }
+
+  async claimStep(filter: { jobId?: string; batchId?: string }, claimId: string, now: Date, leaseMs: number) {
+    const at = now.toISOString();
+    try {
+      return await this.sql.begin(async (tx) => {
+        // Candidates without locks first; then, per candidate, the job row and the step row in that order (the order every
+        // writer of both uses: ending a job, superseding it, finishing a step), each skipped if another server holds it.
+        const candidates = await tx`
+          select s.id, s.job_id from document_job_steps s join document_jobs j on j.id = s.job_id
+          where j.status in ('queued', 'running')
+            ${filter.jobId ? tx`and j.id = ${filter.jobId}::uuid` : tx``}
+            ${filter.batchId ? tx`and j.batch_id = ${filter.batchId}::uuid` : tx``}
+            and ((s.status = 'pending' and s.next_run_at <= ${at}::timestamptz) or (s.status = 'running' and s.lease_until < ${at}::timestamptz))
+          order by s.next_run_at, s.seq
+          limit 5`;
+        for (const c of candidates) {
+          const [jobLocked] = await tx`select id from document_jobs where id = ${c.job_id}::uuid and status in ('queued', 'running') for update skip locked`;
+          if (!jobLocked) continue;
+          const [row] = await tx`
+            select * from document_job_steps
+            where id = ${c.id}::uuid
+              and ((status = 'pending' and next_run_at <= ${at}::timestamptz) or (status = 'running' and lease_until < ${at}::timestamptz))
+            for update skip locked`;
+          if (!row) continue;
+          const step = claimed(toStep(row), claimId, now, leaseMs);
+          await tx`
+            update document_job_steps set status = 'running', attempt = ${step.attempt}, claim_id = ${claimId}::uuid, lease_until = ${step.leaseUntil},
+              started_at = ${step.startedAt}, history = ${this.json(tx, step.history)}
+            where id = ${step.id}::uuid`;
+          const [jobRow] = await tx`update document_jobs set status = 'running', updated_at = ${at} where id = ${step.jobId}::uuid returning *`;
+          return { job: toJob(jobRow), step, claimId };
+        }
+        return null;
+      });
+    } catch (e) {
+      if ((e as { code?: string })?.code === "22P02") return null;
+      throw e;
+    }
+  }
+
+  async renewStepLease(stepId: string, claimId: string, until: string) {
+    const rows = await this.sql`
+      update document_job_steps set lease_until = ${until}
+      where id = ${stepId}::uuid and status = 'running' and claim_id = ${claimId}::uuid
+      returning id`;
+    return rows.length > 0;
+  }
+
+  async completeStep(stepId: string, claimId: string, completion: StepCompletion, now: Date) {
+    const at = now.toISOString();
+    return this.sql.begin(async (tx) => {
+      // The job row first, then the step row: the same order as claiming and ending a job (no deadlock between them).
+      const [jobLocked] = await tx`
+        select j.id from document_jobs j join document_job_steps s on s.job_id = j.id
+        where s.id = ${stepId}::uuid and j.status in ('queued', 'running')
+        for update of j`;
+      if (!jobLocked) return false;
+      const [row] = await tx`select * from document_job_steps where id = ${stepId}::uuid and status = 'running' and claim_id = ${claimId}::uuid for update`;
+      if (!row) return false;
+      const step = completed(toStep(row), completion, now);
+      await tx`
+        update document_job_steps set status = ${step.status}, claim_id = null, lease_until = null, next_run_at = ${step.nextRunAt},
+          finished_at = ${step.finishedAt}, output = ${this.json(tx, step.output)}, output_schema = ${step.outputSchema},
+          error_category = ${step.errorCategory}, error_message = ${step.errorMessage}, history = ${this.json(tx, step.history)}
+        where id = ${stepId}::uuid`;
+      if (completion.status === "succeeded" && completion.next) await this.insertStep(tx, completion.next);
+      if (completion.status !== "retry" && completion.job) {
+        await tx`update document_jobs set status = ${completion.job.status}, failure_category = coalesce(${completion.job.failureCategory ?? null}, failure_category), updated_at = ${at} where id = ${step.jobId}::uuid`;
+      } else await tx`update document_jobs set updated_at = ${at} where id = ${step.jobId}::uuid`;
+      return true;
+    });
+  }
+
+  async endJob(jobId: string, to: "cancelled" | "superseded" | "failed", now: Date, failureCategory: DocumentJob["failureCategory"] = null) {
+    return this.sql.begin(async (tx) => {
+      const [active] = await tx`select id from document_jobs where id = ${jobId}::uuid and status in ('queued', 'running') for update`.catch(invalidIdAsEmpty);
+      if (!active) return false;
+      await this.endJobTx(tx, jobId, to, now.toISOString(), failureCategory);
+      return true;
+    });
+  }
+
+  /** Ends a job and cancels its unfinished steps, so their workers' claims no longer hold. */
+  private async endJobTx(tx: Tx, jobId: string, to: string, at: string, failureCategory: DocumentJob["failureCategory"]) {
+    await tx`update document_jobs set status = ${to}, failure_category = coalesce(${failureCategory}, failure_category), updated_at = ${at} where id = ${jobId}::uuid`;
+    await tx`update document_job_steps set status = 'cancelled', claim_id = null, lease_until = null, finished_at = ${at} where job_id = ${jobId}::uuid and status in ('pending', 'running')`;
+  }
+
+  private async insertStep(tx: Tx, st: JobStep) {
+    await tx`
+      insert into document_job_steps (id, job_id, org_id, step, seq, status, attempt, max_attempts, claim_id, lease_until, next_run_at, started_at, finished_at,
+                                      input, output, output_schema, error_category, error_message, history)
+      values (${st.id}::uuid, ${st.jobId}::uuid, ${st.orgId}::uuid, ${st.step}, ${st.seq}, ${st.status}, ${st.attempt}, ${st.maxAttempts}, ${st.claimId}, ${st.leaseUntil},
+              ${st.nextRunAt}, ${st.startedAt}, ${st.finishedAt}, ${this.json(tx, st.input)}, ${this.json(tx, st.output)}, ${st.outputSchema}, ${st.errorCategory},
+              ${st.errorMessage}, ${this.json(tx, st.history)})`;
+  }
 }
 
 /** An agent event about the task as a whole (not one document): stored with no batch. */
@@ -786,4 +926,44 @@ function isUniqueViolation(e: unknown): boolean {
 function invalidIdAsEmpty(e: unknown): Row[] {
   if ((e as { code?: string })?.code === "22P02") return [];
   throw e;
+}
+
+function toJob(r: Row): DocumentJob {
+  return {
+    id: String(r.id),
+    orgId: String(r.org_id),
+    batchId: String(r.batch_id),
+    status: r.status as DocumentJob["status"],
+    failureCategory: (r.failure_category as DocumentJob["failureCategory"]) ?? null,
+    batchClaimId: String(r.batch_claim_id),
+    createdBy: String(r.created_by),
+    createdAt: iso(r.created_at),
+    updatedAt: iso(r.updated_at),
+    quotaContext: r.quota_context as DocumentJob["quotaContext"],
+    policyVersion: Number(r.policy_version),
+  };
+}
+
+function toStep(r: Row): JobStep {
+  return {
+    id: String(r.id),
+    jobId: String(r.job_id),
+    orgId: String(r.org_id),
+    step: r.step as JobStep["step"],
+    seq: Number(r.seq),
+    status: r.status as JobStep["status"],
+    attempt: Number(r.attempt),
+    maxAttempts: Number(r.max_attempts),
+    claimId: r.claim_id == null ? null : String(r.claim_id),
+    leaseUntil: isoOrNull(r.lease_until),
+    nextRunAt: iso(r.next_run_at),
+    startedAt: isoOrNull(r.started_at),
+    finishedAt: isoOrNull(r.finished_at),
+    input: (r.input as Record<string, unknown>) ?? {},
+    output: r.output ?? null,
+    outputSchema: (r.output_schema as string | null) ?? null,
+    errorCategory: (r.error_category as string | null) ?? null,
+    errorMessage: (r.error_message as string | null) ?? null,
+    history: (r.history as JobStep["history"]) ?? [],
+  };
 }
