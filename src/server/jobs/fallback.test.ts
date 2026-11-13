@@ -65,6 +65,8 @@ async function read(s: ReturnType<typeof setup>["s"]) {
   return b.id;
 }
 const understood = async (s: ReturnType<typeof setup>["s"], id: string) => ((await s.audit(id)) as { action: string }[]).filter((e) => e.action === "document_understood").length;
+/** The section agents of a one-section slip (D-123). */
+const AGENTS = ["identify_retailer:s0=succeeded", "recognise_products:s0=succeeded"];
 const stepsOf = async (s: ReturnType<typeof setup>["s"], id: string) => (await s.jobs(id))[0].steps.map((x) => `${x.step}${x.stepKey ? `:${x.stepKey}` : ""}=${x.status}`);
 
 describe("no fallback configured: unchanged (D-121)", () => {
@@ -110,14 +112,14 @@ describe("a temporary Gemini failure: one delayed Gemini retry first (D-121)", (
     const { s, calls } = setup([fail("provider_overloaded_timeout"), fail("provider_timeout")], [slip("ocr")]);
     const id = await read(s);
     advance(FALLBACK_DELAY_MS);
-    expect(await s.recoverJobs(id)).toBe(3); // delayed read, fallback read, save
+    expect(await s.recoverJobs(id)).toBe(6); // delayed read, fallback read, the section's two agents, consolidation, save
     const view = await s.view(id);
     expect(view.batch.status).toBe("in_review");
     expect(view.batch.review!.documentNotes).toEqual(["ocr"]);
     expect(view.batch.extraction).toMatchObject({ provider: "test-ocr", fallbackFrom: { provider: "test-gemini", model: "g-1", category: "provider_timeout" } });
     const [job] = await s.jobs(id);
     expect(job.path).toBe("fallback");
-    expect(await stepsOf(s, id)).toEqual(["read_document=succeeded", "read_document:delayed=succeeded", "fallback_read=succeeded", "save_reading=succeeded"]);
+    expect(await stepsOf(s, id)).toEqual(["read_document=succeeded", "read_document:delayed=succeeded", "fallback_read=succeeded", ...AGENTS, "consolidate=succeeded", "save_reading=succeeded"]);
     expect(calls).toEqual({ gemini: 2, fallback: 1 });
     expect(await understood(s, id)).toBe(1);
     expect(await s.recoverJobs(id)).toBe(0); // nothing left: no second save, no second read
@@ -135,7 +137,7 @@ describe("a long wait is not a stuck reading (D-121)", () => {
     const id = await read(s);
     advance(FALLBACK_DELAY_MS);
     expect((await s.view(id)).canRetryExtraction).toBe(false); // 6 min since the start, 4 since the reading last moved on
-    expect(await s.recoverJobs(id)).toBe(3);
+    expect(await s.recoverJobs(id)).toBe(6);
     expect((await s.view(id)).batch.status).toBe("in_review");
   });
 });
@@ -145,7 +147,7 @@ describe("other Gemini failures (D-121)", () => {
     const { s, calls } = setup([fail("quota_exhausted")], [slip("ocr")]);
     const id = await read(s);
     expect((await s.view(id)).batch.status).toBe("in_review");
-    expect(await stepsOf(s, id)).toEqual(["read_document=succeeded", "fallback_read=succeeded", "save_reading=succeeded"]);
+    expect(await stepsOf(s, id)).toEqual(["read_document=succeeded", "fallback_read=succeeded", ...AGENTS, "consolidate=succeeded", "save_reading=succeeded"]);
     expect(calls).toEqual({ gemini: 1, fallback: 1 });
     expect((await s.view(id)).batch.extraction!.fallbackFrom).toMatchObject({ category: "quota_exhausted" });
   });

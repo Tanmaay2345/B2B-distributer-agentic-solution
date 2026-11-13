@@ -21,6 +21,7 @@ import {
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
 import { estimateCost } from "@/domain/provider-prices";
+import { consolidate, identifyRetailer, recogniseProducts, type ConsolidationSummary, type ProductFindings, type RetailerFinding } from "@/domain/section-agents";
 import { clearedPlan, planLiveDrafts, type LiveDraft, type LivePlan } from "@/domain/live-drafts";
 import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import { JobRunner, type JobRunnerTimings } from "./jobs/runner";
@@ -184,6 +185,8 @@ export const READING_LEASE_MS = 5 * 60 * 1000;
 export const READING_SAVE_ATTEMPTS = 3;
 /** D-121: wait before the one delayed Gemini retry that precedes a fallback for a temporary failure. */
 export const FALLBACK_DELAY_MS = 4 * 60 * 1000;
+/** D-123: more retailer sections than this on one slip: saved as read, without the section agents. */
+export const MAX_SECTION_AGENTS = 20;
 export const READING_SAVE_BACKOFF_MS = [1000, 3000] as const;
 
 class RateLimiter {
@@ -1035,6 +1038,8 @@ export class BatchService {
       return this.afterRead(job, step, read);
     }
 
+    if (step.step === "identify_retailer" || step.step === "recognise_products" || step.step === "consolidate") return this.runSectionStep(job, step, batch);
+
     // save_reading: the stored result of the read step it was created after, placed and saved (never read again).
     const fromStep = step.input.fromStepId as string | undefined;
     const read = (await this.deps.repo.getJob(job.id))?.steps.find((s) => (fromStep ? s.id === fromStep : s.step === "read_document") && s.status === "succeeded")?.output as ReadOutcome | undefined;
@@ -1053,6 +1058,8 @@ export class BatchService {
   private async afterRead(job: DocumentJob, step: JobStep, read: ReadOutcome): Promise<StepCompletion> {
     const at = this.now();
     const save = (): StepCompletion => ({ status: "succeeded", output: read, outputSchema: "read-outcome@1", next: newStep(job.id, job.orgId, "save_reading", step.seq + 1, this.newId(), at, { fromStepId: step.id }) });
+    // D-123: a fallback reading goes through the section agents and consolidation before its one save.
+    if (step.step === "fallback_read" && read.result) return this.fanOutSections(job, step, read);
     const category = read.failure?.category;
     if (read.result || !category || !this.deps.fallbackDocumentReader || step.step === "fallback_read" || !FAILURE_POLICY[category].fallbackEligible) return save();
     // Moving on to another read: this one's reservation is given back now (still counted if it reached the provider).
@@ -1070,6 +1077,60 @@ export class BatchService {
       next: newStep(job.id, job.orgId, "fallback_read", step.seq + 1, this.newId(), at, { fallbackFrom }),
       job: { path: "fallback" },
     };
+  }
+
+  /**
+   * D-123: one Retailer Identification and one Product Recognition step per retailer section (and one for the lines read
+   * without a retailer), all claimable at once, then one consolidation step that waits for every one of them, then the
+   * save. A slip with more sections than MAX_SECTION_AGENTS is saved as read (the agents only add checks).
+   */
+  private fanOutSections(job: DocumentJob, step: JobStep, read: ReadOutcome): StepCompletion {
+    const at = this.now();
+    const output = read.result!.output;
+    const seq = step.seq + 1;
+    const agents: JobStep[] = [];
+    if (output.retailer_groups.length <= MAX_SECTION_AGENTS) {
+      output.retailer_groups.forEach((_, i) => {
+        agents.push(newStep(job.id, job.orgId, "identify_retailer", seq, this.newId(), at, { fromStepId: step.id, section: i }, { stepKey: `s${i}` }));
+        agents.push(newStep(job.id, job.orgId, "recognise_products", seq, this.newId(), at, { fromStepId: step.id, section: i }, { stepKey: `s${i}` }));
+      });
+      if (output.unassigned_rows.length) agents.push(newStep(job.id, job.orgId, "recognise_products", seq, this.newId(), at, { fromStepId: step.id, section: "unassigned" }, { stepKey: "unassigned" }));
+    }
+    const consolidation = newStep(job.id, job.orgId, "consolidate", seq + 1, this.newId(), at, { fromStepId: step.id }, { dependsOn: agents.map((a) => a.id) });
+    return { status: "succeeded", output: read, outputSchema: "read-outcome@1", next: [...agents, consolidation] };
+  }
+
+  /**
+   * D-123: a section agent or the consolidation. The agents only read the organisation's records; a failure that keeps
+   * happening (e.g. the database) leaves that agent's finding out on its last attempt instead of failing the reading,
+   * since the agents add checks and the reading is complete without them.
+   */
+  private async runSectionStep(job: DocumentJob, step: JobStep, batch: Batch): Promise<StepCompletion> {
+    const steps = (await this.deps.repo.getJob(job.id))?.steps ?? [];
+    const read = steps.find((s) => s.id === step.input.fromStepId && s.status === "succeeded")?.output as ReadOutcome | undefined;
+    if (!read?.result) return { status: "failed", errorCategory: "job_input_missing", errorMessage: "The reading's result is missing.", job: { status: "failed", failureCategory: "unknown" } };
+    const output = read.result.output;
+
+    if (step.step === "consolidate") {
+      const found = steps.filter((s) => step.dependsOn.includes(s.id));
+      const retailers = found.filter((s) => s.step === "identify_retailer").map((s) => (s.output as { finding: RetailerFinding | null } | null)?.finding ?? null);
+      const products = found.filter((s) => s.step === "recognise_products").map((s) => (s.output as { finding: ProductFindings | null } | null)?.finding ?? null);
+      const combined = consolidate(read.result, retailers, products);
+      const outcome: ReadOutcome = { ...read, result: combined.result, consolidation: { ...combined.summary, agents: found.length } };
+      return { status: "succeeded", output: outcome, outputSchema: "read-outcome@1", next: newStep(job.id, job.orgId, "save_reading", step.seq + 1, this.newId(), this.now(), { fromStepId: step.id }) };
+    }
+
+    try {
+      const context = await this.integrationContextFor(batch);
+      const products = this.deps.liveDrafts ? (await this.deps.repo.getCatalogue(job.orgId)).products.map((p) => p.name) : undefined;
+      const section = step.input.section as number | "unassigned";
+      const finding = step.step === "identify_retailer" ? identifyRetailer(output, section as number, context) : recogniseProducts(output, section, { ...context, products });
+      return { status: "succeeded", output: { finding }, outputSchema: step.step === "identify_retailer" ? "retailer-finding@1" : "product-findings@1" };
+    } catch (error) {
+      if (step.attempt < step.maxAttempts) throw error; // tried again later by the runner
+      console.error("section agent left out", step.step, error instanceof Error ? error.name : "unknown");
+      return { status: "succeeded", output: { finding: null, error: "not_completed" }, outputSchema: "agent-skipped@1" };
+    }
   }
 
   /**
@@ -1246,6 +1307,7 @@ export class BatchService {
       provider: answeredBy.provider,
       model: answeredBy.model,
       ...(read.result?.source.fallbackFrom ? { fallbackFrom: read.result.source.fallbackFrom } : {}),
+      ...(read.consolidation ? { consolidation: read.consolidation } : {}),
       servedModel,
       attempts,
       durationSeconds: read.durationSeconds ?? null,
@@ -3022,6 +3084,8 @@ export interface ReadOutcome {
   attempts: ProviderAttemptRecord[];
   providerCalled: boolean;
   reservationId: string | null;
+  /** D-123: what consolidation changed (fallback path only). */
+  consolidation?: ConsolidationSummary & { agents: number };
   /** D-122: the reader that made this read, when it was not the primary (the fallback path's reader). */
   reader?: { provider: string; model: string | null };
   /**
