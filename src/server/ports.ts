@@ -2,6 +2,7 @@ import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import { toExtractionResult, type ExtractionResult, type ReaderKind } from "@/domain/extraction-result";
 import type { ExtractionOutput, ExtractionRecord } from "@/domain/extraction";
 import type { ClaimedStep, DocumentJob, JobStatus, JobStep, RunnerTick, StepCompletion } from "@/domain/jobs";
+import type { Catalogue, CatalogueRecord, LiveDraft, LivePlan } from "@/domain/live-drafts";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import type { AgentTask } from "@/domain/agent";
 import type { DemoPassDecision, DemoPassRequest, ProviderLimits, ReservationDecision, ReservationOutcome, ReservationRequest, UsageDay, VoiceKind, VoiceReservationRequest } from "@/domain/reading-quota";
@@ -29,6 +30,11 @@ export interface BatchWriteExtras {
    * status — so a proposal rejected in the meantime can never be applied (P-015).
    */
   proposalExpectedStatus?: Proposal["status"];
+  /**
+   * D-120: the document's drafts saved at validation, with the retailer and product records they use, written in the same
+   * transaction as the document. Replaces this document's drafts that are not approved; never touches an approved one.
+   */
+  liveDrafts?: LivePlan;
 }
 
 /**
@@ -128,6 +134,12 @@ export interface BatchRepository {
   renewStepLease(stepId: string, claimId: string, until: string): Promise<boolean>;
   /** Ends the worker's attempt (and possibly the job, or adds the next step) atomically, only while it holds the claim. */
   completeStep(stepId: string, claimId: string, completion: StepCompletion, now: Date): Promise<boolean>;
+  /** D-120: the organisation's retailer and product records and the aliases a person confirmed. */
+  getCatalogue(orgId: string): Promise<Catalogue>;
+  /** D-120: drafts saved at validation (every state), newest first, only within `orgId`; optionally one document's. */
+  listLiveDrafts(orgId: string, filter?: { batchId?: string }): Promise<LiveDraft[]>;
+  /** D-120: the organisation's retailer records, newest activity first. */
+  listRetailerRecords(orgId: string): Promise<(CatalogueRecord & { createdAt: string; updatedAt: string })[]>;
   /** Records one scheduler run (D-118). */
   recordRunnerTick(tick: RunnerTick): Promise<void>;
   /** Deletes the record of scheduler runs that started before `before`; returns how many. */

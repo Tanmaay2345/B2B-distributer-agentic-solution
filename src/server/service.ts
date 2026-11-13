@@ -15,10 +15,12 @@ import {
   reviewSummary,
   startExtraction,
   startManualReview,
+  countCorrections,
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
 import { estimateCost } from "@/domain/provider-prices";
+import { clearedPlan, planLiveDrafts, type LiveDraft, type LivePlan } from "@/domain/live-drafts";
 import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import { JobRunner, type JobRunnerTimings } from "./jobs/runner";
 import { JobDispatcher, type DispatchLimits } from "./jobs/dispatcher";
@@ -430,6 +432,11 @@ export interface ServiceDeps {
    */
   fallbackExtractor?: Extractor;
   /**
+   * D-120: save each document's retailer-wise drafts, with retailer and product records, whenever its review is saved
+   * (`LIVE_DRAFTS=on`). Off by default: drafts are created only by approval, exactly as before. Needs the D-120 migration.
+   */
+  liveDrafts?: boolean;
+  /**
    * Which deployment this is, for document jobs (D-118): production, preview or development. Jobs are created with it and
    * runners claim only jobs with it, because Preview and Production share one database (D-070).
    */
@@ -693,6 +700,8 @@ export class BatchService {
       order: (orderId: string) => this.order(actor, orderId),
       orders: () => this.orders(actor),
       retailers: () => this.retailers(actor),
+      /** D-120: saved drafts (every state) and retailer records; null with LIVE_DRAFTS off. */
+      persisted: () => this.persisted(actor),
       previewAction: (batchId: string, action: unknown, via: "manual" | "voice" | "text_command" = "manual", requestId?: string) =>
         this.previewAction(actor, batchId, action, via, { requestId }),
       confirmProposal: async (batchId: string, proposalId: string, opts: { confirmedValue?: string; lastLanguage?: ReplyLanguage } = {}) => {
@@ -1604,7 +1613,8 @@ export class BatchService {
     const decided: Proposal = { ...proposal, preview: withSavedRowIds(proposal, batch, next), status: "applied", appliedRevision: next.revision, decidedAt: this.now().toISOString(), decidedBy: actor.userId };
     const events = this.eventsFromEdits(batch, next, { userId: actor.userId, via: proposal.via }, { proposalId, requestId: proposal.requestId, requestFingerprint: proposal.requestFingerprint });
     // Atomic: refused if the proposal was rejected/expired meanwhile, or the batch changed (P-015).
-    const saved = await this.deps.repo.saveBatch(next, batch, { events, proposal: decided, proposalExpectedStatus: "pending" });
+    const live = await this.liveDraftExtras(batch, next, { userId: actor.userId, via: proposal.via });
+    const saved = await this.deps.repo.saveBatch(next, batch, { events: [...events, ...live.events], proposal: decided, proposalExpectedStatus: "pending", ...(live.plan ? { liveDrafts: live.plan } : {}) });
     if (!saved) {
       const latest = await this.deps.repo.getProposal(proposalId);
       if (latest?.status === "applied") return { status: "applied", alreadyDecided: true, proposal: latest, view: await this.view(actor, batchId) };
@@ -2462,6 +2472,16 @@ export class BatchService {
     } catch (error) {
       throw this.translate(error);
     }
+    if (!result.alreadyPopulated && this.deps.liveDrafts) {
+      // D-120: approval locks the drafts saved at validation (same ids), instead of creating new ones.
+      const who = { userId: actor.userId, via: "manual" as const };
+      const live = await this.liveDraftExtras(batch, result.batch, who, { approve: true });
+      const approved = { ...result.batch, population: { ...result.batch.population!, orderIds: live.plan!.drafts.map((d) => d.id) } };
+      const events = [...this.eventsFromEdits(batch, approved, who, {}), ...live.events];
+      const saved = await this.deps.repo.saveBatch(approved, batch, { events, liveDrafts: live.plan! });
+      if (!saved) return this.confirmAfterConflict(actor, batchId, expectedRevision);
+      return this.view(actor, batchId);
+    }
     if (!result.alreadyPopulated) {
       const orders = result.orders.map((o) => ({ ...o, orgId: orgOf(batch) }));
       const who = { userId: actor.userId, via: "manual" as const };
@@ -2673,6 +2693,16 @@ export class BatchService {
   }
 
   /** Retailers named in this organisation's orders and documents in review (no master data exists, D-062). */
+  /**
+   * D-120: the saved drafts of every state and the retailer records, read from the tables the Persistence Service writes
+   * (only with LIVE_DRAFTS on; otherwise null, and the pages keep working from the documents as before).
+   */
+  async persisted(actor: Actor): Promise<{ drafts: LiveDraft[]; retailers: Awaited<ReturnType<BatchRepository["listRetailerRecords"]>> } | null> {
+    if (!this.deps.liveDrafts) return null;
+    const [drafts, retailers] = await Promise.all([this.deps.repo.listLiveDrafts(actor.orgId), this.deps.repo.listRetailerRecords(actor.orgId)]);
+    return { drafts, retailers };
+  }
+
   async retailers(actor: Actor): Promise<RetailerSummary[]> {
     const batches = await this.deps.repo.listBatches(actor.orgId, { edits: false });
     return summariseRetailers(await this.orgOrders(actor, batches), batches);
@@ -2761,12 +2791,59 @@ export class BatchService {
     } catch (error) {
       throw this.translate(error);
     }
-    const events = [...this.eventsFromEdits(batch, next, who, { requestId: opts.requestId, requestFingerprint: opts.requestFingerprint }), ...(opts.extraEvents?.(next) ?? [])];
-    const extras: BatchWriteExtras = { events, ...(opts.extraction ? { extraction: opts.extraction } : {}) };
+    const live = await this.liveDraftExtras(batch, next, who);
+    const events = [...this.eventsFromEdits(batch, next, who, { requestId: opts.requestId, requestFingerprint: opts.requestFingerprint }), ...(opts.extraEvents?.(next) ?? []), ...live.events];
+    const extras: BatchWriteExtras = { events, ...(opts.extraction ? { extraction: opts.extraction } : {}), ...(live.plan ? { liveDrafts: live.plan } : {}) };
     if (!(await this.deps.repo.saveBatch(next, batch, extras))) {
       throw new ServiceError("CONFLICT", "This batch was changed by another action. Reload and try again.");
     }
     return next;
+  }
+
+  /**
+   * The Persistence Service's plan for one document write (D-120): the drafts its review now implies, with the retailer
+   * and product records they use, written in the SAME transaction as the document — so the drafts never say anything the
+   * document does not. Only this write path saves drafts; agents and readers return data and never write.
+   *   * in review: one draft per retailer section, `ready` or `needs_clarification` (approval stays a person's);
+   *   * approval: the same drafts locked as `approved`, their unconfirmed records made active;
+   *   * leaving review any other way (cancelled, manual entry restarted): its unapproved drafts are removed.
+   */
+  private async liveDraftExtras(prev: Batch, next: Batch, who: { userId: string; via: ChangeVia }, opts: { approve?: boolean } = {}): Promise<{ plan: LivePlan | null; events: AuditEvent[] }> {
+    if (!this.deps.liveDrafts) return { plan: null, events: [] };
+    const orgId = orgOf(next);
+    const inReview = next.status === "in_review" && next.review !== null;
+    if (!inReview && !opts.approve) {
+      if (prev.status !== "in_review") return { plan: null, events: [] };
+      return { plan: clearedPlan(next, orgId), events: [this.event(next, who, "drafts_removed", "Drafts of this document removed: it is no longer being reviewed", { after: { status: next.status } })] };
+    }
+    const catalogue = await this.deps.repo.getCatalogue(orgId);
+    const source = {
+      documentName: next.document.originalName,
+      documentSha256: next.document.sha256,
+      extractionProvider: next.extraction?.provider ?? null,
+      extractionModel: next.extraction?.model ?? null,
+      demo: next.extraction?.demo ?? false,
+      correctionCount: countCorrections(next),
+    };
+    const plan = planLiveDrafts(next, next.review!, catalogue, { orgId, now: this.now(), source, approve: opts.approve });
+    const count = (state: string) => plan.drafts.filter((d) => d.reviewState === state).length;
+    const created = (list: { action: string }[]) => list.filter((r) => r.action === "create").length;
+    const summary = opts.approve
+      ? `Approved ${plan.drafts.length} draft order(s), one per retailer`
+      : `Saved ${plan.drafts.length} draft order(s): ${count("ready")} ready, ${count("needs_clarification")} need clarification`;
+    return {
+      plan,
+      events: [
+        this.event(next, who, opts.approve ? "drafts_approved" : "drafts_saved", summary, {
+          after: {
+            revision: next.revision,
+            drafts: plan.drafts.map((d) => ({ id: d.id, retailerGroupId: d.retailerGroupId, retailerId: d.retailerId, reviewState: d.reviewState, lines: d.lines.length, linesNeedingClarification: d.lines.filter((l) => l.matchState === "needs_clarification").length })),
+            retailerRecordsCreated: created(plan.retailers),
+            productRecordsCreated: created(plan.products),
+          },
+        }),
+      ],
+    };
   }
 
   /** Converts the domain's new change-log entries into audit events with actor and channel. */

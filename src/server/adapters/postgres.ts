@@ -4,6 +4,7 @@ import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
 import { claimed, completed, type DocumentJob, type JobStep, type RunnerTick, type StepCompletion } from "@/domain/jobs";
+import type { Catalogue, LiveDraft, LivePlan } from "@/domain/live-drafts";
 import type { AuditEvent, Batch, EditLogEntry, OrderDraft, OrderLine } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras } from "../ports";
 import { decideDemoPass, decideProviderCall, decideReservation, usageDays, type DemoPassDecision, type DemoPassRequest, type ProviderUsage, type ReadingAttempt, type ReservationDecision, type ReservationOutcome, type ReservationRequest, type UsageDay, type VoiceKind, type VoiceReservationRequest } from "@/domain/reading-quota";
@@ -182,6 +183,7 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
         if (batch.population) await this.recordApproval(tx, batch);
         for (const o of extras.orders ?? []) await this.insertOrder(tx, o);
         if (extras.extraction) await this.insertExtraction(tx, extras.extraction);
+        if (extras.liveDrafts) await this.writeLivePlan(tx, extras.liveDrafts);
         if (extras.proposal) {
           const ok = await this.writeProposal(tx, extras.proposal, extras.proposalExpectedStatus);
           if (!ok) throw new Refused();
@@ -237,6 +239,125 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
         values (${o.id}::uuid, ${l.sNo}, ${o.orgId!}::uuid, ${l.sourceRowId}, ${l.iCode}, ${l.itemName}, ${l.qnty}, ${l.unit}, ${l.rate}, ${l.scPct}, ${l.dscPct},
                 ${l.slipDiscountText}, ${tx.json(l.provenance as postgres.JSONValue)}, ${tx.json(l.corrections as postgres.JSONValue)})`;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Drafts saved at validation (D-120): the Persistence Service's writes, inside the document's own transaction.
+
+  private async writeLivePlan(tx: Tx, plan: LivePlan) {
+    const at = plan.drafts[0]?.createdAt ?? new Date().toISOString();
+    // Records first: created once per (organisation, name) — a repeated save reuses them.
+    for (const r of plan.retailers) {
+      await tx`
+        insert into retailers (id, org_id, name, name_key, status, first_batch_id, created_at, updated_at)
+        values (${r.id}::uuid, ${plan.orgId}::uuid, ${r.name}, ${r.nameKey}, 'unconfirmed', ${plan.batchId}::uuid, ${at}, ${at})
+        on conflict (org_id, name_key) do update set updated_at = excluded.updated_at`;
+    }
+    for (const p of plan.products) {
+      await tx`
+        insert into products (id, org_id, name, name_key, unit, status, first_batch_id, created_at, updated_at)
+        values (${p.id}::uuid, ${plan.orgId}::uuid, ${p.name}, ${p.nameKey}, ${p.unit ?? null}, 'unconfirmed', ${plan.batchId}::uuid, ${at}, ${at})
+        on conflict (org_id, name_key) do update set updated_at = excluded.updated_at`;
+    }
+    const ids = plan.drafts.map((d) => d.id);
+    // Drafts of this document that are no longer in its review (a section removed, the document cancelled) go, unless approved.
+    await tx`delete from draft_orders where batch_id = ${plan.batchId}::uuid and review_state <> 'approved' and not (id = any(${ids}::uuid[]))`;
+    for (const d of plan.drafts) {
+      const h = d.header;
+      const written = await tx`
+        insert into draft_orders (id, org_id, batch_id, batch_revision, retailer_group_id, created_at, status, legacy_status, id_code, party_name, voucher_date, bill_no, narration,
+                                  source, header_corrections, retailer_id, review_state, based_on_revision)
+        values (${d.id}::uuid, ${plan.orgId}::uuid, ${d.batchId}::uuid, ${d.batchRevision}, ${d.retailerGroupId}, ${d.createdAt}, 'draft', 'not_entered', null, ${h.partyName},
+                ${h.voucherDate}::date, ${h.billNo}, ${h.narration}, ${tx.json(d.source as unknown as postgres.JSONValue)}, ${tx.json(d.headerCorrections as postgres.JSONValue)},
+                ${d.retailerId}, ${d.reviewState}, ${d.basedOnRevision})
+        on conflict (id) do update set
+          batch_revision = excluded.batch_revision, party_name = excluded.party_name, voucher_date = excluded.voucher_date, narration = excluded.narration,
+          source = excluded.source, header_corrections = excluded.header_corrections, retailer_id = excluded.retailer_id,
+          review_state = excluded.review_state, based_on_revision = excluded.based_on_revision
+        where draft_orders.review_state <> 'approved'
+        returning id`;
+      if (!written.length) continue; // already approved: kept exactly as approved
+      await tx`delete from draft_order_lines where order_id = ${d.id}::uuid`;
+      for (const l of d.lines) {
+        await tx`
+          insert into draft_order_lines (order_id, s_no, org_id, source_row_id, i_code, item_name, qnty, unit, rate, sc_pct, dsc_pct, slip_discount_text, provenance, corrections, product_id, match_state)
+          values (${d.id}::uuid, ${l.sNo}, ${plan.orgId}::uuid, ${l.sourceRowId}, null, ${l.itemName}, ${l.qnty}, ${l.unit}, ${l.rate}, ${l.scPct}, ${l.dscPct}, ${l.slipDiscountText},
+                  ${tx.json(l.provenance as postgres.JSONValue)}, ${tx.json(l.corrections as postgres.JSONValue)}, ${l.productId}, ${l.matchState})`;
+      }
+    }
+    if (plan.approve) {
+      const retailerIds = plan.drafts.map((d) => d.retailerId).filter((x): x is string => Boolean(x));
+      const productIds = plan.drafts.flatMap((d) => d.lines.map((l) => l.productId)).filter((x): x is string => Boolean(x));
+      await tx`update retailers set status = 'active', updated_at = ${at} where org_id = ${plan.orgId}::uuid and id = any(${retailerIds}::uuid[]) and status = 'unconfirmed'`;
+      await tx`update products set status = 'active', updated_at = ${at} where org_id = ${plan.orgId}::uuid and id = any(${productIds}::uuid[]) and status = 'unconfirmed'`;
+    }
+  }
+
+  async getCatalogue(orgId: string): Promise<Catalogue> {
+    const [retailers, products, ra, pa] = await Promise.all([
+      this.sql`select id, name, name_key, status from retailers where org_id = ${orgId}::uuid`,
+      this.sql`select id, name, name_key, status, unit from products where org_id = ${orgId}::uuid`,
+      this.sql`select alias_key, retailer_id from retailer_aliases where org_id = ${orgId}::uuid`,
+      this.sql`select alias_key, product_id from product_aliases where org_id = ${orgId}::uuid`,
+    ]).catch((e) => {
+      if (invalidIdAsEmpty(e)) return [[], [], [], []] as Row[][];
+      throw e;
+    });
+    return {
+      retailers: retailers.map((r) => ({ id: String(r.id), name: String(r.name), nameKey: String(r.name_key), status: r.status as "unconfirmed" | "active" })),
+      products: products.map((r) => ({ id: String(r.id), name: String(r.name), nameKey: String(r.name_key), status: r.status as "unconfirmed" | "active", unit: (r.unit as string | null) ?? null })),
+      retailerAliases: Object.fromEntries(ra.map((r) => [String(r.alias_key), String(r.retailer_id)])),
+      productAliases: Object.fromEntries(pa.map((r) => [String(r.alias_key), String(r.product_id)])),
+    };
+  }
+
+  async listRetailerRecords(orgId: string) {
+    const rows = await this.sql`select id, name, name_key, status, created_at, updated_at from retailers where org_id = ${orgId}::uuid order by updated_at desc`.catch(invalidIdAsEmpty);
+    return rows.map((r) => ({ id: String(r.id), name: String(r.name), nameKey: String(r.name_key), status: r.status as "unconfirmed" | "active", createdAt: iso(r.created_at), updatedAt: iso(r.updated_at) }));
+  }
+
+  async listLiveDrafts(orgId: string, filter: { batchId?: string } = {}): Promise<LiveDraft[]> {
+    const rows = await this.sql`
+      select *, voucher_date::text as voucher_date_text from draft_orders
+      where org_id = ${orgId}::uuid and review_state is not null ${filter.batchId ? this.sql`and batch_id = ${filter.batchId}::uuid` : this.sql``}
+      order by created_at desc, retailer_group_id`.catch(invalidIdAsEmpty);
+    if (!rows.length) return [];
+    const ids = rows.map((r) => String(r.id));
+    const lines = await this.sql`select * from draft_order_lines where order_id = any(${ids}::uuid[]) order by order_id, s_no`;
+    return rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      batchId: String(r.batch_id),
+      batchRevision: Number(r.batch_revision),
+      basedOnRevision: r.based_on_revision == null ? Number(r.batch_revision) : Number(r.based_on_revision),
+      retailerGroupId: String(r.retailer_group_id),
+      createdAt: iso(r.created_at),
+      source: r.source as LiveDraft["source"],
+      status: "draft" as const,
+      legacyStatus: "not_entered" as const,
+      reviewState: r.review_state as LiveDraft["reviewState"],
+      retailerId: (r.retailer_id as string | null) ?? null,
+      header: { idCode: null, partyName: (r.party_name as string | null) ?? null, voucherDate: String(r.voucher_date_text), billNo: (r.bill_no as string | null) ?? null, narration: (r.narration as string | null) ?? null },
+      headerCorrections: r.header_corrections as LiveDraft["headerCorrections"],
+      lines: lines
+        .filter((l) => String(l.order_id) === String(r.id))
+        .map((l) => ({
+          sNo: Number(l.s_no),
+          sourceRowId: String(l.source_row_id),
+          iCode: null,
+          itemName: (l.item_name as string | null) ?? null,
+          qnty: l.qnty == null ? null : Number(l.qnty),
+          unit: (l.unit as string | null) ?? null,
+          rate: num(l.rate),
+          scPct: num(l.sc_pct),
+          dscPct: num(l.dsc_pct),
+          slipDiscountText: (l.slip_discount_text as string | null) ?? null,
+          provenance: l.provenance as LiveDraft["lines"][number]["provenance"],
+          corrections: l.corrections as LiveDraft["lines"][number]["corrections"],
+          productId: (l.product_id as string | null) ?? null,
+          matchState: l.match_state as LiveDraft["lines"][number]["matchState"],
+        })),
+    }));
   }
 
   private async hydrateOrders(rows: Row[]): Promise<OrderDraft[]> {

@@ -279,6 +279,8 @@ export function getService(): BatchService {
       jobScope: jobScope(),
       // D-119: a backup reader only when explicitly configured (unset: the primary alone, as before).
       ...fallbackExtractorConfig(),
+      // D-120: drafts saved at validation, only when explicitly turned on (needs the D-120 migration).
+      liveDrafts: process.env.LIVE_DRAFTS?.trim() === "on",
     });
   }
   return globalForService.batchService;

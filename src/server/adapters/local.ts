@@ -4,6 +4,7 @@ import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
 import { ACTIVE_JOB_STATUSES, claimed, completed, isClaimable, type DocumentJob, type JobStep, type RunnerTick, type StepCompletion } from "@/domain/jobs";
+import type { Catalogue, CatalogueRecord, LiveDraft, LivePlan } from "@/domain/live-drafts";
 import type { AuditEvent, Batch, OrderDraft } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras, DocumentStorage } from "../ports";
 import { decideDemoPass, decideProviderCall, decideReservation, usageDays, type DemoPassRequest, type ProviderUsage, type ReadingAttempt, type ReservationOutcome, type ReservationRequest, type VoiceKind, type VoiceReservationRequest } from "@/domain/reading-quota";
@@ -61,6 +62,11 @@ interface DbShape {
   documentJobSteps?: Record<string, JobStep>;
   /** D-118. */
   runnerTicks?: RunnerTick[];
+  /** D-120. */
+  retailerRecords?: Record<string, CatalogueRecord & { orgId: string; createdAt: string; updatedAt: string }>;
+  productRecords?: Record<string, CatalogueRecord & { orgId: string; unit: string | null; createdAt: string; updatedAt: string }>;
+  retailerAliases?: { orgId: string; aliasKey: string; retailerId: string }[];
+  productAliases?: { orgId: string; aliasKey: string; productId: string }[];
 }
 
 const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditEvents: [], proposals: {}, transcriptions: {}, clarifications: {}, agentTasks: {} });
@@ -150,12 +156,43 @@ export class JsonFileRepository implements BatchRepository {
       }
       db.batches[batch.id] = batch;
       for (const o of extras.orders ?? []) db.orders[o.id] = o;
+      if (extras.liveDrafts) writeLocalPlan(db, extras.liveDrafts);
       if (extras.extraction) db.extractions[extras.extraction.batchId] = extras.extraction;
       if (extras.proposal) db.proposals[extras.proposal.id] = extras.proposal;
       db.auditEvents.push(...(extras.events ?? []));
       await this.write(db);
       return true;
     });
+  }
+
+  getCatalogue(orgId: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      return {
+        retailers: Object.values(db.retailerRecords ?? {}).filter((r) => r.orgId === orgId).map(({ id, name, nameKey, status }) => ({ id, name, nameKey, status })),
+        products: Object.values(db.productRecords ?? {}).filter((r) => r.orgId === orgId).map(({ id, name, nameKey, status, unit }) => ({ id, name, nameKey, status, unit })),
+        retailerAliases: Object.fromEntries((db.retailerAliases ?? []).filter((a) => a.orgId === orgId).map((a) => [a.aliasKey, a.retailerId])),
+        productAliases: Object.fromEntries((db.productAliases ?? []).filter((a) => a.orgId === orgId).map((a) => [a.aliasKey, a.productId])),
+      } satisfies Catalogue;
+    });
+  }
+
+  listRetailerRecords(orgId: string) {
+    return this.exclusive(async () =>
+      Object.values((await this.read()).retailerRecords ?? {})
+        .filter((r) => r.orgId === orgId)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .map(({ id, name, nameKey, status, createdAt, updatedAt }) => ({ id, name, nameKey, status, createdAt, updatedAt })),
+    );
+  }
+
+  listLiveDrafts(orgId: string, filter: { batchId?: string } = {}) {
+    return this.exclusive(async () =>
+      Object.values((await this.read()).orders)
+        .filter((o) => (o.orgId ?? LEGACY_ORG_ID) === orgId && (!filter.batchId || o.batchId === filter.batchId))
+        .map((o) => asLive(o))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.retailerGroupId.localeCompare(b.retailerGroupId)),
+    );
   }
 
   getOrders(ids: string[]) {
@@ -630,5 +667,45 @@ function endLocalJob(db: DbShape, jobId: string, to: DocumentJob["status"], at: 
   db.documentJobs![jobId] = { ...job, status: to, failureCategory: failureCategory ?? job.failureCategory, updatedAt: at };
   for (const s of stepsOf(db, jobId)) {
     if (s.status === "pending" || s.status === "running") db.documentJobSteps![s.id] = { ...s, status: "cancelled", claimId: null, leaseUntil: null, finishedAt: at };
+  }
+}
+
+/** Drafts written before D-120 were all created by an approval. */
+function asLive(o: OrderDraft | LiveDraft): LiveDraft {
+  if ("reviewState" in o) return o;
+  return { ...o, reviewState: "approved", retailerId: null, basedOnRevision: o.batchRevision, lines: o.lines.map((l) => ({ ...l, productId: null, matchState: "matched" as const })) };
+}
+
+/** The Persistence Service's writes in the local store (D-120), with the same rules as the PostgreSQL adapter. */
+function writeLocalPlan(db: DbShape, plan: LivePlan) {
+  const at = plan.drafts[0]?.createdAt ?? new Date().toISOString();
+  const retailers = (db.retailerRecords ??= {});
+  const products = (db.productRecords ??= {});
+  for (const r of plan.retailers) {
+    const same = Object.values(retailers).find((x) => x.orgId === plan.orgId && x.nameKey === r.nameKey);
+    if (same) same.updatedAt = at;
+    else retailers[r.id] = { id: r.id, name: r.name, nameKey: r.nameKey, status: "unconfirmed", orgId: plan.orgId, createdAt: at, updatedAt: at };
+  }
+  for (const p of plan.products) {
+    const same = Object.values(products).find((x) => x.orgId === plan.orgId && x.nameKey === p.nameKey);
+    if (same) same.updatedAt = at;
+    else products[p.id] = { id: p.id, name: p.name, nameKey: p.nameKey, status: "unconfirmed", unit: p.unit ?? null, orgId: plan.orgId, createdAt: at, updatedAt: at };
+  }
+  const ids = new Set(plan.drafts.map((d) => d.id));
+  for (const o of Object.values(db.orders)) {
+    if (o.batchId === plan.batchId && !ids.has(o.id) && asLive(o).reviewState !== "approved") delete db.orders[o.id];
+  }
+  for (const d of plan.drafts) {
+    const existing = db.orders[d.id];
+    if (existing && asLive(existing).reviewState === "approved") continue; // approved drafts are kept exactly as approved
+    if (Object.values(db.orders).some((o) => o.id !== d.id && o.batchId === d.batchId && o.retailerGroupId === d.retailerGroupId)) throw new Error("one draft per retailer section");
+    if (d.reviewState === "approved" && d.lines.some((l) => l.itemName === null || l.qnty === null || l.unit === null)) throw new Error("an approved draft order needs a product, quantity and unit on every line");
+    db.orders[d.id] = d as unknown as OrderDraft;
+  }
+  if (plan.approve) {
+    for (const d of plan.drafts) {
+      if (d.retailerId && retailers[d.retailerId]?.status === "unconfirmed") retailers[d.retailerId] = { ...retailers[d.retailerId], status: "active", updatedAt: at };
+      for (const l of d.lines) if (l.productId && products[l.productId]?.status === "unconfirmed") products[l.productId] = { ...products[l.productId], status: "active", updatedAt: at };
+    }
   }
 }
