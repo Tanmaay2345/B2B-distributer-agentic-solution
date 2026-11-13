@@ -1,3 +1,5 @@
+import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
+import { toExtractionResult, type ExtractionResult, type ReaderKind } from "@/domain/extraction-result";
 import type { ExtractionOutput, ExtractionRecord } from "@/domain/extraction";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import type { AgentTask } from "@/domain/agent";
@@ -184,6 +186,62 @@ export interface Extractor {
   extract(input: ExtractorInput): Promise<ExtractionOutput>;
 }
 
-export class ExtractionError extends Error {}
+/**
+ * Any reader of documents, as the orchestration sees it (D-116): Gemini today through `readerFromExtractor`, the OCR
+ * fallback later (an OCR provider plus deterministic structuring rules). Every reader gets the same input, including the
+ * reservation hooks for paid requests, and returns the same versioned `ExtractionResult`; failures are `ExtractionError`s
+ * with a category.
+ */
+export interface DocumentReader {
+  readonly kind: ReaderKind;
+  readonly provider: string;
+  readonly model: string | null;
+  readonly demo: boolean;
+  readonly gatesRequests?: boolean;
+  read(input: ExtractorInput): Promise<ExtractionResult>;
+}
+
+/**
+ * Today's extractors as `DocumentReader`s, without changing what they do: the answer is the extractor's, wrapped with
+ * who read it, the model that answered and the attempts (D-114).
+ */
+export function readerFromExtractor(extractor: Extractor): DocumentReader {
+  return {
+    kind: "multimodal_model",
+    provider: extractor.provider,
+    model: extractor.model,
+    demo: extractor.demo,
+    gatesRequests: extractor.gatesRequests,
+    async read(input) {
+      let attempts: ProviderAttemptRecord[] = [];
+      const output = await extractor.extract({
+        ...input,
+        onAttempts: (a) => {
+          attempts = a;
+          input.onAttempts?.(a);
+        },
+      });
+      const servedModel = attempts.find((a) => a.servedModel)?.servedModel ?? null;
+      return toExtractionResult(output, { kind: "multimodal_model", provider: extractor.provider, model: extractor.model, servedModel }, attempts);
+    },
+  };
+}
+
+/**
+ * A reading that ended without a usable answer. The message is what the person sees (unchanged); the category says why,
+ * for the audit trail and, from the job runner on, for deciding whether to wait, fall back or stop (D-116).
+ */
+export class ExtractionError extends Error {
+  constructor(
+    message: string,
+    readonly category: ExtractionFailureCategory = "unknown",
+  ) {
+    super(message);
+  }
+}
 /** A request was refused before it was sent. Nothing reached the provider for this attempt. */
-export class ProviderCallRefused extends ExtractionError {}
+export class ProviderCallRefused extends ExtractionError {
+  constructor(message: string, category: Extract<ExtractionFailureCategory, "limit_refused" | "limits_unavailable"> = "limit_refused") {
+    super(message, category);
+  }
+}

@@ -33,7 +33,7 @@ export class SyntheticExtractor implements Extractor {
   async extract({ bytes }: ExtractorInput): Promise<ExtractionOutput> {
     const output = this.index().get(createHash("sha256").update(bytes).digest("hex"));
     if (!output) {
-      throw new ExtractionError("The synthetic test provider only accepts the generated test slips in eval/synthetic/images.");
+      throw new ExtractionError("The synthetic test provider only accepts the generated test slips in eval/synthetic/images.", "unsupported_document");
     }
     return structuredClone(output);
   }

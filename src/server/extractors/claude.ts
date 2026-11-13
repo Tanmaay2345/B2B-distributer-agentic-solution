@@ -44,32 +44,32 @@ export class ClaudeExtractor implements Extractor {
       });
     } catch (error) {
       if (error instanceof Sdk.AuthenticationError) {
-        throw new ExtractionError("The extraction service rejected our credentials. Check the Anthropic API key configuration.");
+        throw new ExtractionError("The extraction service rejected our credentials. Check the Anthropic API key configuration.", "credentials");
       } else if (error instanceof Sdk.RateLimitError) {
-        throw new ExtractionError("The extraction service is busy (rate limited). Please retry in a minute.");
+        throw new ExtractionError("The extraction service is busy (rate limited). Please retry in a minute.", "rate_limited");
       } else if (error instanceof Sdk.BadRequestError) {
-        throw new ExtractionError(`The extraction service could not process this file: ${error.message}`);
+        throw new ExtractionError(`The extraction service could not process this file: ${error.message}`, "invalid_request");
       } else if (error instanceof Sdk.APIError) {
-        throw new ExtractionError(`The extraction service failed (${error.status ?? "network"}). Please retry.`);
+        throw new ExtractionError(`The extraction service failed (${error.status ?? "network"}). Please retry.`, error.status === 503 ? "provider_unavailable" : error.status ? "provider_error" : "network");
       } else if (error instanceof Sdk.AnthropicError) {
         // e.g. no credentials configured: the client cannot be constructed.
-        throw new ExtractionError(`Extraction is not configured: ${error.message}`);
+        throw new ExtractionError(`Extraction is not configured: ${error.message}`, "not_configured");
       }
       throw error;
     }
 
     if (response.stop_reason === "refusal") {
-      throw new ExtractionError("The extraction service declined to process this file.");
+      throw new ExtractionError("The extraction service declined to process this file.", "invalid_request");
     }
     if (response.stop_reason === "max_tokens") {
-      throw new ExtractionError("The document is too long to extract in one pass. Split it into smaller uploads.");
+      throw new ExtractionError("The document is too long to extract in one pass. Split it into smaller uploads.", "incomplete_output");
     }
     if (!response.parsed_output) {
-      throw new ExtractionError("The extraction result was not in the expected format. Please retry.");
+      throw new ExtractionError("The extraction result was not in the expected format. Please retry.", "malformed_output");
     }
     // Re-validate defensively; the domain must only ever see schema-valid data.
     const checked = ExtractionOutputSchema.safeParse(response.parsed_output);
-    if (!checked.success) throw new ExtractionError("The extraction result failed validation. Please retry.");
+    if (!checked.success) throw new ExtractionError("The extraction result failed validation. Please retry.", "malformed_output");
     return checked.data;
   }
 }

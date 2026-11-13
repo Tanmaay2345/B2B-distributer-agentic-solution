@@ -16,7 +16,9 @@ import {
   startExtraction,
   startManualReview,
 } from "@/domain/batch";
-import { ExtractionOutputSchema, ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
+import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
+import { checkExtractionResult } from "@/domain/extraction-result";
+import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import type { DemoPassDecision, ReadingLimits, ReservationDecision, ReservationOutcome, UsageDay, VoiceKind } from "@/domain/reading-quota";
 import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
 import { suggestByVariant } from "@/domain/spoken-variants";
@@ -35,7 +37,7 @@ import { latestRetailerDocument } from "@/domain/opening";
 import { LEGACY_ORG_ID } from "./adapters/local";
 import { newChallenge, newPass, verifySolution } from "./demo-pass";
 import { inspectDocument } from "./document-limits";
-import { ExtractionError, ProviderCallRefused, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor, type ProviderAttemptRecord, type ProviderTokens } from "./ports";
+import { ExtractionError, ProviderCallRefused, readerFromExtractor, type BatchRepository, type BatchWriteExtras, type DocumentStorage, type Extractor, type ProviderAttemptRecord, type ProviderTokens } from "./ports";
 import {
   FOCUSED_LINE,
   InterpreterError,
@@ -870,6 +872,7 @@ export class BatchService {
     let outcome: (b: Batch) => Batch;
     let record: ExtractionRecord | undefined;
     let failure: string | null = null;
+    let failureCategory: ExtractionFailureCategory | null = null;
     let understood: ReviewState | null = null;
     let providerCalled = false;
     let callId: string | null = null;
@@ -884,7 +887,7 @@ export class BatchService {
         decision = await this.deps.repo.reserveProviderCall({ id, reservationId, attempt, now: this.now(), limits: this.readingLimits.provider });
       } catch (error) {
         console.error("provider call not reserved", error instanceof Error ? error.name : "unknown");
-        throw new ProviderCallRefused("Automatic reading is temporarily unavailable, so this document was not read. Try again in a few minutes.");
+        throw new ProviderCallRefused("Automatic reading is temporarily unavailable, so this document was not read. Try again in a few minutes.", "limits_unavailable");
       }
       if (!decision.ok) throw new ProviderCallRefused((await this.quotaRefused(decision, false)).message);
       providerCalled = true;
@@ -904,12 +907,13 @@ export class BatchService {
       if (!extractor.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
       if (!reservationId) await this.recordReadingStage(batchId, "reading", claimId);
-      const answer = await extractor.extract({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage, onAttempts: (a) => (attempts = a) });
+      // Every reader answers with the same versioned result (D-116); today's extractor is wrapped without changing it.
+      const result = await readerFromExtractor(extractor).read({ bytes, mimeType: started.document.mimeType, beforeRequest, onUsage, onAttempts: (a) => (attempts = a) });
       // The same rules for every reader (D-114): whatever a provider returned is checked here again before anything is
       // placed or saved, so no reader, fallback or future adapter can hand the domain data that skipped validation.
-      const checked = ExtractionOutputSchema.safeParse(answer);
-      if (!checked.success) throw new ExtractionError(`The ${extractor.provider} reading did not match the expected structure. Nothing was saved. Please retry or enter the order manually.`);
-      const output = checked.data;
+      const checked = checkExtractionResult(result);
+      if (!checked.ok) throw new ExtractionError(`The ${extractor.provider} reading did not match the expected structure. Nothing was saved. Please retry or enter the order manually.`, "malformed_output");
+      const output = checked.result.output;
       // The answer arrived and passed validation (the extractor rejects anything else): the information is extracted.
       await this.recordReadingStage(batchId, "read", claimId);
       const review = understandDocument(toReviewState(output, this.newId), output, context);
@@ -928,6 +932,8 @@ export class BatchService {
     } catch (error) {
       const expected = error instanceof ExtractionError || error instanceof ExtractionRejectedError;
       failure = expected ? (error as Error).message : "Extraction failed unexpectedly. Please retry or enter the order manually.";
+      // Why, for the audit trail and (from the job runner on) for deciding what happens next (D-116). Recorded only.
+      failureCategory = expected ? (error as ExtractionError | ExtractionRejectedError).category : "unknown";
       if (!expected) console.error("extraction error", error instanceof Error ? error.message : "unknown");
       const message = failure;
       outcome = (b) => failExtraction(b, message, { provider: extractor.provider, model: extractor.model, ...(claimId ? { claimId } : {}) }, this.now());
@@ -944,7 +950,7 @@ export class BatchService {
         extraEvents: (b) =>
           failure === null
             ? understood ? [this.understoodEvent(b, system, understood, reading)] : []
-            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure}`, { after: { provider: extractor.provider, error: failure, ...reading } })],
+            : [this.event(b, system, "extraction_failed", `Extraction failed: ${failure}`, { after: { provider: extractor.provider, error: failure, category: failureCategory, ...reading } })],
         discarded: { provider: extractor.provider, model: extractor.model, outcome: failure === null ? "read" : "failed", reading },
       });
     } finally {

@@ -46,7 +46,10 @@ export const ExtractionOutputSchema = z.object({
 export type ExtractionOutput = z.infer<typeof ExtractionOutputSchema>;
 type ExtractedRow = z.infer<typeof ExtractedRowSchema>;
 
-export class ExtractionRejectedError extends Error {}
+/** The reader judged the file not to be a sales document (a content judgement, never a provider failure). */
+export class ExtractionRejectedError extends Error {
+  readonly category = "not_a_sales_document" as const;
+}
 
 /** Immutable copy of what a provider returned, kept separate from the corrected review data. */
 export interface ExtractionRecord {

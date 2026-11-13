@@ -18,6 +18,7 @@ export class MisconfiguredExtractor implements Extractor {
   async extract(): Promise<never> {
     throw new ExtractionError(
       `Automatic reading is not configured correctly on the server: ${this.reason} Use an API model code such as "gemini-3.8-flash", not the display name. Retrying will not help; enter the order manually and ask an administrator to fix the setting.`,
+      "not_configured",
     );
   }
 }
@@ -30,6 +31,7 @@ export class DisabledExtractor implements Extractor {
   async extract(): Promise<never> {
     throw new ExtractionError(
       "Automatic extraction is turned off on this installation. Enter the order manually, or ask an administrator to configure an extraction provider.",
+      "not_configured",
     );
   }
 }

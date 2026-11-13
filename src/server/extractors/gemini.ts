@@ -205,11 +205,11 @@ export class GeminiExtractor implements Extractor {
 
   private async read({ bytes, mimeType, beforeRequest, onUsage }: ExtractorInput, attempts: GeminiAttempt[], answer: { servedModel: string | null; tokens: ProviderTokens | null }): Promise<ExtractionOutput> {
     if (!this.apiKey && !this.client) {
-      throw new ExtractionError("Gemini extraction is not configured: GEMINI_API_KEY is not set on the server.");
+      throw new ExtractionError("Gemini extraction is not configured: GEMINI_API_KEY is not set on the server.", "not_configured");
     }
     const data = Buffer.from(bytes).toString("base64");
     if (data.length > MAX_INLINE_BASE64_CHARS) {
-      throw new ExtractionError("This file is too large for Gemini inline input (20 MB request limit). Upload a smaller photo or a shorter PDF.");
+      throw new ExtractionError("This file is too large for Gemini inline input (20 MB request limit). Upload a smaller photo or a shorter PDF.", "document_too_large");
     }
     const media =
       mimeType === "application/pdf"
@@ -240,23 +240,23 @@ export class GeminiExtractor implements Extractor {
 
     if (interaction.status !== "completed") {
       if (interaction.status === "incomplete" || interaction.status === "budget_exceeded") {
-        throw new ExtractionError("Gemini stopped before finishing this document. Split it into smaller uploads and retry.");
+        throw new ExtractionError("Gemini stopped before finishing this document. Split it into smaller uploads and retry.", "incomplete_output");
       }
-      throw new ExtractionError(`Gemini did not complete the extraction (status: ${interaction.status}). Please retry.`);
+      throw new ExtractionError(`Gemini did not complete the extraction (status: ${interaction.status}). Please retry.`, "incomplete_output");
     }
     if (!interaction.output_text) {
-      throw new ExtractionError("Gemini returned no result. Please retry or enter the order manually.");
+      throw new ExtractionError("Gemini returned no result. Please retry or enter the order manually.", "malformed_output");
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(interaction.output_text);
     } catch {
-      throw new ExtractionError("Gemini's result was not valid JSON. Please retry or enter the order manually.");
+      throw new ExtractionError("Gemini's result was not valid JSON. Please retry or enter the order manually.", "malformed_output");
     }
     // The domain only ever sees schema-valid data; anything else is rejected, never repaired by guessing.
     const checked = ExtractionOutputSchema.safeParse(parsed);
     if (!checked.success) {
-      throw new ExtractionError("Gemini's result did not match the expected structure. Please retry or enter the order manually.");
+      throw new ExtractionError("Gemini's result did not match the expected structure. Please retry or enter the order manually.", "malformed_output");
     }
     return checked.data;
   }
@@ -272,7 +272,7 @@ export class GeminiExtractor implements Extractor {
     const at = () => (this.now() - t0) / 1000;
     const deadline = t0 + this.timeoutMs;
     const controller = new AbortController();
-    const timeoutError = new ExtractionError(`Gemini did not answer within ${Math.round(this.timeoutMs / 1000)} s (the service may be busy). Nothing was read. Retry in a few minutes, or enter the order manually.`);
+    const timeoutError = new ExtractionError(`Gemini did not answer within ${Math.round(this.timeoutMs / 1000)} s (the service may be busy). Nothing was read. Retry in a few minutes, or enter the order manually.`, "provider_timeout");
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -338,7 +338,7 @@ export class GeminiExtractor implements Extractor {
     const busy = attempts.find((a) => a.error?.httpStatus === 503 || a.error?.httpStatus === 429)?.error;
     if (!busy) return fallback;
     const said = busy.httpStatus === 503 ? (busy.status === "UNAVAILABLE" ? `HTTP 503 ("high demand")` : "HTTP 503") : "HTTP 429 (rate limit)";
-    return new ExtractionError(`Gemini (${this.model}) is overloaded at Google: it answered ${said} and then did not finish within ${Math.round(this.timeoutMs / 1000)} s. Nothing was read. Retry later, or enter the order manually.`);
+    return new ExtractionError(`Gemini (${this.model}) is overloaded at Google: it answered ${said} and then did not finish within ${Math.round(this.timeoutMs / 1000)} s. Nothing was read. Retry later, or enter the order manually.`, "provider_overloaded_timeout");
   }
 
   /** Milliseconds to wait before the next attempt, or the reason there is none. */
@@ -364,7 +364,7 @@ export class GeminiExtractor implements Extractor {
     console.error("gemini extraction error:", JSON.stringify({ httpStatus: d.httpStatus, status: d.status, bodyKind: d.bodyKind, errorName: d.errorName, causeCodes: d.causeCodes, quota: d.quota, retryAfterSeconds: d.retryAfterSeconds, retryDelaySeconds: d.retryDelaySeconds, message: d.message }));
     const s = d.httpStatus;
     if (s === 401 || s === 403) {
-      return new ExtractionError("Gemini rejected the server's credentials. Check GEMINI_API_KEY and the project's API access. Retrying will not help; enter the order manually and ask an administrator.");
+      return new ExtractionError("Gemini rejected the server's credentials. Check GEMINI_API_KEY and the project's API access. Retrying will not help; enter the order manually and ask an administrator.", "credentials");
     }
     if (s === 429) {
       const wait = d.retryAfterSeconds ?? d.retryDelaySeconds;
@@ -372,13 +372,14 @@ export class GeminiExtractor implements Extractor {
         isHardQuota(d)
           ? "Gemini quota for this project is used up (daily or zero limit). Check the project's tier and limits in AI Studio; meanwhile enter the order manually."
           : `Gemini rate limit or quota reached${wait !== null ? ` (Google asked to wait ${Math.round(wait)} s)` : ""}. Nothing was read. Wait a minute and retry, or enter the order manually.`,
+        isHardQuota(d) ? "quota_exhausted" : "rate_limited",
       );
     }
     if (s === 400) {
-      return new ExtractionError(`Gemini could not process this request: ${(d.message ?? "invalid request").slice(0, 300)}`);
+      return new ExtractionError(`Gemini could not process this request: ${(d.message ?? "invalid request").slice(0, 300)}`, "invalid_request");
     }
     if (s === 404) {
-      return new ExtractionError(`Gemini model "${this.model}" was not found or is not available to this project (404). Check GEMINI_MODEL; retrying will not help. Enter the order manually meanwhile.`);
+      return new ExtractionError(`Gemini model "${this.model}" was not found or is not available to this project (404). Check GEMINI_MODEL; retrying will not help. Enter the order manually meanwhile.`, "model_unavailable");
     }
     if (s !== null && s >= 500) {
       // "High demand" only when Google's own error says UNAVAILABLE; a bare 503 (no Google error body) may come from a front end.
@@ -386,12 +387,13 @@ export class GeminiExtractor implements Extractor {
         d.status === "UNAVAILABLE"
           ? `Gemini is temporarily unavailable (${s}): the model is busy at Google (high demand). Nothing was read. Retry in a few minutes, or enter the order manually.`
           : `Gemini is temporarily unavailable (${s}). Nothing was read. Retry in a few minutes, or enter the order manually.`,
+        s === 503 || d.status === "UNAVAILABLE" ? "provider_unavailable" : "provider_error",
       );
     }
     if (s !== null) {
-      return new ExtractionError(`Gemini request failed (${s}). Please retry.`);
+      return new ExtractionError(`Gemini request failed (${s}). Please retry.`, s === 408 ? "provider_timeout" : "provider_error");
     }
-    return new ExtractionError("Could not reach Gemini. Check the server's network connection and retry.");
+    return new ExtractionError("Could not reach Gemini. Check the server's network connection and retry.", "network");
   }
 
   private redact(text: string): string {
