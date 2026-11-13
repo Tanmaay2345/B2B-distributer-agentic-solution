@@ -21,6 +21,7 @@ import {
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
 import { estimateCost } from "@/domain/provider-prices";
+import { progressEvents, type ProgressEvent } from "@/domain/progress-events";
 import { consolidate, identifyRetailer, recogniseProducts, type ConsolidationSummary, type ProductFindings, type RetailerFinding } from "@/domain/section-agents";
 import { clearedPlan, planLiveDrafts, type LiveDraft, type LivePlan } from "@/domain/live-drafts";
 import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type RunnerTick, type StepCompletion } from "@/domain/jobs";
@@ -187,6 +188,8 @@ export const READING_SAVE_ATTEMPTS = 3;
 export const FALLBACK_DELAY_MS = 4 * 60 * 1000;
 /** D-123: more retailer sections than this on one slip: saved as read, without the section agents. */
 export const MAX_SECTION_AGENTS = 20;
+/** D-124: a reading's job and drafts are looked up for its progress events until this long after it ended. */
+export const PROGRESS_WINDOW_MS = 10 * 60 * 1000;
 export const READING_SAVE_BACKOFF_MS = [1000, 3000] as const;
 
 class RateLimiter {
@@ -238,6 +241,11 @@ export interface BatchView {
   metrics: ReturnType<typeof batchMetrics>;
   /** True when "Retry extraction" is allowed (failed, or stuck longer than EXTRACTION_STALE_MS). */
   canRetryExtraction: boolean;
+  /**
+   * D-124: what has happened to the document's current reading, from stored state only (progress-events.ts): the
+   * processing timeline shows it and, from V2, the narration speaks it. Empty for a document never read.
+   */
+  progress: ProgressEvent[];
 }
 
 /**
@@ -2637,7 +2645,33 @@ export class BatchService {
   private async viewOf(batch: Batch): Promise<BatchView> {
     const { issues, proposed } = reviewSummary(batch);
     const orders = batch.population ? await this.deps.repo.getOrders(batch.population.orderIds) : [];
-    return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()) };
+    const progress = await this.progressOf(batch, issues);
+    return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()), progress };
+  }
+
+  /**
+   * D-124: the reading's progress events. The job's steps and the saved drafts are looked up only while the reading is
+   * under way or just ended (PROGRESS_WINDOW_MS); a lookup that fails leaves them out, never the view. Read-only.
+   */
+  private async progressOf(batch: Batch, issues: Issue[]): Promise<ProgressEvent[]> {
+    const ended = Date.parse(batch.extraction?.completedAt ?? batch.updatedAt);
+    const live = batch.status === "extracting" || (["in_review", "extraction_failed", "populated", "cancelled"].includes(batch.status) && this.now().getTime() - ended <= PROGRESS_WINDOW_MS);
+    const org = orgOf(batch);
+    let job: { job: DocumentJob; steps: JobStep[] } | null = null;
+    let draftsSaved: number | null = null;
+    if (live && batch.extraction?.claimId && this.deps.documentJobs) {
+      job = await this.deps.repo
+        .listJobs(org, batch.id)
+        .then((jobs) => jobs.find((j) => j.job.batchClaimId === batch.extraction?.claimId) ?? null)
+        .catch((e) => (console.error("progress: job not loaded", e instanceof Error ? e.name : "unknown"), null));
+    }
+    if (live && this.deps.liveDrafts && batch.status === "in_review") {
+      draftsSaved = await this.deps.repo
+        .listLiveDrafts(org, { batchId: batch.id })
+        .then((d) => d.length)
+        .catch((e) => (console.error("progress: drafts not loaded", e instanceof Error ? e.name : "unknown"), null));
+    }
+    return progressEvents({ batch, job, issues, draftsSaved });
   }
 
   /**

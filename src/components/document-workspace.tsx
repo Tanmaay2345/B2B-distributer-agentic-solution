@@ -604,7 +604,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
 
       {flow.phase === "reading" ? (
         <>
-          <AgentReading key={readingSince(batch)} fileName={batch.document.originalName} startedAt={readingSince(batch)} unreachable={unreachable} stage={batch.extraction?.progress?.stage} />
+          <AgentReading key={readingSince(batch)} fileName={batch.document.originalName} startedAt={readingSince(batch)} unreachable={unreachable} stage={batch.extraction?.progress?.stage} events={view?.progress} />
           {connection?.lost && (
             <p className="agent-status" data-poll-state="lost">
               Still no answer from the server. Nothing has changed on your document.{" "}
@@ -620,6 +620,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
         <AgentStopped
           fileName={batch.document.originalName}
           stage={batch.extraction?.progress?.stage}
+          events={view?.progress}
           reason={batch.status === "extracting" ? "The reading did not finish (the server may have restarted). You can retry it or enter the order manually." : (batch.extraction?.error ?? "The reason was not recorded.")}
           busy={busy}
           onRetry={() => void readDocument()}

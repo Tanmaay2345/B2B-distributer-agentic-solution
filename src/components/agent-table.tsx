@@ -2,6 +2,7 @@
 
 import { useLayoutEffect, useRef, useState } from "react";
 import { placedRetailers } from "@/domain/integration";
+import { timelineStage, type ProgressEvent } from "@/domain/progress-events";
 import type { Issue, ReadingStage, ReviewState } from "@/domain/types";
 import { agentRowStates, type IntegrationFlow } from "./integration-flow";
 import { COL_WIDTHS, ROW_COLUMNS, ReviewEditor } from "./review";
@@ -110,7 +111,9 @@ function PlaceholderTable() {
  * Act 1, while the server reads the document. Only ever shown while it reports `extracting`, at the step it has
  * recorded (`received` until it says otherwise); `done` once it has saved the lines (the bar complete, frames 05–07).
  */
-export function AgentReading({ fileName, startedAt, unreachable, stage = "received" }: { fileName: string; startedAt: string; unreachable: boolean; stage?: ReadingStage | "done" }) {
+export function AgentReading({ fileName, startedAt, unreachable, stage: given = "received", events }: { fileName: string; startedAt: string; unreachable: boolean; stage?: ReadingStage | "done"; events?: readonly ProgressEvent[] }) {
+  // D-124: the server's progress events, when it sends them, say where the reading is; the recorded stage otherwise.
+  const stage = given === "done" ? "done" : events?.length ? timelineStage(events) : given;
   const [opened] = useState(() => Date.now());
   const elapsed = Math.max(0, opened - Date.parse(startedAt) || 0);
   const [slow, setSlow] = useState(elapsed > SLOW_MS);
@@ -121,11 +124,14 @@ export function AgentReading({ fileName, startedAt, unreachable, stage = "receiv
   }, [slow, elapsed]);
 
   const done = stage === "done";
+  const latest = done || unreachable ? null : timelineStatus(events ?? [], fileName);
   const status = done
     ? `${fileName} is processed and saved. Checking what I found.`
     : unreachable
       ? "I can't reach the server right now. The reading carries on there, and I'll keep checking."
-      : stage === "read"
+      : latest
+        ? latest
+        : stage === "read"
         ? `Information extracted from ${fileName}. Placing it under each retailer and saving it.`
         : slow
           ? `Still reading ${fileName}. This one is taking longer than usual.`
@@ -141,6 +147,45 @@ export function AgentReading({ fileName, startedAt, unreachable, stage = "receiv
     </section>
   );
 }
+
+/**
+ * D-124: what the latest progress event says, for the steps the recorded stages cannot tell apart (a busy reader, the
+ * fallback, the section checks, a step tried again). Null when the stage's own words already say it. Only stored facts.
+ */
+export function timelineStatus(events: readonly ProgressEvent[], fileName: string): string | null {
+  const last = events.at(-1);
+  if (!last) return null;
+  const has = (kind: ProgressEvent["kind"]) => events.some((e) => e.kind === kind);
+  switch (last.kind) {
+    case "step_retrying":
+      return `A step was interrupted, so I'm doing it again (attempt ${last.attempt}). Nothing is lost.`;
+    case "reading_waiting":
+      return `The reader is busy right now. I'll try ${fileName} again at ${clock(last.retryAt)}, and read it another way if it is still busy.`;
+    case "fallback_started":
+      return `The main reader is ${last.reason === "quota" ? "out of capacity for today" : "unavailable"}, so I'm reading ${fileName} another way. You'll check every value before anything is approved.`;
+    case "reading_started":
+      if (last.reader === "fallback") return `The main reader is unavailable, so I'm reading ${fileName} another way. You'll check every value before anything is approved.`;
+      return last.retry ? `Trying ${fileName} with the reader again.` : null;
+    case "document_read":
+      return last.reader === "fallback" && last.sections !== null ? `Read ${last.sections} retailer section${last.sections === 1 ? "" : "s"} from ${fileName}.` : null;
+    case "checks_started":
+    case "retailer_checked":
+    case "products_checked": {
+      const n = (events.find((e) => e.kind === "checks_started") as Extract<ProgressEvent, { kind: "checks_started" }> | undefined)?.sections ?? 0;
+      return `Checking ${n === 1 ? "the shop" : `${n} shops`} and ${n === 1 ? "its" : "their"} products against your records.`;
+    }
+    case "consolidation_started":
+      return "Both checks are done. Bringing them together.";
+    case "consolidated":
+      return "Checks combined. Saving the lines under each retailer.";
+    case "saving":
+      return has("consolidated") ? "Saving the checked lines under each retailer." : null;
+    default:
+      return null;
+  }
+}
+
+const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 /** Act 2's steps, each a fact of the saved data (D-109). */
 export function reviewSteps(review: ReviewState, issues: Issue[]): string[] {
@@ -176,16 +221,19 @@ export function AgentReviewing({ review, issues, step }: { review: ReviewState; 
  * The reading under way failed, or the server gave up on it (D-109): the bar stops where the server's last step left
  * it, the server's reason is shown, and the page offers the same ways on as before. Never a completion.
  */
-export function AgentStopped({ fileName, stage, reason, busy, onRetry, onManual, onCancel }: {
+export function AgentStopped({ fileName, stage: given, events, reason, busy, onRetry, onManual, onCancel }: {
   fileName: string;
   stage: ReadingStage | undefined;
+  /** D-124: where the reading had got to, from the server's progress events (the recorded stage otherwise). */
+  events?: readonly ProgressEvent[];
   reason: string;
   busy: boolean;
   onRetry: () => void;
   onManual: () => void;
   onCancel: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }) {
-  const last = stage ?? "received";
+  const reached = events?.length ? timelineStage(events.filter((e) => e.kind !== "failed")) : given;
+  const last = (reached === "done" ? "read" : reached) ?? "received";
   return (
     <section aria-label="Processing stopped">
       <AgentTitle retailers="Not read" />

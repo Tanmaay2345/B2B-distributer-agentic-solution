@@ -5,7 +5,8 @@ import { toReviewState, type ExtractionOutput } from "@/domain/extraction";
 import { documentBeingRead } from "@/domain/opening";
 import { understandDocument } from "@/domain/integration";
 import { validateReview } from "@/domain/validation";
-import { AgentApplying, AgentReading, AgentReviewing, AgentStopped, reviewSteps } from "./agent-table";
+import type { ProgressEvent } from "@/domain/progress-events";
+import { AgentApplying, AgentReading, AgentReviewing, AgentStopped, reviewSteps, timelineStatus } from "./agent-table";
 
 afterEach(() => {
   cleanup();
@@ -165,5 +166,34 @@ describe("returning through Retailers", () => {
 
   it("none being read", () => {
     expect(documentBeingRead([doc("a", "in_review", 1)], at)).toBeNull();
+  });
+});
+
+describe("the timeline follows the server's progress events (D-124)", () => {
+  const at = "2026-11-13T09:00:00.000Z";
+  const e = (kind: ProgressEvent["kind"], extra: Record<string, unknown> = {}) => ({ id: `x:${kind}:${JSON.stringify(extra)}`, kind, at, ...extra }) as ProgressEvent;
+  const started = () => new Date().toISOString();
+
+  it("the bar's step comes from the events, not from a timer", () => {
+    const { container, rerender } = render(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage="received" events={[e("received"), e("reading_started", { reader: "primary", retry: false })]} />);
+    expect(container.querySelector(".agent-progress-step")!.textContent).toBe("Reading the document");
+    rerender(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage="received" events={[e("received"), e("reading_started", { reader: "primary", retry: false }), e("document_read", { reader: "primary", sections: 2, lines: 3 }), e("saving", { combined: true })]} />);
+    expect(container.querySelector(".agent-progress-step")!.textContent).toBe("Information extracted");
+    // Gemini's path keeps its one combined sentence for placing, checking and saving.
+    expect(screen.getByRole("status").textContent).toBe("Information extracted from slip.jpg. Placing it under each retailer and saving it.");
+  });
+
+  it("a busy reader, the fallback and the section checks are said as they are stored", () => {
+    expect(timelineStatus([e("received"), e("reading_waiting", { retryAt: at, reason: "busy" })], "slip.jpg")).toMatch(/^The reader is busy right now\. I'll try slip\.jpg again at .+, and read it another way if it is still busy\.$/);
+    expect(timelineStatus([e("fallback_started", { reason: "quota" })], "slip.jpg")).toBe("The main reader is out of capacity for today, so I'm reading slip.jpg another way. You'll check every value before anything is approved.");
+    expect(timelineStatus([e("checks_started", { sections: 3 }), e("retailer_checked", { section: 0, name: "Raju", outcome: "known" })], "slip.jpg")).toBe("Checking 3 shops and their products against your records.");
+    expect(timelineStatus([e("consolidation_started")], "slip.jpg")).toBe("Both checks are done. Bringing them together.");
+    expect(timelineStatus([e("step_retrying", { what: "saving", attempt: 2 })], "slip.jpg")).toBe("A step was interrupted, so I'm doing it again (attempt 2). Nothing is lost.");
+    expect(timelineStatus([e("reading_started", { reader: "primary", retry: false })], "slip.jpg")).toBeNull(); // the stage's own words
+  });
+
+  it("a stopped reading's bar stops where the events say it got to", () => {
+    const { container } = render(<AgentStopped fileName="slip.jpg" stage={undefined} events={[e("received"), e("reading_started", { reader: "primary", retry: false }), e("failed", { reason: "not_readable", canRetry: true })]} reason="Could not read." busy={false} onRetry={() => {}} onManual={() => {}} onCancel={() => {}} />);
+    expect((container.querySelector(".agent-progress-fill") as HTMLElement).style.width).toBe(`${Math.round((206 / 389) * 1000) / 10}%`);
   });
 });
