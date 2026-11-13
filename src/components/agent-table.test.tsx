@@ -185,7 +185,7 @@ describe("the timeline follows the server's progress events (D-124)", () => {
 
   it("a busy reader, the fallback and the section checks are said as they are stored", () => {
     expect(timelineStatus([e("received"), e("reading_waiting", { retryAt: at, reason: "busy" })], "slip.jpg")).toMatch(/^The reader is busy right now\. I'll try slip\.jpg again at .+, and read it another way if it is still busy\.$/);
-    expect(timelineStatus([e("fallback_started", { reason: "quota" })], "slip.jpg")).toBe("The main reader is out of capacity for today, so I'm reading slip.jpg another way. You'll check every value before anything is approved.");
+    expect(timelineStatus([e("fallback_started", { reason: "quota" })], "slip.jpg")).toBe("The main reader is out of capacity for today, so I'm reading slip.jpg another way. You'll check every value before you approve anything.");
     expect(timelineStatus([e("checks_started", { sections: 3 }), e("retailer_checked", { section: 0, name: "Raju", outcome: "known" })], "slip.jpg")).toBe("Checking 3 shops and their products against your records.");
     expect(timelineStatus([e("consolidation_started")], "slip.jpg")).toBe("Both checks are done. Bringing them together.");
     expect(timelineStatus([e("step_retrying", { what: "saving", attempt: 2 })], "slip.jpg")).toBe("A step was interrupted, so I'm doing it again (attempt 2). Nothing is lost.");

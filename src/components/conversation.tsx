@@ -94,6 +94,7 @@ const TRANSIENT = new Set(["NETWORK", "SPEECH_FAILED", "RATE_LIMITED", "INTERNAL
 // There is nothing to type into here, so advice to type is dropped, with or without "instead" (D-105).
 const noTyping = (message: string) => message.replace(/,? or type the command(?: instead)?/i, "").replace(/\s*Type the command instead\./i, "");
 const MUTE_KEY = "assistant-muted";
+const LANGUAGE_KEY = "assistant-language";
 /** Listening for the answer to two choices (D-096): one short phrase, so it ends soon after it, and it gives up sooner. */
 const ANSWER_ENDPOINT: Partial<EndpointConfig> = { endOfSpeechMs: 1400, noSpeechTimeoutMs: 7000, maxRecordingMs: 10000 };
 /** Listening for the two-choice answer starts by itself this many times per question, so the microphone does not stay open. */
@@ -306,6 +307,7 @@ export function ConversationPanel({
   const noteLanguage = (l: ReplyLanguage) => {
     lastLanguage.current = l;
     setLastReply(l);
+    save(LANGUAGE_KEY, l); // D-125: the processing narration follows the language the person last spoke
   };
   /** Words with a clear language are the conversation's language from now on, unless one is fixed with the toggle. */
   const noteHeard = (heard?: HeardLanguage) => {

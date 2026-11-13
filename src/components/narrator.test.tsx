@@ -1,0 +1,119 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ProgressEvent } from "@/domain/progress-events";
+import { LANGUAGE_KEY, NARRATION_KEY, NARRATION_SETTLE_MS, NarrationControl, useNarration, type Speaker } from "./narrator";
+
+/** D-125: the voice control — opt-in, remembered, each update once, stoppable, captioned. A fake voice; no audio. */
+const at = "2026-11-13T09:00:00.000Z";
+const received = { id: "b:r:received", kind: "received", at } as ProgressEvent;
+const reading = { id: "b:r:s1:started", kind: "reading_started", at, reader: "primary", retry: false } as ProgressEvent;
+const read = { id: "b:r:s1:done", kind: "document_read", at, reader: "primary", sections: 2, lines: 3 } as ProgressEvent;
+const saving = { id: "b:r:saving", kind: "saving", at, combined: true } as ProgressEvent;
+
+function fakeSpeaker(available = true) {
+  const said: string[] = [];
+  let release: (() => void) | null = null;
+  const speaker: Speaker & { said: string[]; finish: () => void; stops: number } = {
+    available,
+    said,
+    stops: 0,
+    speak: (text) => {
+      said.push(text);
+      return new Promise<void>((r) => (release = r));
+    },
+    stop() {
+      speaker.stops++;
+      release?.();
+    },
+    finish: () => release?.(),
+  };
+  return speaker;
+}
+function Harness({ events, speaker, id = "b" }: { events: ProgressEvent[]; speaker: Speaker; id?: string }) {
+  const narration = useNarration({ documentId: id, events, speaker });
+  return <NarrationControl narration={narration} />;
+}
+const settle = async () => act(async () => void vi.advanceTimersByTime(NARRATION_SETTLE_MS + 10));
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  localStorage.clear();
+  sessionStorage.clear();
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("the voice control (D-125)", () => {
+  it("off until turned on; the choice is remembered on this device", async () => {
+    const speaker = fakeSpeaker();
+    render(<Harness events={[received, reading]} speaker={speaker} />);
+    await settle();
+    expect(speaker.said).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Turn on voice updates" }));
+    expect(localStorage.getItem(NARRATION_KEY)).toBe("on");
+    await settle();
+    expect(speaker.said).toEqual([expect.stringMatching(/^(Aapka document mil gaya|Document aa gaya hai)/)]); // Hinglish by default
+    expect(screen.getByRole("status").textContent).toBe(speaker.said[0]); // the caption is what is said
+    cleanup();
+    const next = fakeSpeaker();
+    render(<Harness events={[received, reading]} speaker={next} id="b2" />);
+    await settle();
+    expect(next.said).toHaveLength(1); // remembered: no click needed on the next document
+  });
+
+  it("each update once: the same events again, a re-render or a reload say nothing new", async () => {
+    localStorage.setItem(NARRATION_KEY, "on");
+    const speaker = fakeSpeaker();
+    const { rerender } = render(<Harness events={[received, reading]} speaker={speaker} />);
+    await settle();
+    speaker.finish();
+    rerender(<Harness events={[received, reading]} speaker={speaker} />);
+    await settle();
+    rerender(<Harness events={[received, reading, read, saving]} speaker={speaker} />);
+    await settle();
+    expect(speaker.said).toHaveLength(2);
+    expect(speaker.said[1]).toMatch(/^2 dukaan aur 3 lines mili hain\. Ab dukaan aur products aapke records se mila ke draft ke roop mein save kar rahe hain\.$/);
+    cleanup();
+    const again = fakeSpeaker();
+    render(<Harness events={[received, reading, read, saving]} speaker={again} />);
+    await settle();
+    expect(again.said).toEqual([]); // the page reloaded in the same tab: nothing repeated
+  });
+
+  it("Stop silences it at once; turning it off stops it too", async () => {
+    localStorage.setItem(NARRATION_KEY, "on");
+    const speaker = fakeSpeaker();
+    render(<Harness events={[received, reading]} speaker={speaker} />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(speaker.stops).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "Voice updates: on" }));
+    expect(localStorage.getItem(NARRATION_KEY)).toBe("off");
+    expect(screen.getByRole("button", { name: "Voice updates: off" })).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("follows the language the person last spoke (English, Hindi), Hinglish otherwise", async () => {
+    localStorage.setItem(NARRATION_KEY, "on");
+    localStorage.setItem(LANGUAGE_KEY, "en");
+    const speaker = fakeSpeaker();
+    render(<Harness events={[received, reading, read, saving]} speaker={speaker} />);
+    await settle();
+    expect(speaker.said).toEqual(["I found 2 shops and 3 lines. Now I'm matching the shops and products with your records and saving them as drafts."]);
+    expect(screen.getByRole("status").getAttribute("lang")).toBe("en");
+  });
+
+  it("without a browser voice, the update is shown as text only", async () => {
+    localStorage.setItem(NARRATION_KEY, "on");
+    localStorage.setItem(LANGUAGE_KEY, "hi");
+    const speaker = fakeSpeaker(false);
+    render(<Harness events={[received, reading]} speaker={speaker} />);
+    await settle();
+    expect(speaker.said).toEqual([]);
+    expect(screen.getByRole("status").textContent).toMatch(/^(आपका डॉक्यूमेंट मिल गया|डॉक्यूमेंट आ गया है)/);
+    expect(screen.getByText("This browser has no voice: updates are shown here only.")).toBeTruthy();
+  });
+});

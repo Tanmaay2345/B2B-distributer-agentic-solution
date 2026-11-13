@@ -31,7 +31,9 @@ import { ConversationPanel, type HeardLanguage, type LanguageExtra } from "@/com
 import { openMicrophoneFromClick } from "@/components/microphone-permission";
 import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversation-text";
 import { fieldAnchor } from "@/components/review";
+import { NarrationControl, browserSpeaker, useNarration } from "@/components/narrator";
 
+const NO_EVENTS: never[] = [];
 /** Refresh while the document is being read. An "uploaded" document is not being read (uploads do not start reading). */
 const POLL_STATUSES = new Set(["extracting"]);
 /** When the reading on screen was claimed (D-109): steps move `updatedAt` on, so a slow reading is measured from here. */
@@ -48,6 +50,9 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
   const router = useRouter();
   const base = `/api/batches/${id}`;
   const [view, setView] = useState<BatchView | null>(initial?.view ?? null);
+  // D-125: spoken progress from the server's events; it keeps running when the page moves on, to say the ending once.
+  const [speaker] = useState(() => browserSpeaker());
+  const narration = useNarration({ documentId: id, events: view?.progress ?? NO_EVENTS, speaker });
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
   /** Append-only audit trail (null until loaded, or when it could not be loaded). */
   const [audit, setAudit] = useState<AuditEvent[] | null>(initial?.events ?? null);
@@ -602,6 +607,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
       {reviewing && batch.review && (flow.phase === "done" || placementAnswered) && <IntegrationResult review={batch.review} issues={issues} />}
       {reviewing && !agentApplying && !agentProcessing && question && <PlacementQuestionCard key={`${question.target}@${batch.revision}`} question={question} busy={busy} onAnswer={answerPlacement} />}
 
+      {(flow.phase === "reading" || flow.phase === "processed" || flow.phase === "failed" || flow.phase === "reviewing") && (view?.progress?.length ?? 0) > 0 && <NarrationControl narration={narration} />}
       {flow.phase === "reading" ? (
         <>
           <AgentReading key={readingSince(batch)} fileName={batch.document.originalName} startedAt={readingSince(batch)} unreachable={unreachable} stage={batch.extraction?.progress?.stage} events={view?.progress} />

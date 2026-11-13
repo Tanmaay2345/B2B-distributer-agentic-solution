@@ -162,9 +162,9 @@ export function timelineStatus(events: readonly ProgressEvent[], fileName: strin
     case "reading_waiting":
       return `The reader is busy right now. I'll try ${fileName} again at ${clock(last.retryAt)}, and read it another way if it is still busy.`;
     case "fallback_started":
-      return `The main reader is ${last.reason === "quota" ? "out of capacity for today" : "unavailable"}, so I'm reading ${fileName} another way. You'll check every value before anything is approved.`;
+      return `The main reader is ${last.reason === "quota" ? "out of capacity for today" : "unavailable"}, so I'm reading ${fileName} another way. You'll check every value before you approve anything.`;
     case "reading_started":
-      if (last.reader === "fallback") return `The main reader is unavailable, so I'm reading ${fileName} another way. You'll check every value before anything is approved.`;
+      if (last.reader === "fallback") return `The main reader is unavailable, so I'm reading ${fileName} another way. You'll check every value before you approve anything.`;
       return last.retry ? `Trying ${fileName} with the reader again.` : null;
     case "document_read":
       return last.reader === "fallback" && last.sections !== null ? `Read ${last.sections} retailer section${last.sections === 1 ? "" : "s"} from ${fileName}.` : null;

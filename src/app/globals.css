@@ -449,6 +449,10 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .agent-status { margin: 0 0 16px; color: var(--agent-green); font-size: 16px; }
 .agent-stage { --agent-green: #7a9c6e; --agent-band: linear-gradient(90deg, #9cbe99 0%, #649c36 100%); --agent-offset: 0ms; position: relative; color: inherit; }
 .agent-status { --agent-green: #5e7f53; } /* the design's #7a9c6e is 3.1:1 on white; one step darker for small text */
+/* D-125: voice updates while a document is processed: the control, and the caption of what is said. */
+.narration { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 12px; }
+.narration-caption { flex-basis: 100%; margin: 0; padding: 8px 12px; border-left: 3px solid #5e7f53; background: #f4f7f2; color: #2f3d2a; font-size: 15px; }
+.narration-note { color: #5b5b5b; font-size: 13px; }
 .agent-stage .items { margin-bottom: 0; }
 .agent-stage tr[data-agent] td:nth-child(-n+6) { position: relative; }
 /* Column outlines, inset to the design's cell boxes; the rows' 25px gap stays inside them. */
