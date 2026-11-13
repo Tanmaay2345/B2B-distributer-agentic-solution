@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
-import { ACTIVE_JOB_STATUSES, claimed, completed, isClaimable, type DocumentJob, type JobStep, type RunnerTick, type StepCompletion } from "@/domain/jobs";
+import { ACTIVE_JOB_STATUSES, claimed, completed, dependenciesMet, isClaimable, nextSteps, type DocumentJob, type JobStep, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import type { Catalogue, CatalogueRecord, LiveDraft, LivePlan } from "@/domain/live-drafts";
 import type { AuditEvent, Batch, OrderDraft } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras, DocumentStorage } from "../ports";
@@ -578,7 +578,15 @@ export class JsonFileRepository implements BatchRepository {
       const due = Object.values(db.documentJobSteps ?? {})
         .filter((s) => {
           const job = jobs[s.jobId];
-          return job && ACTIVE_JOB_STATUSES.has(job.status) && (!filter.jobId || job.id === filter.jobId) && (!filter.batchId || job.batchId === filter.batchId) && (!filter.scope || job.runnerScope === filter.scope) && isClaimable(s, now);
+          return (
+            job &&
+            ACTIVE_JOB_STATUSES.has(job.status) &&
+            (!filter.jobId || job.id === filter.jobId) &&
+            (!filter.batchId || job.batchId === filter.batchId) &&
+            (!filter.scope || job.runnerScope === filter.scope) &&
+            isClaimable(s, now) &&
+            dependenciesMet(s, stepsOf(db, s.jobId))
+          );
         })
         .sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt) || a.seq - b.seq)[0];
       if (!due) return null;
@@ -608,12 +616,17 @@ export class JsonFileRepository implements BatchRepository {
       const step = db.documentJobSteps?.[stepId];
       const job = step && db.documentJobs?.[step.jobId];
       if (!step || !job || step.status !== "running" || step.claimId !== claimId || !ACTIVE_JOB_STATUSES.has(job.status)) return false;
-      if (completion.status === "succeeded" && completion.next && db.documentJobSteps![completion.next.id]) throw new Error("Document job step id already exists");
+      const next = nextSteps(completion);
+      for (const n of next) {
+        if (db.documentJobSteps![n.id]) throw new Error("Document job step id already exists");
+        if (stepsOf(db, job.id).some((x) => x.step === n.step && x.stepKey === n.stepKey)) throw new Error("A job has one instance of a step per key");
+      }
       db.documentJobSteps![stepId] = completed(step, completion, now);
       const at = now.toISOString();
-      if (completion.status === "succeeded" && completion.next) db.documentJobSteps![completion.next.id] = completion.next;
+      for (const n of next) db.documentJobSteps![n.id] = n;
       if (completion.status !== "retry" && completion.job) {
-        db.documentJobs![job.id] = { ...job, status: completion.job.status, failureCategory: completion.job.failureCategory ?? job.failureCategory, updatedAt: at };
+        const j = completion.job;
+        db.documentJobs![job.id] = { ...job, status: j.status ?? job.status, failureCategory: j.failureCategory ?? job.failureCategory, path: ("path" in j && j.path) || job.path, updatedAt: at };
       } else db.documentJobs![job.id] = { ...job, updatedAt: at };
       await this.write(db);
       return true;

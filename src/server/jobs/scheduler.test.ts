@@ -154,7 +154,7 @@ describe("the scheduler finishes work nobody is waiting for (D-118, simulated ti
     const b = await a.upload({ bytes: PNG(), originalName: "slip.png" });
     let die = true;
     repo.holdCompletion = async (c) => {
-      if (die && c.status === "succeeded" && c.next?.step === "save_reading") {
+      if (die && c.status === "succeeded" && [c.next].flat().some((x) => x?.step === "save_reading")) {
         die = false;
         await new Promise<never>(() => {}); // the answer is in memory only; the function stops here
       }

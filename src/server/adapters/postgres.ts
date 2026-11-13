@@ -3,7 +3,7 @@ import { SYNTHETIC_ORG_PREFIX } from "../synthetic-session";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
-import { claimed, completed, type DocumentJob, type JobStep, type RunnerTick, type StepCompletion } from "@/domain/jobs";
+import { claimed, completed, nextSteps, type DocumentJob, type JobStep, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import type { Catalogue, LiveDraft, LivePlan } from "@/domain/live-drafts";
 import type { AuditEvent, Batch, EditLogEntry, OrderDraft, OrderLine } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras } from "../ports";
@@ -907,9 +907,9 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
         if (active && String(active.id) !== supersede) return { ok: false as const, reason: "active" as const, activeJobId: String(active.id) };
         if (active) await this.endJobTx(tx, String(active.id), "superseded", job.createdAt, null);
         await tx`
-          insert into document_jobs (id, org_id, batch_id, status, failure_category, batch_claim_id, created_by, runner_scope, created_at, updated_at, quota_context, policy_version)
+          insert into document_jobs (id, org_id, batch_id, status, failure_category, batch_claim_id, created_by, runner_scope, created_at, updated_at, quota_context, policy_version, path)
           values (${job.id}::uuid, ${job.orgId}::uuid, ${job.batchId}::uuid, ${job.status}, ${job.failureCategory}, ${job.batchClaimId}, ${job.createdBy},
-                  ${job.runnerScope}, ${job.createdAt}, ${job.updatedAt}, ${this.json(tx, job.quotaContext)}, ${job.policyVersion})`;
+                  ${job.runnerScope}, ${job.createdAt}, ${job.updatedAt}, ${this.json(tx, job.quotaContext)}, ${job.policyVersion}, ${job.path})`;
         await this.insertStep(tx, first);
         return { ok: true as const };
       });
@@ -952,6 +952,8 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
             ${filter.batchId ? tx`and j.batch_id = ${filter.batchId}::uuid` : tx``}
             ${filter.scope ? tx`and j.runner_scope = ${filter.scope}` : tx``}
             and ((s.status = 'pending' and s.next_run_at <= ${at}::timestamptz) or (s.status = 'running' and s.lease_until < ${at}::timestamptz))
+            -- D-121: only once every step it depends on has succeeded.
+            and not exists (select 1 from document_job_steps d where d.id = any(s.depends_on) and d.status <> 'succeeded')
           order by s.next_run_at, s.seq
           limit 5`;
         for (const c of candidates) {
@@ -1004,9 +1006,12 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
           finished_at = ${step.finishedAt}, output = ${this.json(tx, step.output)}, output_schema = ${step.outputSchema},
           error_category = ${step.errorCategory}, error_message = ${step.errorMessage}, history = ${this.json(tx, step.history)}
         where id = ${stepId}::uuid`;
-      if (completion.status === "succeeded" && completion.next) await this.insertStep(tx, completion.next);
+      for (const next of nextSteps(completion)) await this.insertStep(tx, next);
       if (completion.status !== "retry" && completion.job) {
-        await tx`update document_jobs set status = ${completion.job.status}, failure_category = coalesce(${completion.job.failureCategory ?? null}, failure_category), updated_at = ${at} where id = ${step.jobId}::uuid`;
+        await tx`
+          update document_jobs set status = coalesce(${completion.job.status ?? null}, status), failure_category = coalesce(${completion.job.failureCategory ?? null}, failure_category),
+            path = coalesce(${("path" in completion.job ? completion.job.path : null) ?? null}, path), updated_at = ${at}
+          where id = ${step.jobId}::uuid`;
       } else await tx`update document_jobs set updated_at = ${at} where id = ${step.jobId}::uuid`;
       return true;
     });
@@ -1053,9 +1058,9 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
 
   private async insertStep(tx: Tx, st: JobStep) {
     await tx`
-      insert into document_job_steps (id, job_id, org_id, step, seq, status, attempt, max_attempts, claim_id, lease_until, next_run_at, started_at, finished_at,
+      insert into document_job_steps (id, job_id, org_id, step, step_key, seq, depends_on, status, attempt, max_attempts, claim_id, lease_until, next_run_at, started_at, finished_at,
                                       input, output, output_schema, error_category, error_message, history)
-      values (${st.id}::uuid, ${st.jobId}::uuid, ${st.orgId}::uuid, ${st.step}, ${st.seq}, ${st.status}, ${st.attempt}, ${st.maxAttempts}, ${st.claimId}, ${st.leaseUntil},
+      values (${st.id}::uuid, ${st.jobId}::uuid, ${st.orgId}::uuid, ${st.step}, ${st.stepKey}, ${st.seq}, ${st.dependsOn}::uuid[], ${st.status}, ${st.attempt}, ${st.maxAttempts}, ${st.claimId}, ${st.leaseUntil},
               ${st.nextRunAt}, ${st.startedAt}, ${st.finishedAt}, ${this.json(tx, st.input)}, ${this.json(tx, st.output)}, ${st.outputSchema}, ${st.errorCategory},
               ${st.errorMessage}, ${this.json(tx, st.history)})`;
   }
@@ -1088,6 +1093,7 @@ function toJob(r: Row): DocumentJob {
     updatedAt: iso(r.updated_at),
     quotaContext: r.quota_context as DocumentJob["quotaContext"],
     policyVersion: Number(r.policy_version),
+    path: (r.path as DocumentJob["path"]) ?? "primary",
   };
 }
 
@@ -1097,7 +1103,9 @@ function toStep(r: Row): JobStep {
     jobId: String(r.job_id),
     orgId: String(r.org_id),
     step: r.step as JobStep["step"],
+    stepKey: String(r.step_key ?? ""),
     seq: Number(r.seq),
+    dependsOn: ((r.depends_on as unknown[] | null) ?? []).map(String),
     status: r.status as JobStep["status"],
     attempt: Number(r.attempt),
     maxAttempts: Number(r.max_attempts),

@@ -36,11 +36,13 @@ export interface JobRunnerTimings {
   /** How long a claim holds without a heartbeat. Longer than one paid reading (Gemini stops at 120 s). */
   leaseMs: number;
   heartbeatMs: number;
-  /** Steps one call works through at most (a job has two today). */
+  /** Steps one call works through at most (a fallback job with several retailer sections has a few dozen at most). */
   maxStepsPerRun: number;
+  /** Steps of one call running at the same time (D-121): independent steps, e.g. one per retailer section. */
+  parallelSteps: number;
 }
 
-export const DEFAULT_JOB_TIMINGS: JobRunnerTimings = { leaseMs: 3 * 60 * 1000, heartbeatMs: 30 * 1000, maxStepsPerRun: 6 };
+export const DEFAULT_JOB_TIMINGS: JobRunnerTimings = { leaseMs: 3 * 60 * 1000, heartbeatMs: 30 * 1000, maxStepsPerRun: 40, parallelSteps: 4 };
 
 export class JobRunner {
   private timings: JobRunnerTimings;
@@ -81,13 +83,30 @@ export class JobRunner {
     return runs;
   }
 
+  /**
+   * Claims and runs due steps, up to `parallelSteps` at the same time (D-121). Only steps whose dependencies have all
+   * succeeded can be claimed, so this runs exactly the independent ones together; when one ends (and perhaps adds new
+   * steps, e.g. one per retailer section), it looks again. Ends when nothing is running and nothing can be claimed.
+   */
   private async run(filter: { jobId?: string; batchId?: string }): Promise<number> {
     let ran = 0;
-    while (ran < this.timings.maxStepsPerRun) {
-      const claim = await this.repo.claimStep({ ...filter, scope: this.scope }, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
-      if (!claim) break;
-      ran++;
-      await this.execute(claim);
+    const active = new Set<Promise<void>>();
+    const fill = async () => {
+      while (ran < this.timings.maxStepsPerRun && active.size < this.timings.parallelSteps) {
+        const claim = await this.repo.claimStep({ ...filter, scope: this.scope }, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
+        if (!claim) return;
+        ran++;
+        const done: Promise<void> = this.execute(claim).then(
+          () => undefined,
+          () => undefined,
+        ).finally(() => active.delete(done));
+        active.add(done);
+      }
+    };
+    for (;;) {
+      await fill();
+      if (active.size === 0) break;
+      await Promise.race(active);
     }
     return ran;
   }

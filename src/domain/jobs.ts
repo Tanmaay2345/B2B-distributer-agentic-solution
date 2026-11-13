@@ -18,7 +18,13 @@ export const ACTIVE_JOB_STATUSES: ReadonlySet<JobStatus> = new Set(["queued", "r
 export const STEP_STATUSES = ["pending", "running", "succeeded", "failed", "cancelled"] as const;
 export type StepStatus = (typeof STEP_STATUSES)[number];
 
-export const JOB_STEPS = ["read_document", "save_reading"] as const;
+/**
+ * Steps (D-117, extended by D-121): the primary path reads with Gemini (`read_document`, possibly once more after a delay
+ * under the same name with key `delayed`), the fallback path reads with the fallback reader (`fallback_read`), and both
+ * end in `save_reading`. `identify_retailer`, `recognise_products` and `consolidate` are the fallback's per-section
+ * agents (P5.4); the graph already supports them.
+ */
+export const JOB_STEPS = ["read_document", "fallback_read", "identify_retailer", "recognise_products", "consolidate", "save_reading"] as const;
 export type JobStepName = (typeof JOB_STEPS)[number];
 
 /** Bump when the steps or their rules change; stored on every job. */
@@ -28,7 +34,10 @@ export const JOB_POLICY_VERSION = 1;
  * How often a step may be started. A paid read is restarted at most once after a crash (each start is a paid reading
  * under the existing limits); saving is cheap and is retried more often (e.g. the database briefly unavailable).
  */
-export const STEP_MAX_ATTEMPTS: Record<JobStepName, number> = { read_document: 2, save_reading: 5 };
+export const STEP_MAX_ATTEMPTS: Record<JobStepName, number> = { read_document: 2, fallback_read: 2, identify_retailer: 3, recognise_products: 3, consolidate: 3, save_reading: 5 };
+
+/** Which path a job is on (D-121). It changes once, from primary to fallback, never back. */
+export type JobPath = "primary" | "fallback";
 /** Waits before a step whose attempt failed for an infrastructure reason is tried again (by attempt number). */
 export const STEP_RETRY_BACKOFF_MS = [5_000, 30_000, 120_000, 300_000] as const;
 
@@ -56,6 +65,8 @@ export interface DocumentJob {
   updatedAt: string;
   quotaContext: JobQuotaContext;
   policyVersion: number;
+  /** D-121. */
+  path: JobPath;
 }
 
 export interface StepAttempt {
@@ -73,8 +84,12 @@ export interface JobStep {
   jobId: string;
   orgId: string;
   step: JobStepName;
+  /** Distinguishes instances of one step in a job: a retailer section for per-section agents, `delayed` for the delayed read. */
+  stepKey: string;
   /** Position in the job: 1, 2, … */
   seq: number;
+  /** Ids of the steps that must have succeeded before this one may be claimed (D-121). */
+  dependsOn: string[];
   status: StepStatus;
   attempt: number;
   maxAttempts: number;
@@ -100,23 +115,25 @@ export interface ClaimedStep {
 
 /** A step's end, written only while the worker still holds its claim. */
 export type StepCompletion =
-  | { status: "succeeded"; output: unknown; outputSchema: string; next?: JobStep; job?: { status: JobStatus; failureCategory?: DocumentJob["failureCategory"] } }
+  | { status: "succeeded"; output: unknown; outputSchema: string; next?: JobStep | JobStep[]; job?: { status?: JobStatus; failureCategory?: DocumentJob["failureCategory"]; path?: JobPath } }
   | { status: "retry"; nextRunAt: string; errorCategory: string; errorMessage: string }
   | { status: "failed"; errorCategory: string; errorMessage: string; job: { status: JobStatus; failureCategory?: DocumentJob["failureCategory"] } };
 
-export function newStep(jobId: string, orgId: string, step: JobStepName, seq: number, id: string, now: Date, input: Record<string, unknown> = {}): JobStep {
+export function newStep(jobId: string, orgId: string, step: JobStepName, seq: number, id: string, now: Date, input: Record<string, unknown> = {}, opts: { stepKey?: string; dependsOn?: string[]; nextRunAt?: Date } = {}): JobStep {
   return {
     id,
     jobId,
     orgId,
     step,
+    stepKey: opts.stepKey ?? "",
     seq,
+    dependsOn: opts.dependsOn ?? [],
     status: "pending",
     attempt: 0,
     maxAttempts: STEP_MAX_ATTEMPTS[step],
     claimId: null,
     leaseUntil: null,
-    nextRunAt: now.toISOString(),
+    nextRunAt: (opts.nextRunAt ?? now).toISOString(),
     startedAt: null,
     finishedAt: null,
     input,
@@ -126,6 +143,14 @@ export function newStep(jobId: string, orgId: string, step: JobStepName, seq: nu
     errorMessage: null,
     history: [],
   };
+}
+
+/** The steps a completion adds to the job, as a list. */
+export const nextSteps = (c: StepCompletion): JobStep[] => (c.status === "succeeded" && c.next ? (Array.isArray(c.next) ? c.next : [c.next]) : []);
+
+/** Every step this one depends on has succeeded (D-121): only then may it be claimed. */
+export function dependenciesMet(step: Pick<JobStep, "dependsOn">, steps: readonly Pick<JobStep, "id" | "status">[]): boolean {
+  return step.dependsOn.every((id) => steps.find((s) => s.id === id)?.status === "succeeded");
 }
 
 /** A step a worker may take: due and pending, or running with a lease that has run out (its worker stopped). */
@@ -165,7 +190,8 @@ export interface JobSummary {
   failureCategory: DocumentJob["failureCategory"];
   createdAt: string;
   updatedAt: string;
-  steps: { step: JobStepName; status: StepStatus; attempt: number; maxAttempts: number; errorCategory: string | null; startedAt: string | null; finishedAt: string | null }[];
+  path: JobPath;
+  steps: { step: JobStepName; stepKey: string; status: StepStatus; attempt: number; maxAttempts: number; errorCategory: string | null; startedAt: string | null; finishedAt: string | null; nextRunAt: string }[];
 }
 
 export function jobSummary(job: DocumentJob, steps: JobStep[]): JobSummary {
@@ -175,7 +201,8 @@ export function jobSummary(job: DocumentJob, steps: JobStep[]): JobSummary {
     failureCategory: job.failureCategory,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
-    steps: [...steps].sort((a, b) => a.seq - b.seq).map((s) => ({ step: s.step, status: s.status, attempt: s.attempt, maxAttempts: s.maxAttempts, errorCategory: s.errorCategory, startedAt: s.startedAt, finishedAt: s.finishedAt })),
+    path: job.path,
+    steps: [...steps].sort((a, b) => a.seq - b.seq).map((s) => ({ step: s.step, stepKey: s.stepKey, status: s.status, attempt: s.attempt, maxAttempts: s.maxAttempts, errorCategory: s.errorCategory, startedAt: s.startedAt, finishedAt: s.finishedAt, nextRunAt: s.nextRunAt })),
   };
 }
 

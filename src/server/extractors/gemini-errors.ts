@@ -163,7 +163,16 @@ export function causeCodes(error: unknown): string[] {
   return codes;
 }
 
-/** A quota that will not recover within this request (a daily quota, or a limit of 0 on this project). */
+/** Longer than this, a 429's requested wait means a used-up daily quota, not a short rate limit (D-121). */
+export const HARD_QUOTA_WAIT_SECONDS = 3600;
+
+/**
+ * A quota that will not recover within this request (a daily quota, or a limit of 0 on this project). Google does not
+ * always say which quota (the 2026-11-13 benchmark's free-tier 429 carried no QuotaFailure detail, only a Retry-After
+ * of about 20 hours), so a 429 that asks to wait more than an hour counts too (D-121).
+ */
 export function isHardQuota(d: ProviderErrorDetails): boolean {
-  return d.quota.some((q) => q.value === "0" || /per.?day/i.test(`${q.id ?? ""} ${q.metric ?? ""}`));
+  if (d.quota.some((q) => q.value === "0" || /per.?day/i.test(`${q.id ?? ""} ${q.metric ?? ""}`))) return true;
+  const wait = d.retryAfterSeconds ?? d.retryDelaySeconds;
+  return d.httpStatus === 429 && wait !== null && wait > HARD_QUOTA_WAIT_SECONDS;
 }

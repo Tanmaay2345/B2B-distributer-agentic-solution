@@ -75,11 +75,37 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
   const jobWithDueStep = async (repo: PostgresRepository, org = a) => {
     const s = service(repo, async () => SLIP).forActor(org);
     const batch = await s.upload({ bytes: PNG(++n), originalName: `slip-${n}.png` });
-    const job: DocumentJob = { id: randomUUID(), orgId: org.orgId, batchId: batch.id, status: "queued", failureCategory: null, batchClaimId: randomUUID(), createdBy: org.userId, runnerScope: "default", createdAt: clock.toISOString(), updatedAt: clock.toISOString(), quotaContext: { demo: false, userId: org.userId, clientKey: `user:${org.userId}`, networkKey: null }, policyVersion: JOB_POLICY_VERSION };
+    const job: DocumentJob = { id: randomUUID(), orgId: org.orgId, batchId: batch.id, status: "queued", failureCategory: null, batchClaimId: randomUUID(), createdBy: org.userId, runnerScope: "default", path: "primary", createdAt: clock.toISOString(), updatedAt: clock.toISOString(), quotaContext: { demo: false, userId: org.userId, clientKey: `user:${org.userId}`, networkKey: null }, policyVersion: JOB_POLICY_VERSION };
     const step = newStep(job.id, org.orgId, "read_document", 1, randomUUID(), clock);
     expect(await repo.createJob(job, step)).toEqual({ ok: true });
     return { batch, job, step };
   };
+
+  it("D-121 step graph: fan-out steps run side by side; a step waits for every step it depends on; the path switch is stored", async () => {
+    const repo = pool();
+    const { batch } = await jobWithDueStep(repo);
+    const read = (await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE))!;
+    const [identify, recognise] = [newStep(read.job.id, a.orgId, "identify_retailer", 2, randomUUID(), clock, {}, { stepKey: "g1" }), newStep(read.job.id, a.orgId, "recognise_products", 2, randomUUID(), clock, {}, { stepKey: "g1" })];
+    const consolidate = newStep(read.job.id, a.orgId, "consolidate", 3, randomUUID(), clock, {}, { dependsOn: [identify.id, recognise.id] });
+    expect(await repo.completeStep(read.step.id, read.claimId, { status: "succeeded", output: {}, outputSchema: "x", next: [identify, recognise, consolidate], job: { path: "fallback" } }, clock)).toBe(true);
+    // Two different servers each take one of the independent steps while the other is still running.
+    const first = (await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE))!;
+    const second = (await pool().claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE))!;
+    expect(new Set([first.step.step, second.step.step])).toEqual(new Set(["identify_retailer", "recognise_products"]));
+    expect(await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE)).toBeNull(); // consolidate waits
+    expect(await repo.completeStep(first.step.id, first.claimId, { status: "succeeded", output: {}, outputSchema: "x" }, clock)).toBe(true);
+    expect(await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE)).toBeNull(); // still one to go
+    expect(await repo.completeStep(second.step.id, second.claimId, { status: "succeeded", output: {}, outputSchema: "x" }, clock)).toBe(true);
+    const last = (await repo.claimStep({ batchId: batch.id }, randomUUID(), clock, LEASE))!;
+    expect(last.step).toMatchObject({ step: "consolidate", dependsOn: [identify.id, recognise.id] });
+    expect(last.job.path).toBe("fallback");
+    const stored = (await repo.getJob(read.job.id))!;
+    expect(stored.steps.filter((x) => x.stepKey === "g1").map((x) => x.step).sort()).toEqual(["identify_retailer", "recognise_products"]);
+    // A second identify step for the same section is refused by the database, and nothing of that completion is written.
+    const dup = newStep(read.job.id, a.orgId, "identify_retailer", 4, randomUUID(), clock, {}, { stepKey: "g1" });
+    await expect(repo.completeStep(last.step.id, last.claimId, { status: "succeeded", output: {}, outputSchema: "x", next: dup }, clock)).rejects.toThrow();
+    expect((await repo.getJob(read.job.id))!.steps.find((x) => x.id === last.step.id)!.status).toBe("running");
+  });
 
   it("two servers claiming the same step at the same moment: exactly one gets it, every time", async () => {
     const one = pool();

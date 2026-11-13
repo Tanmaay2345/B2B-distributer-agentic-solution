@@ -30,7 +30,9 @@ create table public.document_jobs (
   -- Server-derived context for paid reading on a retry after a crash: demo flag and the keyed client/network hashes
   -- already stored in reading_reservations (never a raw address), or the signed-in user's id.
   quota_context jsonb not null,
-  policy_version integer not null check (policy_version > 0)
+  policy_version integer not null check (policy_version > 0),
+  -- D-121: the path the job is on; it changes once, from primary (Gemini) to fallback, never back.
+  path text not null default 'primary' check (path in ('primary', 'fallback'))
 );
 create unique index document_jobs_one_active on public.document_jobs (batch_id) where status in ('queued', 'running');
 create index document_jobs_batch on public.document_jobs (batch_id, created_at desc);
@@ -41,8 +43,12 @@ create table public.document_job_steps (
   id uuid primary key,
   job_id uuid not null references public.document_jobs (id) on delete cascade,
   org_id uuid not null references public.organizations (id),
-  step text not null check (step in ('read_document', 'save_reading')),
+  step text not null check (step in ('read_document', 'fallback_read', 'identify_retailer', 'recognise_products', 'consolidate', 'save_reading')),
+  -- D-121: one instance of a step per key (a retailer section for per-section agents, 'delayed' for the delayed read).
+  step_key text not null default '' check (char_length(step_key) <= 80),
   seq integer not null check (seq > 0),
+  -- D-121: the steps that must have succeeded before this one may be claimed.
+  depends_on uuid[] not null default '{}',
   status text not null check (status in ('pending', 'running', 'succeeded', 'failed', 'cancelled')),
   attempt integer not null default 0 check (attempt >= 0),
   max_attempts integer not null check (max_attempts > 0),
@@ -58,7 +64,7 @@ create table public.document_job_steps (
   error_message text check (error_message is null or char_length(error_message) <= 500),
   -- One entry per attempt (claim, start, end, outcome): the step's execution log.
   history jsonb not null default '[]'::jsonb,
-  unique (job_id, step),
+  unique (job_id, step, step_key),
   check ((status = 'running') = (claim_id is not null and lease_until is not null))
 );
 create index document_job_steps_due on public.document_job_steps (next_run_at) where status = 'pending';

@@ -11,6 +11,7 @@ import {
   documentSummary,
   failExtraction,
   markReadingStage,
+  markReadingAlive,
   newBatch,
   reviewSummary,
   startExtraction,
@@ -24,7 +25,7 @@ import { clearedPlan, planLiveDrafts, type LiveDraft, type LivePlan } from "@/do
 import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import { JobRunner, type JobRunnerTimings } from "./jobs/runner";
 import { JobDispatcher, type DispatchLimits } from "./jobs/dispatcher";
-import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
+import { FAILURE_POLICY, type ExtractionFailureCategory } from "@/domain/extraction-failure";
 import type { DemoPassDecision, ReadingLimits, ReservationDecision, ReservationOutcome, UsageDay, VoiceKind } from "@/domain/reading-quota";
 import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
 import { suggestByVariant } from "@/domain/spoken-variants";
@@ -181,6 +182,8 @@ const VOICE_LEASE_MS = 2 * 60 * 1000;
 export const READING_LEASE_MS = 5 * 60 * 1000;
 /** A reading's outcome is saved up to this many times (D-115), waiting in between: brief trouble, not an outage. */
 export const READING_SAVE_ATTEMPTS = 3;
+/** D-121: wait before the one delayed Gemini retry that precedes a fallback for a temporary failure. */
+export const FALLBACK_DELAY_MS = 4 * 60 * 1000;
 export const READING_SAVE_BACKOFF_MS = [1000, 3000] as const;
 
 class RateLimiter {
@@ -436,6 +439,14 @@ export interface ServiceDeps {
    * (`LIVE_DRAFTS=on`). Off by default: drafts are created only by approval, exactly as before. Needs the D-120 migration.
    */
   liveDrafts?: boolean;
+  /**
+   * D-121: the fallback path's own document reader (OCR + structuring, P5.3), used by document jobs only after Gemini
+   * ended with a fallback-eligible failure and, for a temporary one, one delayed Gemini retry. Unset (default): no
+   * fallback; a failed reading is saved as a failure exactly as before.
+   */
+  fallbackDocumentReader?: DocumentReader;
+  /** D-121: wait before the delayed Gemini retry (default 4 min: recoveries were seen after 4–9 min; under the 5-min stale limit). */
+  fallbackDelayMs?: number;
   /**
    * Which deployment this is, for document jobs (D-118): production, preview or development. Jobs are created with it and
    * runners claim only jobs with it, because Preview and Production share one database (D-070).
@@ -942,6 +953,12 @@ export class BatchService {
     );
   }
 
+  /** D-121: the reading goes on (a delayed retry or the fallback): not stuck. Best effort, like the stages above. */
+  private async keepReadingAlive(batchId: string, claimId?: string): Promise<void> {
+    const system = { userId: SYSTEM_USER, via: "system" as const };
+    await this.mutate(null, batchId, (b) => markReadingAlive(b, this.now(), claimId), system).catch((e) => console.error("reading time not refreshed", e instanceof Error ? e.name : "unknown"));
+  }
+
   // -------------------------------------------------------------------------
   // Durable document jobs (D-117). The runner (src/server/jobs/runner.ts) claims steps; these do the work.
 
@@ -973,6 +990,7 @@ export class BatchService {
         // Server-derived, the same values a reservation stores (D-084): what a retry after a crash needs to reserve again.
         quotaContext: { demo, userId: actor.userId, clientKey: demo ? (actor.clientKey ?? "demo:no-pass") : `user:${actor.userId}`, networkKey: demo ? (actor.networkKey ?? "network:unknown") : null },
         policyVersion: JOB_POLICY_VERSION,
+        path: "primary",
       };
       const first = newStep(job.id, orgId, "read_document", 1, this.newId(), now, { reservationId });
       const active = (await this.deps.repo.listJobs(orgId, batchId)).find((j) => ACTIVE_JOB_STATUSES.has(j.job.status));
@@ -995,21 +1013,61 @@ export class BatchService {
     if (ended) return ended;
     if (batch.status !== "extracting") return { status: "failed", errorCategory: "job_document_state", errorMessage: `The document is "${batch.status}".`, job: { status: "failed", failureCategory: "unknown" } };
 
-    if (step.step === "read_document") {
-      const reserved = step.attempt === 1 ? ((step.input.reservationId as string | null | undefined) ?? null) : await this.reserveForJob(job, step);
-      const read: ReadOutcome =
+    if (step.step === "read_document" || step.step === "fallback_read") {
+      // The first read uses the reservation made when the reading was started; every later read (a restart after a crash,
+      // the delayed retry, the fallback) reserves its own under the same limits.
+      const first = step.step === "read_document" && step.stepKey === "" && step.attempt === 1;
+      if (step.stepKey === "delayed" || step.step === "fallback_read") await this.keepReadingAlive(batch.id, job.batchClaimId);
+      const reserved = first ? ((step.input.reservationId as string | null | undefined) ?? null) : await this.reserveForJob(job, step);
+      const fallback = step.step === "fallback_read" ? this.deps.fallbackDocumentReader : undefined;
+      if (step.step === "fallback_read" && !fallback) return { status: "failed", errorCategory: "not_configured", errorMessage: "The fallback reader is not configured.", job: { status: "failed", failureCategory: "not_configured" } };
+      let read: ReadOutcome =
         reserved instanceof ServiceError
           ? { result: null, failure: { message: reserved.message, category: "limit_refused" }, attempts: [], providerCalled: false, reservationId: null }
-          : await this.readDocument(batch, reserved);
-      return { status: "succeeded", output: read, outputSchema: "read-outcome@1", next: newStep(job.id, job.orgId, "save_reading", 2, this.newId(), this.now()) };
+          : await this.readDocument(batch, reserved, fallback);
+      if (fallback && read.result) {
+        // The fallback's answer says what it replaced and why (D-119 fallbackFrom), so the review warns about it.
+        const from = step.input.fallbackFrom as { provider: string; model: string | null; category: string };
+        read = { ...read, result: { ...read.result, source: { ...read.result.source, fallbackFrom: from } } };
+      }
+      return this.afterRead(job, step, read);
     }
 
-    // save_reading: the read step's stored result, placed and saved (never read again).
-    const read = (await this.deps.repo.getJob(job.id))?.steps.find((s) => s.step === "read_document" && s.status === "succeeded")?.output as ReadOutcome | undefined;
+    // save_reading: the stored result of the read step it was created after, placed and saved (never read again).
+    const fromStep = step.input.fromStepId as string | undefined;
+    const read = (await this.deps.repo.getJob(job.id))?.steps.find((s) => (fromStep ? s.id === fromStep : s.step === "read_document") && s.status === "succeeded")?.output as ReadOutcome | undefined;
     if (!read) return { status: "failed", errorCategory: "job_input_missing", errorMessage: "The reading's result is missing.", job: { status: "failed", failureCategory: "unknown" } };
     const context = read.result ? await this.integrationContextFor(batch) : null;
     const saved = await this.saveReadOutcome(batch.id, job.orgId, job.batchClaimId, read, context);
     return this.jobEndedFor(saved, job, read.failure?.category ?? null) ?? { status: "failed", errorCategory: "job_document_state", errorMessage: `The document is "${saved.status}" after saving.`, job: { status: "failed", failureCategory: "unknown" } };
+  }
+
+  /**
+   * What follows a read (D-121): saving it, or — only when a fallback reader is configured and Gemini's failure allows a
+   * fallback (FAILURE_POLICY) — one delayed Gemini retry for a temporary failure, then the fallback path. A used-up quota
+   * goes to the fallback at once (Gemini cannot recover that day). The switch to the fallback happens once, in the same
+   * write that records this step's end, so a late Gemini answer can no longer be saved (its claim is gone).
+   */
+  private async afterRead(job: DocumentJob, step: JobStep, read: ReadOutcome): Promise<StepCompletion> {
+    const at = this.now();
+    const save = (): StepCompletion => ({ status: "succeeded", output: read, outputSchema: "read-outcome@1", next: newStep(job.id, job.orgId, "save_reading", step.seq + 1, this.newId(), at, { fromStepId: step.id }) });
+    const category = read.failure?.category;
+    if (read.result || !category || !this.deps.fallbackDocumentReader || step.step === "fallback_read" || !FAILURE_POLICY[category].fallbackEligible) return save();
+    // Moving on to another read: this one's reservation is given back now (still counted if it reached the provider).
+    await this.settleReading(read.reservationId, read.providerCalled ? "failed" : "released");
+    await this.keepReadingAlive(job.batchId, job.batchClaimId);
+    if (category !== "quota_exhausted" && step.stepKey !== "delayed") {
+      const delayed = newStep(job.id, job.orgId, "read_document", step.seq + 1, this.newId(), at, {}, { stepKey: "delayed", nextRunAt: new Date(at.getTime() + (this.deps.fallbackDelayMs ?? FALLBACK_DELAY_MS)) });
+      return { status: "succeeded", output: read, outputSchema: "read-outcome@1", next: delayed };
+    }
+    const fallbackFrom = { provider: this.deps.extractor.provider, model: this.deps.extractor.model, category };
+    return {
+      status: "succeeded",
+      output: read,
+      outputSchema: "read-outcome@1",
+      next: newStep(job.id, job.orgId, "fallback_read", step.seq + 1, this.newId(), at, { fallbackFrom }),
+      job: { path: "fallback" },
+    };
   }
 
   /**
@@ -1038,7 +1096,8 @@ export class BatchService {
    */
   private async reserveForJob(job: DocumentJob, step: JobStep): Promise<string | null | ServiceError> {
     if (!this.extractionInfo().external) return null;
-    const previous = step.attempt === 2 ? ((step.input.reservationId as string | null | undefined) ?? null) : attemptReservationId(step.id, step.attempt - 1);
+    // The interrupted previous attempt of THIS step, if any (the first read's attempt 1 used the reservation from the start).
+    const previous = step.attempt === 1 ? null : step.attempt === 2 && step.input.reservationId ? (step.input.reservationId as string) : attemptReservationId(step.id, step.attempt - 1);
     if (previous) await this.settleReading(previous, "failed");
     const q = job.quotaContext;
     const actor: Actor = { userId: q.userId, orgId: job.orgId, ...(q.demo ? { demoWorkspace: true as const, clientKey: q.clientKey, networkKey: q.networkKey ?? undefined } : {}) };
@@ -1081,7 +1140,7 @@ export class BatchService {
    * reading again): the paid request under its reservation, and the D-114/D-116 check of the answer. Never throws for
    * a reading that failed: the failure, with its category, is the outcome.
    */
-  private async readDocument(started: Batch, reservationId: string | null): Promise<ReadOutcome> {
+  private async readDocument(started: Batch, reservationId: string | null, readerOverride?: DocumentReader): Promise<ReadOutcome> {
     const batchId = started.id;
     const { extractor } = this.deps;
     /** This reading's claim (D-115); absent on a document claimed before D-115. */
@@ -1117,7 +1176,7 @@ export class BatchService {
       // Unreachable by the routes above; it keeps this the one place a paid provider is called, and only with a reservation.
       if (this.extractionInfo().external && !reservationId) throw new Error("paid reading without a reservation");
       const bytes = await this.deps.storage.get(started.document.storageKey);
-      const reader = this.reader();
+      const reader = readerOverride ?? this.reader();
       if (!reader.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
       if (!reservationId) await this.recordReadingStage(batchId, "reading", claimId);
@@ -2617,7 +2676,7 @@ export class BatchService {
     // Only known offline extractors count as free; anything else is treated as external and paid. A paid backup reader
     // makes reading paid too (D-119): it may be called for the same document.
     const paid = (p: string) => !["disabled", "fixture", "synthetic"].includes(p);
-    const backup = this.deps.fallbackExtractor?.provider;
+    const backup = this.deps.fallbackExtractor?.provider ?? this.deps.fallbackDocumentReader?.provider;
     return { provider, enabled: provider !== "disabled", external: paid(provider) || (backup !== undefined && paid(backup)) };
   }
 

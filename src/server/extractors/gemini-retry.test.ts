@@ -2,7 +2,7 @@ import { GoogleGenAI } from "@google/genai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { traceFetch } from "@/eval/http-trace";
 import { causeCodes, describeGeminiError, isHardQuota, retryAfterSeconds } from "./gemini-errors";
-import { GEMINI_MAX_ATTEMPTS, GeminiExtractor, type GeminiClient } from "./gemini";
+import { GEMINI_MAX_ATTEMPTS, GeminiExtractor, failureCategory, type GeminiClient } from "./gemini";
 
 /**
  * Explicit, bounded retries, safe error details and cancellation (D-047). Offline: the real SDK
@@ -333,5 +333,20 @@ describe("an overloaded model is named, not reported as silence", () => {
     };
     const error = await new GeminiExtractor({ client, timeoutMs: 300 }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
     expect(error.message).toMatch(/did not answer within 0 s/);
+  });
+});
+
+describe("a 429 that asks to wait for hours is a used-up quota (D-121)", () => {
+  const base = { kind: "http" as const, httpStatus: 429, status: "RESOURCE_EXHAUSTED", message: null, quota: [], retryAfterSeconds: null, retryDelaySeconds: null, errorName: null, causeCodes: [], bodyKind: "google_error" as const };
+  it("no quota detail but a Retry-After of about 20 hours (the 2026-11-13 free-tier answer): quota_exhausted, so the fallback is taken at once", () => {
+    expect(isHardQuota({ ...base, retryAfterSeconds: 72_000 })).toBe(true);
+    expect(isHardQuota({ ...base, retryDelaySeconds: 3_601 })).toBe(true);
+    expect(failureCategory({ ...base, retryAfterSeconds: 72_000 })).toBe("quota_exhausted");
+  });
+  it("a short wait, an hour exactly, or no wait at all stays a rate limit; the rule is for 429s only", () => {
+    expect(failureCategory({ ...base, retryAfterSeconds: 30 })).toBe("rate_limited");
+    expect(failureCategory({ ...base, retryAfterSeconds: 3_600 })).toBe("rate_limited");
+    expect(failureCategory(base)).toBe("rate_limited");
+    expect(isHardQuota({ ...base, httpStatus: 503, retryAfterSeconds: 72_000 })).toBe(false);
   });
 });
