@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
-import { ACTIVE_JOB_STATUSES, claimed, completed, isClaimable, type DocumentJob, type JobStep, type StepCompletion } from "@/domain/jobs";
+import { ACTIVE_JOB_STATUSES, claimed, completed, isClaimable, type DocumentJob, type JobStep, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import type { AuditEvent, Batch, OrderDraft } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras, DocumentStorage } from "../ports";
 import { decideDemoPass, decideProviderCall, decideReservation, usageDays, type DemoPassRequest, type ProviderUsage, type ReadingAttempt, type ReservationOutcome, type ReservationRequest, type VoiceKind, type VoiceReservationRequest } from "@/domain/reading-quota";
@@ -59,6 +59,8 @@ interface DbShape {
   /** D-117; files written earlier lack them and read as empty. */
   documentJobs?: Record<string, DocumentJob>;
   documentJobSteps?: Record<string, JobStep>;
+  /** D-118. */
+  runnerTicks?: RunnerTick[];
 }
 
 const EMPTY = (): DbShape => ({ batches: {}, orders: {}, extractions: {}, auditEvents: [], proposals: {}, transcriptions: {}, clarifications: {}, agentTasks: {} });
@@ -532,14 +534,14 @@ export class JsonFileRepository implements BatchRepository {
     });
   }
 
-  claimStep(filter: { jobId?: string; batchId?: string }, claimId: string, now: Date, leaseMs: number) {
+  claimStep(filter: { jobId?: string; batchId?: string; scope?: string }, claimId: string, now: Date, leaseMs: number) {
     return this.exclusive(async () => {
       const db = await this.read();
       const jobs = db.documentJobs ?? {};
       const due = Object.values(db.documentJobSteps ?? {})
         .filter((s) => {
           const job = jobs[s.jobId];
-          return job && ACTIVE_JOB_STATUSES.has(job.status) && (!filter.jobId || job.id === filter.jobId) && (!filter.batchId || job.batchId === filter.batchId) && isClaimable(s, now);
+          return job && ACTIVE_JOB_STATUSES.has(job.status) && (!filter.jobId || job.id === filter.jobId) && (!filter.batchId || job.batchId === filter.batchId) && (!filter.scope || job.runnerScope === filter.scope) && isClaimable(s, now);
         })
         .sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt) || a.seq - b.seq)[0];
       if (!due) return null;
@@ -579,6 +581,31 @@ export class JsonFileRepository implements BatchRepository {
       await this.write(db);
       return true;
     });
+  }
+
+  recordRunnerTick(tick: RunnerTick) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      (db.runnerTicks ??= []).push(tick);
+      await this.write(db);
+    });
+  }
+
+  purgeRunnerTicks(before: string) {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const kept = (db.runnerTicks ?? []).filter((t) => t.startedAt >= before);
+      const removed = (db.runnerTicks ?? []).length - kept.length;
+      if (removed) {
+        db.runnerTicks = kept;
+        await this.write(db);
+      }
+      return removed;
+    });
+  }
+
+  listRunnerTicks(limit: number) {
+    return this.exclusive(async () => [...((await this.read()).runnerTicks ?? [])].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, limit));
   }
 
   endJob(jobId: string, to: "cancelled" | "superseded" | "failed", now: Date, failureCategory: DocumentJob["failureCategory"] = null) {

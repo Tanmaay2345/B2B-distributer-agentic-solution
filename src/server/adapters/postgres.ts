@@ -3,7 +3,7 @@ import { SYNTHETIC_ORG_PREFIX } from "../synthetic-session";
 import type { Clarification, Proposal, Transcription } from "@/domain/actions";
 import { isActiveTask, type AgentTask } from "@/domain/agent";
 import type { ExtractionRecord } from "@/domain/extraction";
-import { claimed, completed, type DocumentJob, type JobStep, type StepCompletion } from "@/domain/jobs";
+import { claimed, completed, type DocumentJob, type JobStep, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import type { AuditEvent, Batch, EditLogEntry, OrderDraft, OrderLine } from "@/domain/types";
 import type { BatchRepository, BatchVersion, BatchWriteExtras } from "../ports";
 import { decideDemoPass, decideProviderCall, decideReservation, usageDays, type DemoPassDecision, type DemoPassRequest, type ProviderUsage, type ReadingAttempt, type ReservationDecision, type ReservationOutcome, type ReservationRequest, type UsageDay, type VoiceKind, type VoiceReservationRequest } from "@/domain/reading-quota";
@@ -786,9 +786,9 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
         if (active && String(active.id) !== supersede) return { ok: false as const, reason: "active" as const, activeJobId: String(active.id) };
         if (active) await this.endJobTx(tx, String(active.id), "superseded", job.createdAt, null);
         await tx`
-          insert into document_jobs (id, org_id, batch_id, status, failure_category, batch_claim_id, created_by, created_at, updated_at, quota_context, policy_version)
+          insert into document_jobs (id, org_id, batch_id, status, failure_category, batch_claim_id, created_by, runner_scope, created_at, updated_at, quota_context, policy_version)
           values (${job.id}::uuid, ${job.orgId}::uuid, ${job.batchId}::uuid, ${job.status}, ${job.failureCategory}, ${job.batchClaimId}, ${job.createdBy},
-                  ${job.createdAt}, ${job.updatedAt}, ${this.json(tx, job.quotaContext)}, ${job.policyVersion})`;
+                  ${job.runnerScope}, ${job.createdAt}, ${job.updatedAt}, ${this.json(tx, job.quotaContext)}, ${job.policyVersion})`;
         await this.insertStep(tx, first);
         return { ok: true as const };
       });
@@ -818,7 +818,7 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
     });
   }
 
-  async claimStep(filter: { jobId?: string; batchId?: string }, claimId: string, now: Date, leaseMs: number) {
+  async claimStep(filter: { jobId?: string; batchId?: string; scope?: string }, claimId: string, now: Date, leaseMs: number) {
     const at = now.toISOString();
     try {
       return await this.sql.begin(async (tx) => {
@@ -829,6 +829,7 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
           where j.status in ('queued', 'running')
             ${filter.jobId ? tx`and j.id = ${filter.jobId}::uuid` : tx``}
             ${filter.batchId ? tx`and j.batch_id = ${filter.batchId}::uuid` : tx``}
+            ${filter.scope ? tx`and j.runner_scope = ${filter.scope}` : tx``}
             and ((s.status = 'pending' and s.next_run_at <= ${at}::timestamptz) or (s.status = 'running' and s.lease_until < ${at}::timestamptz))
           order by s.next_run_at, s.seq
           limit 5`;
@@ -890,6 +891,30 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
     });
   }
 
+  async recordRunnerTick(t: RunnerTick) {
+    await this.sql`
+      insert into job_runner_ticks (id, trigger, started_at, finished_at, claimed, outcome, error_category, steps)
+      values (${t.id}::uuid, ${t.trigger}, ${t.startedAt}, ${t.finishedAt}, ${t.claimed}, ${t.outcome}, ${t.errorCategory}, ${this.json(this.sql, t.steps)})`;
+  }
+
+  async purgeRunnerTicks(before: string) {
+    return (await this.sql`delete from job_runner_ticks where started_at < ${before}::timestamptz returning id`).length;
+  }
+
+  async listRunnerTicks(limit: number) {
+    const rows = await this.sql`select * from job_runner_ticks order by started_at desc limit ${limit}`;
+    return rows.map((r) => ({
+      id: String(r.id),
+      trigger: r.trigger as RunnerTick["trigger"],
+      startedAt: iso(r.started_at),
+      finishedAt: iso(r.finished_at),
+      claimed: Number(r.claimed),
+      outcome: r.outcome as RunnerTick["outcome"],
+      errorCategory: (r.error_category as string | null) ?? null,
+      steps: (r.steps as RunnerTick["steps"]) ?? [],
+    }));
+  }
+
   async endJob(jobId: string, to: "cancelled" | "superseded" | "failed", now: Date, failureCategory: DocumentJob["failureCategory"] = null) {
     return this.sql.begin(async (tx) => {
       const [active] = await tx`select id from document_jobs where id = ${jobId}::uuid and status in ('queued', 'running') for update`.catch(invalidIdAsEmpty);
@@ -937,6 +962,7 @@ function toJob(r: Row): DocumentJob {
     failureCategory: (r.failure_category as DocumentJob["failureCategory"]) ?? null,
     batchClaimId: String(r.batch_claim_id),
     createdBy: String(r.created_by),
+    runnerScope: String(r.runner_scope),
     createdAt: iso(r.created_at),
     updatedAt: iso(r.updated_at),
     quotaContext: r.quota_context as DocumentJob["quotaContext"],

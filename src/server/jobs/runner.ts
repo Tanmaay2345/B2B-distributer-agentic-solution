@@ -24,6 +24,14 @@ export interface JobStepExecutor {
   abandon(claimed: ClaimedStep, reason: string): Promise<void>;
 }
 
+/** One step a dispatch worked on, for the scheduler's run history (ids and outcomes only). */
+export interface StepRun {
+  jobId: string;
+  step: ClaimedStep["step"]["step"];
+  attempt: number;
+  outcome: "succeeded" | "retry" | "failed" | "exhausted" | "claim_lost";
+}
+
 export interface JobRunnerTimings {
   /** How long a claim holds without a heartbeat. Longer than one paid reading (Gemini stops at 120 s). */
   leaseMs: number;
@@ -42,6 +50,8 @@ export class JobRunner {
     private executor: JobStepExecutor,
     private clock: { now: () => Date; newId: () => string },
     timings: Partial<JobRunnerTimings> = {},
+    /** This deployment's jobs only (D-118): a runner never claims a job another environment created. */
+    private scope: string = "default",
   ) {
     this.timings = { ...DEFAULT_JOB_TIMINGS, ...timings };
   }
@@ -56,10 +66,25 @@ export class JobRunner {
     return this.run(filter);
   }
 
+  /**
+   * Works through due steps of any job (the scheduler's entry point, D-118), bounded: at most `maxSteps` claims, and no
+   * new claim once `claimUntil` has passed (a step already started runs to its end, within its own time limit).
+   * Reports what each step ended with. Claims are atomic, so any number of dispatches may run at the same time.
+   */
+  async dispatch(limits: { maxSteps: number; claimUntil: number }): Promise<StepRun[]> {
+    const runs: StepRun[] = [];
+    while (runs.length < limits.maxSteps && this.clock.now().getTime() < limits.claimUntil) {
+      const claim = await this.repo.claimStep({ scope: this.scope }, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
+      if (!claim) break;
+      runs.push({ jobId: claim.job.id, step: claim.step.step, attempt: claim.step.attempt, outcome: await this.execute(claim) });
+    }
+    return runs;
+  }
+
   private async run(filter: { jobId?: string; batchId?: string }): Promise<number> {
     let ran = 0;
     while (ran < this.timings.maxStepsPerRun) {
-      const claim = await this.repo.claimStep(filter, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
+      const claim = await this.repo.claimStep({ ...filter, scope: this.scope }, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
       if (!claim) break;
       ran++;
       await this.execute(claim);
@@ -67,12 +92,12 @@ export class JobRunner {
     return ran;
   }
 
-  private async execute(claim: ClaimedStep): Promise<void> {
+  private async execute(claim: ClaimedStep): Promise<StepRun["outcome"]> {
     const { step, claimId } = claim;
     if (step.attempt > step.maxAttempts) {
       // Started too often without finishing (each start crashed or was cut off): stop here, say so on the document.
       await this.giveUp(claim, `the ${step.step.replace("_", " ")} step was interrupted ${step.attempt - 1} times`);
-      return;
+      return "exhausted";
     }
     let lost = false;
     const heartbeat = setInterval(() => {
@@ -96,7 +121,7 @@ export class JobRunner {
       if (step.attempt >= step.maxAttempts) {
         clearInterval(heartbeat);
         await this.giveUp(claim, `the ${step.step.replace("_", " ")} step failed ${step.attempt} times`);
-        return;
+        return "exhausted";
       }
       const wait = STEP_RETRY_BACKOFF_MS[Math.min(step.attempt - 1, STEP_RETRY_BACKOFF_MS.length - 1)];
       completion = { status: "retry", nextRunAt: new Date(this.clock.now().getTime() + wait).toISOString(), errorCategory: "step_error", errorMessage: message.slice(0, 500) };
@@ -108,7 +133,9 @@ export class JobRunner {
       // Another worker holds the step now (this one was too slow, or the job was cancelled or replaced): nothing of ours
       // was written to the job, and the document is protected by its own claim id.
       console.error("job step result not recorded: claim lost", step.step, step.attempt);
+      return "claim_lost";
     }
+    return completion.status === "succeeded" ? "succeeded" : completion.status === "retry" ? "retry" : "failed";
   }
 
   private async giveUp(claim: ClaimedStep, reason: string): Promise<void> {

@@ -6,7 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import type { ExtractionOutput } from "@/domain/extraction";
 import { JOB_POLICY_VERSION, newStep, type DocumentJob } from "@/domain/jobs";
 import type { Extractor } from "../ports";
-import { BatchService } from "../service";
+import { BatchService, DEFAULT_READING_LIMITS } from "../service";
 import { DEFAULT_JOB_TIMINGS } from "../jobs/runner";
 import { LocalDocumentStorage } from "./local";
 import { createTestDatabase, pgAdminUrl, type TestDatabase } from "./pg-test-db";
@@ -67,13 +67,15 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
 
   const service = (repo: PostgresRepository, read: () => Promise<ExtractionOutput>) => {
     const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: read };
-    return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, sleep: async () => {}, documentJobs: true });
+    // Wider concurrency and rate limits than Production's, so several documents can wait at once in one test organisation.
+    const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 50 }, organisation: { perDay: 500, perMinute: 100, concurrent: 50 }, user: { perDay: 500, perMinute: 100 } };
+    return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, sleep: async () => {}, documentJobs: true, readingLimits });
   };
   /** A stored document with a job whose first step is due, written directly (no reading). */
   const jobWithDueStep = async (repo: PostgresRepository, org = a) => {
     const s = service(repo, async () => SLIP).forActor(org);
     const batch = await s.upload({ bytes: PNG(++n), originalName: `slip-${n}.png` });
-    const job: DocumentJob = { id: randomUUID(), orgId: org.orgId, batchId: batch.id, status: "queued", failureCategory: null, batchClaimId: randomUUID(), createdBy: org.userId, createdAt: clock.toISOString(), updatedAt: clock.toISOString(), quotaContext: { demo: false, userId: org.userId, clientKey: `user:${org.userId}`, networkKey: null }, policyVersion: JOB_POLICY_VERSION };
+    const job: DocumentJob = { id: randomUUID(), orgId: org.orgId, batchId: batch.id, status: "queued", failureCategory: null, batchClaimId: randomUUID(), createdBy: org.userId, runnerScope: "default", createdAt: clock.toISOString(), updatedAt: clock.toISOString(), quotaContext: { demo: false, userId: org.userId, clientKey: `user:${org.userId}`, networkKey: null }, policyVersion: JOB_POLICY_VERSION };
     const step = newStep(job.id, org.orgId, "read_document", 1, randomUUID(), clock);
     expect(await repo.createJob(job, step)).toEqual({ ok: true });
     return { batch, job, step };
@@ -155,6 +157,37 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
       if (finished) expect(stored).toMatchObject({ job: { status: "needs_review" }, steps: [{ status: "succeeded" }] });
       else expect(stored).toMatchObject({ job: { status: "superseded" }, steps: [{ status: "cancelled" }] });
     }
+  });
+
+  it("three servers ticking at once over five waiting documents (D-118): each read once, saved once, runs recorded", async () => {
+    let reads = 0;
+    const read = async () => (reads++, SLIP);
+    const ids: string[] = [];
+    const uploader = service(pool(), read).forActor(a);
+    for (let i = 0; i < 5; i++) {
+      const doc = await uploader.upload({ bytes: PNG(++n), originalName: `wait-${n}.png` });
+      await uploader.startReading(doc.id, { allowPaid: true }); // the request ends before running the job
+      ids.push(doc.id);
+    }
+    const mine = new Set<string>();
+    for (const id of ids) for (const { job } of await db.repo.listJobs(a.orgId, id)) mine.add(job.id);
+    const servers = [service(pool(), read), service(pool(), read), service(pool(), read)];
+    const ticks = await Promise.all([...servers, ...servers].map((svc) => svc.dispatchJobs("scheduler")));
+    // Steps of these five documents (earlier tests in this file leave a few hand-made jobs that ticks also pick up).
+    const ours = () => ticks.flatMap((t) => t.steps).filter((st) => mine.has(st.jobId));
+    // Each tick stops at its own limit; more ticks finish whatever is left, as the next minutes would.
+    for (let i = 0; i < 3 && ours().length < 10; i++) ticks.push(...(await Promise.all(servers.map((svc) => svc.dispatchJobs("scheduler")))));
+    expect(ours()).toHaveLength(10);
+    expect(new Set(ours().map((st) => `${st.jobId}:${st.step}`)).size).toBe(10); // no step twice
+    expect(ours().every((st) => st.attempt === 1 && st.outcome === "succeeded")).toBe(true);
+    expect(reads).toBe(5);
+    for (const id of ids) {
+      expect((await uploader.view(id)).batch.status).toBe("in_review");
+      const [{ n: understood }] = await db.sql`select count(*)::int as n from audit_events where batch_id = ${id}::uuid and action = 'document_understood'`;
+      expect(understood).toBe(1);
+    }
+    const [{ n: recorded }] = await db.sql`select count(*)::int as n from job_runner_ticks`;
+    expect(recorded).toBe(ticks.length);
   });
 
   it("end to end: a request stops while saving; another server resumes it; one read, one save, the review as before", async () => {

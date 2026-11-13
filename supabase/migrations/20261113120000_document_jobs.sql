@@ -22,6 +22,9 @@ create table public.document_jobs (
   failure_category text,
   batch_claim_id text not null,
   created_by text not null,
+  -- Which deployment's runners may work on the job (D-118): production, preview or development. Preview and Production
+  -- share this database (D-070), so a runner claims only jobs of its own scope and never reads another one's documents.
+  runner_scope text not null check (runner_scope ~ '^[a-z][a-z0-9-]{0,39}$'),
   created_at timestamptz not null,
   updated_at timestamptz not null,
   -- Server-derived context for paid reading on a retry after a crash: demo flag and the keyed client/network hashes
@@ -32,6 +35,7 @@ create table public.document_jobs (
 create unique index document_jobs_one_active on public.document_jobs (batch_id) where status in ('queued', 'running');
 create index document_jobs_batch on public.document_jobs (batch_id, created_at desc);
 create index document_jobs_org on public.document_jobs (org_id, created_at desc);
+create index document_jobs_scope_active on public.document_jobs (runner_scope) where status in ('queued', 'running');
 
 create table public.document_job_steps (
   id uuid primary key,

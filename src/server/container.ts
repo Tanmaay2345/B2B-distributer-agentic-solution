@@ -275,6 +275,8 @@ export function getService(): BatchService {
       orgLimits: orgLimits(),
       // D-117: durable document jobs, only when explicitly turned on (needs the document_jobs migration).
       documentJobs: process.env.DOCUMENT_JOBS?.trim() === "on",
+      // D-118: Preview and Production share one database; each deployment's runners work only on its own jobs.
+      jobScope: jobScope(),
     });
   }
   return globalForService.batchService;
@@ -293,4 +295,10 @@ export function getAuthContext(): AuthContext {
   getService();
   if (!globalForService.authContext) throw new ConfigurationError("AUTH_MODE=supabase requires PERSISTENCE=supabase.");
   return globalForService.authContext;
+}
+
+/** The deployment's job scope (D-118): JOB_RUNNER_SCOPE, else Vercel's environment, else "development". */
+export function jobScope(env: NodeJS.ProcessEnv = process.env): string {
+  const chosen = (env.JOB_RUNNER_SCOPE ?? env.VERCEL_ENV ?? "development").trim().toLowerCase();
+  return /^[a-z][a-z0-9-]{0,39}$/.test(chosen) ? chosen : "development";
 }

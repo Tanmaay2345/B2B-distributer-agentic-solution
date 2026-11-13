@@ -18,8 +18,9 @@ import {
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
-import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type StepCompletion } from "@/domain/jobs";
+import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import { JobRunner, type JobRunnerTimings } from "./jobs/runner";
+import { JobDispatcher, type DispatchLimits } from "./jobs/dispatcher";
 import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import type { DemoPassDecision, ReadingLimits, ReservationDecision, ReservationOutcome, UsageDay, VoiceKind } from "@/domain/reading-quota";
 import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
@@ -419,6 +420,13 @@ export interface ServiceDeps {
    */
   documentJobs?: boolean;
   jobTimings?: Partial<JobRunnerTimings>;
+  /** How much one scheduler run may take on (D-118). */
+  dispatchLimits?: Partial<DispatchLimits>;
+  /**
+   * Which deployment this is, for document jobs (D-118): production, preview or development. Jobs are created with it and
+   * runners claim only jobs with it, because Preview and Production share one database (D-070).
+   */
+  jobScope?: string;
 }
 
 /** Result of a direct manual edit: applied immediately, or turned into a proposal that needs confirmation. */
@@ -567,6 +575,7 @@ export class BatchService {
   private inflightTranscriptions = new Map<string, Promise<Transcription>>();
   private lastPurge = 0;
   private runner: JobRunner;
+  private dispatcher: JobDispatcher;
 
   constructor(private deps: ServiceDeps) {
     this.now = deps.now ?? (() => new Date());
@@ -582,7 +591,23 @@ export class BatchService {
       { executeStep: (c) => this.executeJobStep(c), abandon: (c, reason) => this.abandonJob(c, reason) },
       { now: () => this.now(), newId: () => this.newId() },
       deps.jobTimings,
+      deps.jobScope ?? "default",
     );
+    this.dispatcher = new JobDispatcher(deps.repo, this.runner, { now: () => this.now(), newId: () => this.newId() }, () => deps.documentJobs === true, deps.dispatchLimits);
+  }
+
+  /**
+   * One scheduler run (D-118): works through due job steps of every organisation, bounded, and records the run. Called
+   * only by the signed internal tick endpoint; each step still checks that its job and its document share an
+   * organisation, and only BatchService writes documents.
+   */
+  dispatchJobs(trigger: "scheduler" | "manual" = "scheduler"): Promise<RunnerTick> {
+    return this.dispatcher.tick(trigger);
+  }
+
+  /** Whether readings run as durable jobs here (D-117). */
+  get documentJobsEnabled(): boolean {
+    return this.deps.documentJobs === true;
   }
 
   /** A view of the service bound to one actor (used by routes and tests). */
@@ -926,6 +951,7 @@ export class BatchService {
         failureCategory: null,
         batchClaimId: claimId,
         createdBy: actor.userId,
+        runnerScope: this.deps.jobScope ?? "default",
         createdAt: at,
         updatedAt: at,
         // Server-derived, the same values a reservation stores (D-084): what a retry after a crash needs to reserve again.

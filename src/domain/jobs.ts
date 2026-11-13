@@ -50,6 +50,8 @@ export interface DocumentJob {
   /** The document's D-115 claim id: only this job may save a reading on that claim. */
   batchClaimId: string;
   createdBy: string;
+  /** Which deployment's runners may work on it (D-118): Preview and Production share one database. */
+  runnerScope: string;
   createdAt: string;
   updatedAt: string;
   quotaContext: JobQuotaContext;
@@ -175,4 +177,17 @@ export function jobSummary(job: DocumentJob, steps: JobStep[]): JobSummary {
     updatedAt: job.updatedAt,
     steps: [...steps].sort((a, b) => a.seq - b.seq).map((s) => ({ step: s.step, status: s.status, attempt: s.attempt, maxAttempts: s.maxAttempts, errorCategory: s.errorCategory, startedAt: s.startedAt, finishedAt: s.finishedAt })),
   };
+}
+
+/** One scheduler run of the job runner (D-118): what woke it, how long, which steps it worked on and how they ended. */
+export interface RunnerTick {
+  id: string;
+  trigger: "scheduler" | "manual";
+  startedAt: string;
+  finishedAt: string;
+  claimed: number;
+  /** ok: worked on steps; idle: nothing was due; error: the run itself failed (e.g. the database); disabled: jobs off. */
+  outcome: "ok" | "idle" | "error" | "disabled";
+  errorCategory: string | null;
+  steps: { jobId: string; step: JobStepName; attempt: number; outcome: string }[];
 }
