@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { POLL_BACKOFF_MS, POLL_INTERVAL_MS, POLL_TIMEOUT_MS, isNotOlder, startStatusPoller, type ConnectionState } from "./status-poller";
+import { POLL_BACKOFF_MS, POLL_INTERVAL_MS, POLL_TIMEOUT_MS, isFatalPollError, isNotOlder, startStatusPoller, type ConnectionState } from "./status-poller";
 
 /**
  * D-112: in D-110 one status request stalled in the browser for 74 s and every later check joined it, so the page
@@ -224,6 +224,11 @@ describe("status checks while a document is read (D-112)", () => {
     expect(poller.stopped).toBe(true);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(server.calls).toHaveLength(1);
+  });
+
+  it("which answers end checking: signed out, demo pass gone, no access, document removed; network and server errors do not", () => {
+    for (const code of ["UNAUTHENTICATED", "DEMO_PASS_REQUIRED", "FORBIDDEN", "NOT_FOUND"]) expect(isFatalPollError(code)).toBe(true);
+    for (const code of ["NETWORK", "INTERNAL", "RATE_LIMITED", undefined]) expect(isFatalPollError(code)).toBe(false);
   });
 
   it("a slower, older answer never replaces a newer one on screen", () => {

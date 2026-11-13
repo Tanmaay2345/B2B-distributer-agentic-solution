@@ -52,6 +52,10 @@ export const POLL_TIMEOUT_MS = 8000;
 export const POLL_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
 export const POLL_LOST_AFTER = 4;
 
+/** Server answers that checking again cannot change: signed out, demo pass gone, no access, document removed. */
+const FATAL_CODES = new Set(["UNAUTHENTICATED", "DEMO_PASS_REQUIRED", "FORBIDDEN", "NOT_FOUND"]);
+export const isFatalPollError = (code: string | undefined): boolean => code !== undefined && FATAL_CODES.has(code);
+
 export interface StatusPoller {
   /** Check now unless a check is already running (never two at once). */
   checkNow: () => void;

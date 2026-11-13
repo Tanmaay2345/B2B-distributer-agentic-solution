@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, STATUS_LABEL, api, newRequestId, postJson } from "@/components/api";
-import { POLL_TIMEOUT_MS, isNotOlder, startStatusPoller, type ConnectionState, type StatusPoller } from "@/components/status-poller";
+import { POLL_TIMEOUT_MS, isFatalPollError, isNotOlder, startStatusPoller, type ConnectionState, type StatusPoller } from "@/components/status-poller";
 import { ActivityPanel } from "@/components/activity";
 import { ErrorNote, WaitingProposals } from "@/components/assistant";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -228,7 +228,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
       isTerminal: (v) => !POLL_STATUSES.has(v.batch.status),
       onValue: (v) => setView((prev) => (isNotOlder(prev?.batch, v.batch) ? v : prev)),
       onConnection: setConnection,
-      isFatal: (e) => (e as ApiError).code === "UNAUTHENTICATED" || (e as ApiError).code === "NOT_FOUND", // checking again cannot help
+      isFatal: (e) => isFatalPollError((e as ApiError).code), // checking again cannot help
       onFatal: (e) => setError({ message: (e as ApiError).message, code: (e as ApiError).code }),
     });
     poller.current = p;
