@@ -216,6 +216,55 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
     expect(recorded).toBe(ticks.length);
   });
 
+  it("D-128 queue: six documents from two distributors, two reading slots, three servers: none refused, at most two read at once, each read once", async () => {
+    let active = 0;
+    let most = 0;
+    let reads = 0;
+    const read = async () => {
+      reads++;
+      active++;
+      most = Math.max(most, active);
+      await new Promise((r) => setTimeout(r, 40)); // long enough for the servers' runs to overlap
+      active--;
+      return SLIP;
+    };
+    const limited = (repo: PostgresRepository) => {
+      const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: read };
+      const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 2 }, organisation: { perDay: 500, perMinute: 100, concurrent: 2 }, user: { perDay: 500, perMinute: 100 } };
+      return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, random: () => 0, sleep: async () => {}, documentJobs: true, readingLimits });
+    };
+    const ids: { org: typeof a; id: string }[] = [];
+    for (const org of [a, b, a, b, a, b]) {
+      const s = limited(pool()).forActor(org);
+      const doc = await s.upload({ bytes: PNG(++n), originalName: `queue-${n}.png` });
+      const started = await s.startReading(doc.id, { allowPaid: true }); // never refused: over the limit, it waits
+      expect(started.batch.status).toBe("extracting");
+      ids.push({ org, id: doc.id });
+    }
+    const queuedAtStart = (await Promise.all(ids.map(async ({ org, id }) => (await limited(pool()).forActor(org).view(id)).progress.some((e) => e.kind === "reading_queued")))).filter(Boolean).length;
+    expect(queuedAtStart).toBe(4); // two took the slots at once, four wait
+    const servers = [limited(pool()), limited(pool()), limited(pool())];
+    for (let round = 0; round < 12; round++) {
+      await Promise.all(servers.map((svc) => svc.dispatchJobs("scheduler")));
+      const open = await Promise.all(ids.map(async ({ org, id }) => (await servers[0].forActor(org).view(id)).batch.status === "extracting"));
+      if (!open.some(Boolean)) break;
+      clock = new Date(clock.getTime() + 6_000); // the queue's next try
+    }
+    expect(reads).toBe(6);
+    expect(most).toBeLessThanOrEqual(2);
+    for (const { org, id } of ids) {
+      const s = servers[0].forActor(org);
+      expect((await s.view(id)).batch.status).toBe("in_review");
+      const [job] = await s.jobs(id);
+      expect(job.steps.find((x) => x.step === "read_document")).toMatchObject({ status: "succeeded", attempt: 1 });
+      const [{ n: understood }] = await db.sql`select count(*)::int as n from audit_events where batch_id = ${id}::uuid and action = 'document_understood'`;
+      expect(understood).toBe(1);
+      // Each distributor's jobs are its own.
+      const [{ org_id }] = await db.sql`select org_id from document_jobs where batch_id = ${id}::uuid`;
+      expect(org_id).toBe(org.orgId);
+    }
+  });
+
   it("end to end: a request stops while saving; another server resumes it; one read, one save, the review as before", async () => {
     let reads = 0;
     const read = async () => (reads++, SLIP);

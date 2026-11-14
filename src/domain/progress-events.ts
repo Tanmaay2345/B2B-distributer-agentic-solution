@@ -23,6 +23,7 @@ export const PROGRESS_EVENTS_VERSION = 1;
 
 export type ProgressEvent =
   | Base<"received">
+  | (Base<"reading_queued"> & { since: string })
   | (Base<"reading_started"> & { reader: Reader; retry: boolean })
   | (Base<"reading_waiting"> & { retryAt: string; reason: FailureReason })
   | (Base<"fallback_started"> & { reason: FailureReason })
@@ -115,14 +116,17 @@ function stageEvents(batch: Batch, id: (...p: (string | number)[]) => string, ad
 interface ReadOutcomeLike {
   result?: { output?: { retailer_groups?: { retailer_name?: { raw?: string | null; value?: string | null }; rows?: unknown[] }[]; unassigned_rows?: unknown[] } } | null;
   failure?: { category?: string } | null;
+  providerCalled?: boolean;
   consolidation?: { adopted?: number; notes?: number };
 }
 
 function jobEvents(job: { job: DocumentJob; steps: JobStep[] }, id: (...p: (string | number)[]) => string, add: (e: ProgressEvent) => void) {
   const steps = [...job.steps].sort((a, b) => a.seq - b.seq);
-  const started = (s: JobStep) => s.history[0]?.startedAt ?? s.startedAt;
+  // D-128: a wait for a reading slot is not a start and not a retry; only real attempts count.
+  const real = (s: JobStep) => s.history.filter((h) => h.outcome !== "deferred");
+  const started = (s: JobStep) => real(s)[0]?.startedAt ?? (s.history.length ? null : s.startedAt);
   const retries = (s: JobStep, what: "reading" | "checks" | "saving") => {
-    for (const h of s.history.slice(1)) add({ id: id(s.id, "attempt", h.attempt), kind: "step_retrying", at: h.startedAt, what, attempt: h.attempt });
+    for (const h of real(s).slice(1)) add({ id: id(s.id, "attempt", h.attempt), kind: "step_retrying", at: h.startedAt, what, attempt: h.attempt });
   };
   const agents = steps.filter((s) => s.step === "identify_retailer" || s.step === "recognise_products");
   for (const s of steps) {
@@ -139,9 +143,12 @@ function jobEvents(job: { job: DocumentJob; steps: JobStep[] }, id: (...p: (stri
         const why = (before?.output as ReadOutcomeLike | null)?.failure?.category;
         add({ id: id(s.id, "waiting"), kind: "reading_waiting", at: before?.finishedAt ?? s.nextRunAt, retryAt: s.nextRunAt, reason: reasonOf(why) });
       }
-      if (at) add({ id: id(s.id, "started"), kind: "reading_started", at, reader, retry: s.stepKey === "delayed" });
-      retries(s, "reading");
+      if (s.input.queued === true || s.history.some((h) => h.outcome === "deferred")) add({ id: id(s.id, "queued"), kind: "reading_queued", at: job.job.createdAt, since: job.job.createdAt });
       const out = s.status === "succeeded" ? (s.output as ReadOutcomeLike | null) : null;
+      // A read the limits refused never reached the reader: it is not reported as started (D-128).
+      const refused = out?.failure?.category === "limit_refused" && out.providerCalled !== true;
+      if (at && !refused) add({ id: id(s.id, "started"), kind: "reading_started", at, reader, retry: s.stepKey === "delayed" });
+      retries(s, "reading");
       const groups = out?.result?.output?.retailer_groups;
       if (out?.result && s.finishedAt) {
         const lines = (groups ?? []).reduce((n, g) => n + (g.rows?.length ?? 0), 0) + (out.result.output?.unassigned_rows?.length ?? 0);

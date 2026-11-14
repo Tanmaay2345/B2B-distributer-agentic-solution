@@ -74,8 +74,11 @@ export interface StepAttempt {
   claimId: string;
   startedAt: string;
   endedAt: string | null;
-  /** succeeded / failed / retry / lease_expired (the worker stopped renewing; another took over) / exhausted. */
-  outcome: "succeeded" | "failed" | "retry" | "lease_expired" | "exhausted" | null;
+  /**
+   * succeeded / failed / retry / lease_expired (the worker stopped renewing; another took over) / exhausted /
+   * deferred (D-128: waiting its turn under the reading limits; not an attempt, so it uses none up).
+   */
+  outcome: "succeeded" | "failed" | "retry" | "lease_expired" | "exhausted" | "deferred" | null;
   detail: string | null;
 }
 
@@ -116,7 +119,14 @@ export interface ClaimedStep {
 /** A step's end, written only while the worker still holds its claim. */
 export type StepCompletion =
   | { status: "succeeded"; output: unknown; outputSchema: string; next?: JobStep | JobStep[]; job?: { status?: JobStatus; failureCategory?: DocumentJob["failureCategory"]; path?: JobPath } }
-  | { status: "retry"; nextRunAt: string; errorCategory: string; errorMessage: string }
+  | {
+      status: "retry";
+      nextRunAt: string;
+      errorCategory: string;
+      errorMessage: string;
+      /** D-128: the step only waited its turn (queued under the limits): the attempt is given back, never used up. */
+      deferred?: boolean;
+    }
   | { status: "failed"; errorCategory: string; errorMessage: string; job: { status: JobStatus; failureCategory?: DocumentJob["failureCategory"] } };
 
 export function newStep(jobId: string, orgId: string, step: JobStepName, seq: number, id: string, now: Date, input: Record<string, unknown> = {}, opts: { stepKey?: string; dependsOn?: string[]; nextRunAt?: Date } = {}): JobStep {
@@ -179,7 +189,19 @@ export function completed(step: JobStep, c: StepCompletion, now: Date): JobStep 
   const at = now.toISOString();
   const close = (outcome: StepAttempt["outcome"], detail: string | null) => step.history.map((h) => (h.claimId === step.claimId && h.endedAt === null ? { ...h, endedAt: at, outcome, detail } : h));
   if (c.status === "succeeded") return { ...step, status: "succeeded", claimId: null, leaseUntil: null, finishedAt: at, output: c.output, outputSchema: c.outputSchema, errorCategory: null, errorMessage: null, history: close("succeeded", null) };
-  if (c.status === "retry") return { ...step, status: "pending", claimId: null, leaseUntil: null, nextRunAt: c.nextRunAt, errorCategory: c.errorCategory, errorMessage: c.errorMessage.slice(0, 500), history: close("retry", c.errorCategory) };
+  if (c.status === "retry") {
+    return {
+      ...step,
+      status: "pending",
+      claimId: null,
+      leaseUntil: null,
+      nextRunAt: c.nextRunAt,
+      attempt: c.deferred ? Math.max(0, step.attempt - 1) : step.attempt,
+      errorCategory: c.errorCategory,
+      errorMessage: c.errorMessage.slice(0, 500),
+      history: close(c.deferred ? "deferred" : "retry", c.errorCategory),
+    };
+  }
   return { ...step, status: "failed", claimId: null, leaseUntil: null, finishedAt: at, errorCategory: c.errorCategory, errorMessage: c.errorMessage.slice(0, 500), history: close("failed", c.errorCategory) };
 }
 

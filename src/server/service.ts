@@ -190,6 +190,22 @@ export const READING_SAVE_ATTEMPTS = 3;
 export const FALLBACK_DELAY_MS = 4 * 60 * 1000;
 /** D-123: more retailer sections than this on one slip: saved as read, without the section agents. */
 export const MAX_SECTION_AGENTS = 20;
+/** D-128: a queued reading is tried again no sooner than this, growing per wait up to QUEUE_MAX_BACKOFF_MS. */
+export const QUEUE_MIN_WAIT_MS = 5_000;
+export const QUEUE_MAX_BACKOFF_MS = 60_000;
+/** D-128: a reading waits in the queue at most this long, then ends as refused (with the reason), never silently. */
+export const QUEUE_MAX_WAIT_MS = 30 * 60 * 1000;
+/** D-128: limits that free up by themselves within minutes; a daily or token cap does not. */
+export function isTemporaryRefusal(d: Extract<ReservationDecision, { ok: false }>): boolean {
+  return d.window === "concurrent" || d.window === "minute";
+}
+/**
+ * D-128: what a NEW reading may queue for. The document's own concurrency limit at the start means it is already being
+ * read (another reservation holds it): refused as "already being read", as before, never queued behind itself.
+ */
+export function queueableAtStart(d: Extract<ReservationDecision, { ok: false }>): boolean {
+  return isTemporaryRefusal(d) && d.scope !== "document";
+}
 /** D-124: a reading's job and drafts are looked up for its progress events until this long after it ended. */
 export const PROGRESS_WINDOW_MS = 10 * 60 * 1000;
 export const READING_SAVE_BACKOFF_MS = [1000, 3000] as const;
@@ -433,6 +449,8 @@ export interface ServiceDeps {
   /** User ids allowed to see the usage report (D-085). Empty: nobody. */
   usageAdmins?: ReadonlySet<string>;
   now?: () => Date;
+  /** D-128: jitter for queue waits (0–1); injected in tests. */
+  random?: () => number;
   newId?: () => string;
   /** Waits between attempts to save a reading's outcome (D-115); replaced in tests. */
   sleep?: (ms: number) => Promise<void>;
@@ -605,6 +623,7 @@ function fromChosenValue(value: string, carry: Carry): Interpretation {
  */
 export class BatchService {
   private now: () => Date;
+  private random: () => number;
   private newId: () => string;
   private sleep: (ms: number) => Promise<void>;
   private limiter: RateLimiter;
@@ -619,6 +638,7 @@ export class BatchService {
 
   constructor(private deps: ServiceDeps) {
     this.now = deps.now ?? (() => new Date());
+    this.random = deps.random ?? Math.random;
     this.newId = deps.newId ?? (() => crypto.randomUUID());
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.limiter = new RateLimiter(deps.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE, this.now);
@@ -807,7 +827,7 @@ export class BatchService {
    * The gate to paid reading (D-084): a reservation first, then the claim. A document that cannot be read takes no
    * quota, and a lost claim gives its reservation back. Free readers need neither.
    */
-  private async beginReading(actor: Actor | null, batchId: string): Promise<{ started: Batch; reservationId: string | null }> {
+  private async beginReading(actor: Actor | null, batchId: string, opts: { queueable?: boolean } = {}): Promise<{ started: Batch; reservationId: string | null; queuedUntil?: string }> {
     if (!this.extractionInfo().external) return { started: await this.claimExtraction(batchId), reservationId: null };
     const batch = await this.requireBatch(actor, batchId);
     try {
@@ -824,7 +844,18 @@ export class BatchService {
     } catch (error) {
       throw this.quotaUnavailable(error);
     }
-    if (!decision.ok) throw await this.quotaRefused(decision, request.demo);
+    if (!decision.ok) {
+      // D-128: with durable jobs, a reading over a temporary limit (too many at once, too many this minute) waits its
+      // turn in the queue instead of being refused; a daily or token cap still refuses, since waiting cannot help today.
+      // A place under a concurrency limit can free at any moment (a reading ends), so the queue tries again soon; the
+      // limit's own time only counts for a per-minute window.
+      if (opts.queueable && queueableAtStart(decision)) {
+        const soon = this.now().getTime() + QUEUE_MIN_WAIT_MS;
+        const at = decision.window === "minute" && decision.retryAt ? Math.max(soon, Date.parse(decision.retryAt)) : soon;
+        return { started: await this.claimExtraction(batchId), reservationId: null, queuedUntil: new Date(at).toISOString() };
+      }
+      throw await this.quotaRefused(decision, request.demo);
+    }
     try {
       return { started: await this.claimExtraction(batchId), reservationId };
     } catch (error) {
@@ -985,7 +1016,7 @@ export class BatchService {
    * to (it was claimed again just now) is marked superseded in the same write.
    */
   private async enqueueReading(actor: Actor, batchId: string): Promise<{ started: Batch; job: DocumentJob }> {
-    const { started, reservationId } = await this.beginReading(actor, batchId);
+    const { started, reservationId, queuedUntil } = await this.beginReading(actor, batchId, { queueable: true });
     const orgId = orgOf(started);
     const claimId = started.extraction?.claimId;
     try {
@@ -1009,7 +1040,8 @@ export class BatchService {
         policyVersion: JOB_POLICY_VERSION,
         path: "primary",
       };
-      const first = newStep(job.id, orgId, "read_document", 1, this.newId(), now, { reservationId });
+      // Queued (D-128): no reservation yet; the step reserves when its turn comes.
+      const first = newStep(job.id, orgId, "read_document", 1, this.newId(), now, queuedUntil ? { reservationId: null, queued: true } : { reservationId }, queuedUntil ? { nextRunAt: new Date(queuedUntil) } : {});
       const active = (await this.deps.repo.listJobs(orgId, batchId)).find((j) => ACTIVE_JOB_STATUSES.has(j.job.status));
       const created = await this.deps.repo.createJob(job, first, active?.job.id);
       if (!created.ok) throw new ServiceError("INVALID_STATE", "This document is already being read.");
@@ -1033,9 +1065,21 @@ export class BatchService {
     if (step.step === "read_document" || step.step === "fallback_read") {
       // The first read uses the reservation made when the reading was started; every later read (a restart after a crash,
       // the delayed retry, the fallback) reserves its own under the same limits.
-      const first = step.step === "read_document" && step.stepKey === "" && step.attempt === 1;
+      const first = step.step === "read_document" && step.stepKey === "" && step.attempt === 1 && step.input.queued !== true;
       if (step.stepKey === "delayed" || step.step === "fallback_read") await this.keepReadingAlive(batch.id, job.batchClaimId);
-      const reserved = first ? ((step.input.reservationId as string | null | undefined) ?? null) : await this.reserveForJob(job, step);
+      let reserved: string | null | ServiceError;
+      if (first) reserved = (step.input.reservationId as string | null | undefined) ?? null;
+      else {
+        const r = await this.reserveForJob(job, step);
+        if (typeof r === "object" && r !== null && "refused" in r) {
+          // Measured from this step's first try (a later read of the job — the delayed retry, the fallback — has its own wait).
+          const waitedMs = this.now().getTime() - Date.parse(step.history[0]?.startedAt ?? job.createdAt);
+          // D-128: over a temporary limit, the read waits its turn (the attempt is given back), for at most
+          // QUEUE_MAX_WAIT_MS; then, or for a daily or token cap, it ends as refused, with the reason, never silently.
+          if (isTemporaryRefusal(r.refused) && waitedMs < QUEUE_MAX_WAIT_MS) return this.deferRead(step, r.refused);
+          reserved = waitedMs >= QUEUE_MAX_WAIT_MS ? new ServiceError("RATE_LIMITED", `Too many documents were waiting to be read, and this one waited ${Math.round(waitedMs / 60000)} minutes. Retry it, or enter it manually.`) : await this.quotaRefused(r.refused, job.quotaContext.demo);
+        } else reserved = r as string | null;
+      }
       const fallback = step.step === "fallback_read" ? this.deps.fallbackDocumentReader : undefined;
       if (step.step === "fallback_read" && !fallback) return { status: "failed", errorCategory: "not_configured", errorMessage: "The fallback reader is not configured.", job: { status: "failed", failureCategory: "not_configured" } };
       let read: ReadOutcome =
@@ -1171,7 +1215,7 @@ export class BatchService {
    * document's one reading slot (otherwise the restart would be refused until that reservation's lease ran out). It
    * stays counted (`failed`): its request may have been billed.
    */
-  private async reserveForJob(job: DocumentJob, step: JobStep): Promise<string | null | ServiceError> {
+  private async reserveForJob(job: DocumentJob, step: JobStep): Promise<string | null | { refused: Extract<ReservationDecision, { ok: false }> }> {
     if (!this.extractionInfo().external) return null;
     // The interrupted previous attempt of THIS step, if any (the first read's attempt 1 used the reservation from the start).
     const previous = step.attempt === 1 ? null : step.attempt === 2 && step.input.reservationId ? (step.input.reservationId as string) : attemptReservationId(step.id, step.attempt - 1);
@@ -1181,8 +1225,24 @@ export class BatchService {
     const id = attemptReservationId(step.id, step.attempt);
     const request = { ...this.quotaRequest(actor, job.orgId), id, batchId: job.batchId };
     const decision = await this.deps.repo.reserveReading(request); // unavailable: thrown, the runner tries again later
-    if (!decision.ok) return this.quotaRefused(decision, q.demo);
+    if (!decision.ok) return { refused: decision };
     return id;
+  }
+
+  /**
+   * D-128: the read waits its turn. It is tried again when the limit says a place frees (at least QUEUE_MIN_WAIT_MS,
+   * growing with each wait up to QUEUE_MAX_BACKOFF_MS, with jitter so waiting readings do not all retry at once), and
+   * the document's reading time is refreshed so the wait is not taken for a stuck reading.
+   */
+  private async deferRead(step: JobStep, decision: Extract<ReservationDecision, { ok: false }>): Promise<StepCompletion> {
+    const now = this.now().getTime();
+    const waits = step.history.filter((h) => h.outcome === "deferred").length;
+    const backoff = Math.min(QUEUE_MAX_BACKOFF_MS, QUEUE_MIN_WAIT_MS * 2 ** waits);
+    const asked = decision.window === "minute" && decision.retryAt ? Date.parse(decision.retryAt) - now : 0;
+    const wait = Math.min(QUEUE_MAX_BACKOFF_MS, Math.max(backoff, asked)) + Math.floor(this.random() * 2000);
+    const job = await this.deps.repo.getJob(step.jobId);
+    if (job) await this.keepReadingAlive(job.job.batchId, job.job.batchClaimId);
+    return { status: "retry", deferred: true, nextRunAt: new Date(now + wait).toISOString(), errorCategory: "queued", errorMessage: `Waiting for a reading slot (${decision.scope} ${decision.window} limit).` };
   }
 
   /** The runner gave up on a step: the document says the reading stopped, unless it is no longer this job's. */

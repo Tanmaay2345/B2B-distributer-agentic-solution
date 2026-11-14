@@ -1002,7 +1002,7 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
       if (!row) return false;
       const step = completed(toStep(row), completion, now);
       await tx`
-        update document_job_steps set status = ${step.status}, claim_id = null, lease_until = null, next_run_at = ${step.nextRunAt},
+        update document_job_steps set status = ${step.status}, attempt = ${step.attempt}, claim_id = null, lease_until = null, next_run_at = ${step.nextRunAt},
           finished_at = ${step.finishedAt}, output = ${this.json(tx, step.output)}, output_schema = ${step.outputSchema},
           error_category = ${step.errorCategory}, error_message = ${step.errorMessage}, history = ${this.json(tx, step.history)}
         where id = ${stepId}::uuid`;
