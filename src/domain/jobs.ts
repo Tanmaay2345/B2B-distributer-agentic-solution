@@ -55,7 +55,8 @@ export interface DocumentJob {
   orgId: string;
   batchId: string;
   status: JobStatus;
-  failureCategory: ExtractionFailureCategory | "job_step_exhausted" | null;
+  /** D-130 adds job_input_invalid / job_output_invalid: a worker's contract was broken (a defect; never retried). */
+  failureCategory: ExtractionFailureCategory | "job_step_exhausted" | "job_input_invalid" | "job_output_invalid" | null;
   /** The document's D-115 claim id: only this job may save a reading on that claim. */
   batchClaimId: string;
   createdBy: string;

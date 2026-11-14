@@ -1,4 +1,5 @@
-import { STEP_RETRY_BACKOFF_MS, type ClaimedStep, type StepCompletion } from "@/domain/jobs";
+import { STEP_RETRY_BACKOFF_MS, type ClaimedStep, type JobStepName, type StepCompletion } from "@/domain/jobs";
+import { WORKERS, checkInput, checkOutput } from "@/domain/workers";
 import type { BatchRepository } from "../ports";
 
 /**
@@ -40,6 +41,16 @@ export interface JobRunnerTimings {
   maxStepsPerRun: number;
   /** Steps of one call running at the same time (D-121): independent steps, e.g. one per retailer section. */
   parallelSteps: number;
+  /** D-130: replaces a step's own time limit (WORKERS[step].timeoutMs); tests use short ones. */
+  stepTimeoutMs?: Partial<Record<JobStepName, number>>;
+}
+
+/** D-130: a step that ran past its time limit. Its work may still finish; nothing it returns is recorded. */
+export class StepTimeoutError extends Error {
+  constructor(readonly step: JobStepName, readonly ms: number) {
+    super(`the ${step.replace("_", " ")} step did not finish within ${Math.round(ms / 1000)} s`);
+    this.name = "StepTimeoutError";
+  }
 }
 
 export const DEFAULT_JOB_TIMINGS: JobRunnerTimings = { leaseMs: 3 * 60 * 1000, heartbeatMs: 30 * 1000, maxStepsPerRun: 40, parallelSteps: 4 };
@@ -139,6 +150,14 @@ export class JobRunner {
       await this.giveUp(claim, `the ${step.step.replace("_", " ")} step was interrupted ${step.attempt - 1} times`);
       return "exhausted";
     }
+    // D-130: the worker's contract. An input it does not accept is a defect, not trouble a retry could fix: the job
+    // stops here, the document says so, and nothing runs on the bad input.
+    const input = checkInput(step.step, step.input);
+    if (!input.ok) {
+      console.error("job step input refused", step.step, input.problem);
+      await this.giveUp(claim, `the ${step.step.replace("_", " ")} step was given input it does not accept`, "job_input_invalid");
+      return "failed";
+    }
     let lost = false;
     const heartbeat = setInterval(() => {
       const until = new Date(this.clock.now().getTime() + this.timings.leaseMs).toISOString();
@@ -150,8 +169,13 @@ export class JobRunner {
         .catch(() => undefined); // a missed renewal is not fatal: the next one or the end will tell
     }, this.timings.heartbeatMs);
     let completion: StepCompletion;
+    const limit = this.timings.stepTimeoutMs?.[step.step] ?? WORKERS[step.step].timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      completion = await this.executor.executeStep(claim);
+      completion = await Promise.race([
+        this.executor.executeStep(claim),
+        new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new StepTimeoutError(step.step, limit)), limit))),
+      ]);
     } catch (error) {
       // Only the error's class and code are stored (members of the organisation can read job steps): a database or
       // storage message can carry values, never the provider's text, which readings already reduce to categories.
@@ -164,9 +188,21 @@ export class JobRunner {
         return "exhausted";
       }
       const wait = STEP_RETRY_BACKOFF_MS[Math.min(step.attempt - 1, STEP_RETRY_BACKOFF_MS.length - 1)];
-      completion = { status: "retry", nextRunAt: new Date(this.clock.now().getTime() + wait).toISOString(), errorCategory: "step_error", errorMessage: message.slice(0, 500) };
+      // A timed-out step is abandoned: this completion releases its claim, so whatever it returns later is refused.
+      const timedOut = error instanceof StepTimeoutError;
+      completion = { status: "retry", nextRunAt: new Date(this.clock.now().getTime() + wait).toISOString(), errorCategory: timedOut ? "step_timeout" : "step_error", errorMessage: (timedOut ? error.message : message).slice(0, 500) };
     } finally {
       clearInterval(heartbeat);
+      clearTimeout(timer);
+    }
+    // D-130: an output outside the worker's contract is never recorded or passed on.
+    if (completion.status === "succeeded") {
+      const out = checkOutput(step.step, completion.outputSchema, completion.output);
+      if (!out.ok) {
+        console.error("job step output refused", step.step, out.problem);
+        await this.giveUp(claim, `the ${step.step.replace("_", " ")} step produced a result it may not produce`, "job_output_invalid");
+        return "failed";
+      }
     }
     const saved = await this.repo.completeStep(step.id, claimId, completion, this.clock.now());
     if (!saved || lost) {
@@ -178,8 +214,8 @@ export class JobRunner {
     return completion.status === "succeeded" ? "succeeded" : completion.status === "retry" ? "retry" : "failed";
   }
 
-  private async giveUp(claim: ClaimedStep, reason: string): Promise<void> {
+  private async giveUp(claim: ClaimedStep, reason: string, category: "job_step_exhausted" | "job_input_invalid" | "job_output_invalid" = "job_step_exhausted"): Promise<void> {
     await this.executor.abandon(claim, reason).catch((e) => console.error("abandoned job not recorded on the document", e instanceof Error ? e.name : "unknown"));
-    await this.repo.completeStep(claim.step.id, claim.claimId, { status: "failed", errorCategory: "job_step_exhausted", errorMessage: reason, job: { status: "failed", failureCategory: "job_step_exhausted" } }, this.clock.now());
+    await this.repo.completeStep(claim.step.id, claim.claimId, { status: "failed", errorCategory: category, errorMessage: reason, job: { status: "failed", failureCategory: category } }, this.clock.now());
   }
 }
