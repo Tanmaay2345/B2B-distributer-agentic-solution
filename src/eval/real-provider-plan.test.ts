@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { testFaultFor } from "@/server/extractors/test-faults";
-import { bytesFor, expectedFor, REAL_CASES, realRunCeiling, sameKeyAsEnvFile } from "./real-provider-plan";
+import { bytesFor, expectedFor, providerKeysProblem, REAL_CASES, realRunCeiling, sameKeyAsEnvFile } from "./real-provider-plan";
 import { expectedOutput, loadCases } from "./synthetic";
 
 /** D-142: the real-provider plan (no provider is called here). */
@@ -48,5 +48,23 @@ describe("the real-provider plan (D-142)", () => {
     expect(sameKeyAsEnvFile(`GEMINI_API_KEY=placeholder-key-not-real-0002`, key)).toBe(false);
     expect(sameKeyAsEnvFile(`GEMINI_API_KEY=`, key)).toBe(false);
     expect(sameKeyAsEnvFile(`NOTHING=here`, key)).toBe(false);
+  });
+
+  it("the keys used must be exactly those in .env.providers.local, never a value from the shell, never .env.local's Gemini key", () => {
+    const G = "placeholder-gemini-not-real-0004";
+    const V = "placeholder-vision-not-real-0004";
+    const file = `GEMINI_API_KEY="${G}"\nGOOGLE_CLOUD_VISION_API_KEY=${V}\n`;
+    const env = (g?: string, v?: string) => ({ GEMINI_API_KEY: g, GOOGLE_CLOUD_VISION_API_KEY: v }) as unknown as NodeJS.ProcessEnv;
+    expect(providerKeysProblem(env(G, V), file, null)).toBeNull();
+    expect(providerKeysProblem(env(G, V), file, "GEMINI_API_KEY=placeholder-production-key-0004")).toBeNull();
+    expect(providerKeysProblem(env(G, V), null, null)).toMatch(/Create \.env\.providers\.local/);
+    expect(providerKeysProblem(env(G, V), `GEMINI_API_KEY=${G}`, null)).toMatch(/GOOGLE_CLOUD_VISION_API_KEY is not written/);
+    // A key exported in the shell wins over the file with node --env-file: refused, named, value never shown.
+    const shell = providerKeysProblem(env("placeholder-production-key-0004", V), file, null)!;
+    expect(shell).toMatch(/GEMINI_API_KEY in this terminal differs.*unset GEMINI_API_KEY/);
+    expect(shell).not.toMatch(/placeholder/);
+    expect(providerKeysProblem(env(G, undefined), file, null)).toMatch(/GOOGLE_CLOUD_VISION_API_KEY in this terminal differs/);
+    // The test file holding the same Gemini key as .env.local: refused.
+    expect(providerKeysProblem(env(G, V), file, `GEMINI_API_KEY='${G}'`)).toMatch(/is the one in \.env\.local/);
   });
 });

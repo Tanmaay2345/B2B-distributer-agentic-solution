@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { countingExtractor, renderHarnessBenchmark, runHarnessBenchmark, type HarnessDoc } from "@/eval/harness-benchmark";
 import { fieldLevelReport } from "@/eval/report";
-import { bytesFor, expectedFor, REAL_CASES, REAL_RESULTS_DIR, realRunCeiling, sameKeyAsEnvFile } from "@/eval/real-provider-plan";
+import { bytesFor, expectedFor, REAL_CASES, REAL_RESULTS_DIR, providerKeysProblem, realRunCeiling } from "@/eval/real-provider-plan";
 import { JsonFileRepository, LocalDocumentStorage } from "@/server/adapters/local";
 import { GeminiExtractor } from "@/server/extractors/gemini";
 import { CloudVisionOcr } from "@/server/ocr/cloud-vision";
@@ -31,19 +31,16 @@ const arg = (name: string) => {
 const ms = (a?: string | null, b?: string | null) => (a && b ? Date.parse(b) - Date.parse(a) : null);
 
 async function main(): Promise<number> {
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
-  const visionKey = process.env.GOOGLE_CLOUD_VISION_API_KEY?.trim();
-  if (!geminiKey || !visionKey) {
-    console.error("Refused: GEMINI_API_KEY and GOOGLE_CLOUD_VISION_API_KEY must both be set (in .env.providers.local).");
-    return 2;
+  // The keys must be exactly the ones in .env.providers.local (a key exported in the shell would override the file),
+  // and the Gemini key must not be the one in .env.local (possibly Production's). Compared by hash; never printed.
+  const read = (f: string) => (existsSync(f) ? readFileSync(f, "utf8") : null);
+  const problem = providerKeysProblem(process.env, read(".env.providers.local"), read(".env.local"));
+  if (problem) {
+    console.error(`Refused: ${problem}`);
+    return 4;
   }
-  // Production's Gemini key is never used for tests: compared by hash with the one in .env.local, never printed.
-  if (existsSync(".env.local")) {
-    if (sameKeyAsEnvFile(readFileSync(".env.local", "utf8"), geminiKey)) {
-      console.error("Refused: this GEMINI_API_KEY is the one in .env.local (Production's). Use the separate test key.");
-      return 4;
-    }
-  }
+  const geminiKey = process.env.GEMINI_API_KEY!.trim();
+  const visionKey = process.env.GOOGLE_CLOUD_VISION_API_KEY!.trim();
   const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash";
   const ceiling = realRunCeiling(model);
   if (!ceiling) {

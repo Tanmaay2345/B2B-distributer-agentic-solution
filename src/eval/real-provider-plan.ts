@@ -81,14 +81,40 @@ export function realRunCeiling(model: string | null, cases: readonly RealCase[] 
 
 export const REAL_RESULTS_DIR = path.join(SYNTHETIC_DIR, "..", "results", "real");
 
+/** The value an env file's text gives `name` (quotes and padding removed), or null. Never logged. */
+export function envFileValue(envText: string, name: string): string | null {
+  const line = envText.split("\n").find((l) => l.trim().startsWith(`${name}=`));
+  const value = line?.trim().slice(name.length + 1).trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+  return value ? value : null;
+}
+
+const sameSecret = (a: string, b: string) => createHash("sha256").update(a.trim()).digest("hex") === createHash("sha256").update(b.trim()).digest("hex");
+
 /**
  * Whether `key` is the GEMINI_API_KEY written in an env file's text (`.env.local`: possibly Production's). Compared by
  * hash; the value may be quoted or padded the way .env files allow. Never returns or logs either value.
  */
 export function sameKeyAsEnvFile(envText: string, key: string): boolean {
-  const line = envText.split("\n").find((l) => l.trim().startsWith("GEMINI_API_KEY="));
-  const written = line?.trim().slice("GEMINI_API_KEY=".length).trim().replace(/^(["'])(.*)\1$/, "$2").trim();
-  if (!written) return false;
-  const h = (v: string) => createHash("sha256").update(v.trim()).digest("hex");
-  return h(written) === h(key);
+  const written = envFileValue(envText, "GEMINI_API_KEY");
+  return written !== null && sameSecret(written, key);
+}
+
+export const PROVIDER_KEYS = ["GEMINI_API_KEY", "GOOGLE_CLOUD_VISION_API_KEY"] as const;
+
+/**
+ * D-142: the keys the real-provider check is about to use must be EXACTLY the ones written in .env.providers.local.
+ * `node --env-file` does not override a variable already set in the shell, so a key exported in the terminal (for
+ * example Production's) would otherwise be used silently. Also refuses Production's Gemini key as written in
+ * .env.local. Null when safe; otherwise why not (names only, never values).
+ */
+export function providerKeysProblem(env: NodeJS.ProcessEnv, providersFile: string | null, envLocal: string | null): string | null {
+  if (providersFile === null) return "Create .env.providers.local (git-ignored) with GEMINI_API_KEY and GOOGLE_CLOUD_VISION_API_KEY.";
+  for (const name of PROVIDER_KEYS) {
+    const written = envFileValue(providersFile, name);
+    const used = env[name]?.trim();
+    if (!written) return `${name} is not written in .env.providers.local.`;
+    if (!used || !sameSecret(written, used)) return `${name} in this terminal differs from the one in .env.providers.local (a value set in your shell overrides the file). Run "unset ${name}" and try again.`;
+  }
+  if (envLocal !== null && sameKeyAsEnvFile(envLocal, env.GEMINI_API_KEY!)) return "GEMINI_API_KEY is the one in .env.local (possibly Production's). Use the separate test key.";
+  return null;
 }
