@@ -11,6 +11,8 @@
     "test:watch": "vitest",
     "eval": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/eval.ts",
     "synthetic:render": "python3 scripts/render_synthetic.py",
+    "eval:long-set": "node --conditions=react-server --import tsx -e \"import('./src/eval/long-cases.ts').then((m) => console.log(m.writeLongSet()))\"",
+    "bench:harness": "node --conditions=react-server --import tsx scripts/harness-bench.ts",
     "voice-eval": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/voice-eval.ts",
     "migrate:supabase": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/migrate-to-supabase.ts",
     "check:supabase": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/check-supabase.ts",

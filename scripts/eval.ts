@@ -7,10 +7,13 @@
  *   npm run eval -- --provider gemini --allow-paid                           # all 5 slips (5 requests)
  *   npm run eval -- --provider gemini --allow-paid --case s02-three-stores --timeout 300   # test-only answer limit (s)
  *   npm run eval -- --provider gemini --allow-paid --case s02-three-stores --stream        # same request, streamed, with stage timings
+ *   # D-136: long generated slips (output-ceiling measurement): npm run eval:long-set, render them, then
+ *   npm run eval -- --set eval/synthetic-long --provider gemini --allow-paid --max-cost-usd 0.60
  *   # Controlled real-document test (sanitized slips + hand-written answer key in eval/private, §I.2):
- *   npm run eval -- --set eval/private --provider gemini --allow-paid --confirm-real-documents
+ *   npm run eval -- --set eval/private --provider gemini --allow-paid --confirm-real-documents --max-cost-usd <ceiling>
  *
- * External providers are refused without --allow-paid. Any set other than eval/synthetic
+ * External providers are refused without --allow-paid and (D-136) without --max-cost-usd at or above the run's cost
+ * ceiling, which is printed before anything is sent. Any set other than eval/synthetic and eval/synthetic-long
  * additionally needs --confirm-real-documents before a document is sent to an external provider.
  * Output: a JSON file and a Markdown field-level report in eval/results/offline/ (no AI read the
  * documents) or eval/results/real/ (a real model read them), or in --out <dir>.
@@ -20,7 +23,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
 import { createExtractor } from "@/server/container";
-import { GeminiExtractor, type GeminiAttempt } from "@/server/extractors/gemini";
+import { GEMINI_MAX_ATTEMPTS, GEMINI_MAX_OUTPUT_TOKENS, GeminiExtractor, type GeminiAttempt } from "@/server/extractors/gemini";
+import { PAID_INPUT_TOKENS_ESTIMATE, paidRunCeiling, SYNTHETIC_LONG_DIR } from "@/eval/long-cases";
 import { geminiFetch } from "@/server/extractors/gemini-fetch";
 import { sniffMimeType } from "@/server/service";
 import { formatStreamTiming, streamingTimingClient, type StreamingSdk, type StreamTiming } from "@/eval/gemini-stream";
@@ -52,7 +56,8 @@ async function main() {
     process.exit(2);
   }
   const setDir = path.resolve(arg("set") ?? SYNTHETIC_DIR);
-  const synthetic = setDir === path.resolve(SYNTHETIC_DIR);
+  const longSet = setDir === path.resolve(SYNTHETIC_LONG_DIR);
+  const synthetic = setDir === path.resolve(SYNTHETIC_DIR) || longSet;
   if (external && !synthetic && !process.argv.includes("--confirm-real-documents")) {
     console.error(`Refusing to send documents from ${setDir} to "${provider}". Real documents need --confirm-real-documents (after consent and sanitising, DESIGN.md §I.2, OPEN-Q27).`);
     process.exit(2);
@@ -86,6 +91,21 @@ async function main() {
       ? new GeminiExtractor({ apiKey: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL, timeoutMs: timeoutS === undefined ? undefined : timeoutS * 1000, client: probe?.client })
       : createExtractor(provider);
   const kind = extractor.demo || provider === "disabled" ? "offline" : "real";
+  // D-136: the most this run can cost, stated before anything is sent. A model without a listed price is refused.
+  if (external) {
+    const ceiling = paidRunCeiling({ model: extractor.model, documents: cases.length, requestsPerReading: GEMINI_MAX_ATTEMPTS, inputTokens: PAID_INPUT_TOKENS_ESTIMATE, maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS });
+    if (!ceiling) {
+      console.error(`Refusing to run: model "${extractor.model}" has no listed price, so the cost ceiling cannot be stated.`);
+      process.exit(2);
+    }
+    const usd = (n: number) => "$" + n.toFixed(4);
+    console.log(`Cost ceiling: ${cases.length} reading(s), up to ${GEMINI_MAX_ATTEMPTS} requests each, ${usd(ceiling.perRequestUsd)} per request (${PAID_INPUT_TOKENS_ESTIMATE} input + ${GEMINI_MAX_OUTPUT_TOKENS} output tokens): at most ${usd(ceiling.ceilingUsd)}, expected about ${usd(ceiling.expectedUsd)}. List price; nothing on the free tier.`);
+    const allowed = Number(arg("max-cost-usd"));
+    if (!Number.isFinite(allowed) || allowed < ceiling.ceilingUsd) {
+      console.error(`Refusing to run: pass --max-cost-usd with the approved maximum, at least ${ceiling.ceilingUsd}.`);
+      process.exit(2);
+    }
+  }
   const results: { id: string; score?: CaseScore; report?: FieldReport; error?: string; usage?: Usage | null; seconds?: number; http?: HttpAttempt[]; attempts?: GeminiAttempt[]; stream?: StreamTiming[] }[] = [];
   // Gemini runs: time every HTTP attempt the SDK makes (incl. silent retries). Host + path, status and timings only.
   const trace = provider === "gemini" ? traceFetch(globalThis.fetch) : null;
@@ -161,7 +181,7 @@ async function main() {
   const outDir = arg("out") ? path.resolve(arg("out")!) : path.join(SYNTHETIC_DIR, "..", "results", kind);
   mkdirSync(outDir, { recursive: true });
   const stem = path.join(outDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${provider}${synthetic ? "" : "-private"}`);
-  writeFileSync(`${stem}.json`, JSON.stringify({ kind, provider, model: extractor.model, demo: extractor.demo, at: new Date().toISOString(), documentSet: synthetic ? "synthetic" : "private", syntheticOnly: synthetic, benchmark, results }, null, 2));
+  writeFileSync(`${stem}.json`, JSON.stringify({ kind, provider, model: extractor.model, demo: extractor.demo, at: new Date().toISOString(), documentSet: longSet ? "synthetic-long" : synthetic ? "synthetic" : "private", syntheticOnly: synthetic, benchmark, results }, null, 2));
   writeFileSync(
     `${stem}.md`,
     renderReport({

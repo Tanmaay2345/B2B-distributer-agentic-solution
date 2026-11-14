@@ -8,3 +8,5 @@ next-env.d.ts
 .DS_Store
 eval/results/
 eval/private/
+# D-136: generated long slips (regenerate: npm run eval:long-set; render: python3 scripts/render_synthetic.py --set eval/synthetic-long)
+eval/synthetic-long/

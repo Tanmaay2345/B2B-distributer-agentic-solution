@@ -131,11 +131,19 @@ def render(case, workdir):
     noise = Image.effect_noise(img.size, 18).convert("RGB")
     img = Image.blend(img, noise, 0.06).filter(ImageFilter.GaussianBlur(0.6))
     OUT.mkdir(parents=True, exist_ok=True)
+    if "--jpeg" in sys.argv:  # D-136: a photo-sized file (a 120-line slip is ~8 MB as PNG, over the 4 MB upload limit)
+        img.convert("RGB").save(OUT / f"{case['id']}.jpg", quality=85)
+        return OUT / f"{case['id']}.jpg"
     img.save(OUT / f"{case['id']}.png", optimize=True)
     return OUT / f"{case['id']}.png"
 
 
 def main():
+    # D-136: --set <dir> renders another synthetic set (eval/synthetic-long) from <dir>/cases.json into <dir>/images.
+    global CASES, OUT
+    if "--set" in sys.argv:
+        set_dir = (ROOT / sys.argv[sys.argv.index("--set") + 1]).resolve()
+        CASES, OUT = set_dir / "cases.json", set_dir / "images"
     if not shutil.which("qlmanage"):
         sys.exit("qlmanage not found: this renderer needs macOS.")
     cases = json.loads(CASES.read_text(encoding="utf-8"))["cases"]

@@ -59,7 +59,11 @@ look-alike (asked about, never merged). This keeps the existing guarantee: nothi
 
 ## What is needed to go further
 
-1. **M8:** measure the real ceiling with a long synthetic slip (60, 80 and 120 lines) and an answer key — three paid
-   readings, at most about 2,000 input + 16,000 output tokens each: **at most about $0.20 in all** at the
-   gemini-3.6-flash list price ($0.75 / $3.75 per million). Only with approval.
+1. **Measure the real ceiling (D-136, prepared, NOT run):** three generated slips (60, 80 and 120 lines; `npm run
+   eval:long-set`, then `python3 scripts/render_synthetic.py --set eval/synthetic-long --jpeg`: 0.4–0.8 MB JPEGs), read
+   with `npm run eval -- --set eval/synthetic-long --provider gemini --allow-paid --max-cost-usd 0.60`. The script
+   prints the ceiling and refuses below it: **expected about $0.19** (one request each, 6,000 input + 16,000 output
+   tokens assumed), **at most $0.58** if every reading used all 3 requests, at the gemini-3.6-flash list price
+   ($0.75 / $3.75 per million). (An earlier note here said "at most about $0.20": that counted one request per
+   reading and 2,000 input tokens; the stated ceiling now counts the retries.) Only with approval.
 2. Then decide on option A (an architecture change: a new step kind in the graph) — needs approval.

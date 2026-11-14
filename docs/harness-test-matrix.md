@@ -35,8 +35,9 @@ and no environment runs these jobs yet (see "Not covered").
 |---|---|
 | Actual concurrency | Measured offline and on PostgreSQL (counters in the read and repository functions): reads at once ≤ reading slots; four steps at once in one tick |
 | Retry count, duplicate-write rate | Asserted per scenario (attempt numbers; one `document_understood`, one extraction record) |
-| Total job time, per-worker time, queue wait | Recorded per step (`started_at`, `finished_at`, attempt history) and derivable from the progress events; NOT benchmarked yet (M8) |
-| Provider failure rate, task success rate, data accuracy, cost per document | NOT measured: needs the M8 benchmark (offline with answer keys; a paid run only with approval) |
+| Total job time, per-worker time, queue wait | Offline harness benchmark (D-136, `npm run bench:harness`, `eval/harness-benchmark.test.ts`): on a SIMULATED clock, one scheduler tick a minute, default limits — 20 documents from two distributors drain in 23 ticks, queue wait p95 18 min (the per-tick step budget and the reading limits; a fake reader takes no time, so real readings add their own 30–120 s) |
+| Task success rate, data accuracy, duplicates (harness) | Offline harness benchmark: saved review state scored against answer keys — 100% field accuracy and retailer association on 20 documents / 580 lines with a keyed reader (this shows the harness loses or moves nothing; it says nothing about a provider); 0 extra saves, 0 extra reads, 0 stuck; with injected faults, see D-136 |
+| Provider failure rate, provider accuracy, cost per document | NOT measured: a paid run (prepared, cost ceiling enforced by the script) needs approval |
 
 ## Resolved findings
 
