@@ -1030,6 +1030,16 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
     return (await this.sql`delete from job_runner_ticks where started_at < ${before}::timestamptz returning id`).length;
   }
 
+  async listRecentJobs(scope: string, since: string, limit: number) {
+    const jobs = await this.sql`select * from document_jobs where runner_scope = ${scope} and created_at >= ${since}::timestamptz order by created_at desc limit ${limit}`;
+    if (jobs.length === 0) return [];
+    const steps = (await this.sql`select * from document_job_steps where job_id = any(${jobs.map((j) => String(j.id))}::uuid[]) order by seq`).map(toStep);
+    return jobs.map((r) => {
+      const job = toJob(r);
+      return { job, steps: steps.filter((st) => st.jobId === job.id) };
+    });
+  }
+
   async jobQueueStats(scope: string, now: Date) {
     const at = now.toISOString();
     const [r] = await this.sql`

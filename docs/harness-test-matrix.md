@@ -11,7 +11,7 @@ and no environment runs these jobs yet (see "Not covered").
 | One document, many retailers | `jobs/recovery.test.ts` › 100 retailers and 500 lines; › 20 retailers (the limit) | Offline | 100 sections / 500 lines saved once, lines stay with their retailer; above 20 sections the checks are skipped, not the reading; a 20-section graph finishes in one run |
 | Several documents at once | `jobs/queue.test.ts` › three uploads, one reading slot; `jobs/scheduler-health.test.ts` › nine documents … drains on minute ticks | Offline | None refused, each read once in order, at most the slots at once |
 | Several distributors at once | `adapters/jobs-postgres.test.ts` › D-128 queue: six documents from two distributors; `jobs/scheduler.test.ts` › one tick serves two organisations | PostgreSQL, offline | Each job in its own organisation; limits shared correctly |
-| Two workers claim the same task | `adapters/jobs-postgres.test.ts` › two servers claiming the same step at the same moment (15 rounds); › three servers ticking at once | PostgreSQL | Exactly one claim, every step once |
+| Two workers claim the same task | `adapters/jobs-postgres.test.ts` › two servers claiming the same step at the same moment (15 rounds); › three servers ticking at once; › D-134 two runners on separate connections … | PostgreSQL | Exactly one claim, every step once, also when a step finishes while a claim is in flight |
 | Gemini 503 | `extractors/gemini-retry.test.ts`; `jobs/fallback.test.ts` › the delayed retry …; `jobs/recovery.test.ts` › Gemini failures at job level | Offline | Bounded provider retries with backoff and jitter; one delayed retry; then the fallback; never a loop |
 | Gemini 429 | `extractors/gemini-retry.test.ts` › Gemini 429 handling; › a 429 that asks to wait for hours; `jobs/recovery.test.ts` › rate_limited | Offline | Short 429 retried within Retry-After; a long wait is `quota_exhausted` → fallback at once |
 | Provider timeout | `extractors/gemini-cancel.test.ts`; `ocr/cloud-vision.test.ts` › no answer in time; `jobs/workers.test.ts` › a read past its time limit | Offline | The request is cancelled; the step's own limit abandons it and fences its late result |
@@ -37,6 +37,14 @@ and no environment runs these jobs yet (see "Not covered").
 | Retry count, duplicate-write rate | Asserted per scenario (attempt numbers; one `document_understood`, one extraction record) |
 | Total job time, per-worker time, queue wait | Recorded per step (`started_at`, `finished_at`, attempt history) and derivable from the progress events; NOT benchmarked yet (M8) |
 | Provider failure rate, task success rate, data accuracy, cost per document | NOT measured: needs the M8 benchmark (offline with answer keys; a paid run only with approval) |
+
+## Resolved findings
+
+- **A due step sometimes left unclaimed at the end of a run (D-134, fixed).** The runner stopped when a fill found
+  nothing while nothing was running, even if a step had finished during that fill and committed its follow-on step.
+  Reproduced deterministically: `jobs/runner-race.test.ts` and `adapters/jobs-postgres.test.ts` › D-134 (forced
+  interleaving; two runners on separate connections). Before the fix 30 of 30 runs of the PostgreSQL file failed; after,
+  0 of 30. Steps due later (backoffs, queued retries) still need the next run: the scheduler or a status check.
 
 ## Not covered
 

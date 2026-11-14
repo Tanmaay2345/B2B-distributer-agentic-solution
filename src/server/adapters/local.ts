@@ -656,6 +656,15 @@ export class JsonFileRepository implements BatchRepository {
     });
   }
 
+  async listRecentJobs(scope: string, since: string, limit: number) {
+    const db = await this.read();
+    const jobs = Object.values(db.documentJobs ?? {})
+      .filter((j) => j.runnerScope === scope && j.createdAt >= since)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
+    return jobs.map((job) => ({ job, steps: stepsOf(db, job.id) }));
+  }
+
   async jobQueueStats(scope: string, now: Date) {
     const db = await this.read();
     const at = now.toISOString();

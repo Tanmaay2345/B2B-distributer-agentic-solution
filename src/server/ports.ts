@@ -146,6 +146,8 @@ export interface BatchRepository {
   purgeRunnerTicks(before: string): Promise<number>;
   /** The most recent scheduler runs, newest first. */
   listRunnerTicks(limit: number): Promise<RunnerTick[]>;
+  /** D-133: this environment's jobs created since `since` (newest first, at most `limit`), with their steps, for metrics. */
+  listRecentJobs(scope: string, since: string, limit: number): Promise<{ job: DocumentJob; steps: JobStep[] }[]>;
   /** D-129: the queue of this environment's active jobs, counts only: due steps (and the oldest), running, expired leases, queued jobs. */
   jobQueueStats(scope: string, now: Date): Promise<{ dueSteps: number; oldestDueAt: string | null; runningSteps: number; expiredLeases: number; queuedJobs: number; oldestQueuedAt: string | null }>;
   /** Moves an active job to an end state (cancelled, superseded); its unfinished steps are cancelled. */

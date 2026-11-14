@@ -97,6 +97,7 @@ export class JobRunner {
     const runs: StepRun[] = [];
     const active = new Set<Promise<void>>();
     let more = true;
+    let finished = 0; // D-134: steps that ended (each may have added new due steps)
     const fill = async () => {
       while (more && runs.length < limits.maxSteps && active.size < parallel && this.clock.now().getTime() < limits.claimUntil) {
         const claim = await this.repo.claimStep({ scope: this.scope }, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
@@ -108,13 +109,23 @@ export class JobRunner {
         runs.push(run);
         const done: Promise<void> = this.execute(claim)
           .then((outcome) => void (run.outcome = outcome), () => undefined)
-          .finally(() => active.delete(done));
+          .finally(() => {
+            finished++;
+            active.delete(done);
+          });
         active.add(done);
       }
     };
     for (;;) {
+      const before = finished;
       await fill();
-      if (active.size === 0) break;
+      if (active.size === 0) {
+        // D-134: a step that ended while the claim above was in flight may have added due work the claim could not see
+        // yet; stop only when no step ended during this fill.
+        if (finished === before) break;
+        more = true;
+        continue;
+      }
       await Promise.race(active);
       more = true;
     }
@@ -128,6 +139,7 @@ export class JobRunner {
    */
   private async run(filter: { jobId?: string; batchId?: string }): Promise<number> {
     let ran = 0;
+    let finished = 0; // D-134: steps that ended (each may have added new due steps)
     const active = new Set<Promise<void>>();
     const fill = async () => {
       while (ran < this.timings.maxStepsPerRun && active.size < this.timings.parallelSteps) {
@@ -137,13 +149,22 @@ export class JobRunner {
         const done: Promise<void> = this.execute(claim).then(
           () => undefined,
           () => undefined,
-        ).finally(() => active.delete(done));
+        ).finally(() => {
+          finished++;
+          active.delete(done);
+        });
         active.add(done);
       }
     };
     for (;;) {
+      const before = finished;
       await fill();
-      if (active.size === 0) break;
+      if (active.size === 0) {
+        // D-134: a step that ended while the claim above was in flight (it looked before that step committed the next
+        // ones) may have added due work: look again. Stop only when nothing is running and no step ended meanwhile.
+        if (finished === before) break;
+        continue;
+      }
       await Promise.race(active);
     }
     return ran;

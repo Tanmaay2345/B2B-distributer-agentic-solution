@@ -1,4 +1,5 @@
 import type { RunnerTick } from "@/domain/jobs";
+import { jobMetrics, type JobMetrics } from "@/domain/job-metrics";
 import type { BatchRepository } from "../ports";
 import type { JobRunner } from "./runner";
 
@@ -44,12 +45,18 @@ export interface SchedulerHealth {
 }
 
 /** D-129: thresholds for SchedulerHealth (the scheduler runs every minute; a reading takes up to a few minutes). */
+/** D-133: metrics are computed over this window, and their alert lines logged at most this often per server. */
+export const METRICS_WINDOW_MS = 60 * 60_000;
+export const METRICS_ALERT_EVERY_MS = 10 * 60_000;
+/** At most this many jobs go into one metrics computation (the newest). */
+export const METRICS_MAX_JOBS = 500;
 export const HEALTH_LIMITS = { tickWithinMs: 3 * 60_000, backlogWithinMs: 10 * 60_000, failingTicks: 3 };
 /** Runs looked at for the latest end: enough to cover overlapping runs of the last few minutes. */
 const HEALTH_RECENT_TICKS = 20;
 
 export class JobDispatcher {
   private limits: DispatchLimits;
+  private lastMetricsAlert = 0;
 
   constructor(
     private repo: BatchRepository,
@@ -85,6 +92,12 @@ export class JobDispatcher {
     if (tick.outcome !== "error") {
       const health = await this.health().catch(() => null);
       if (health && !health.ok) console.error("ALERT document-jobs", JSON.stringify({ problems: health.problems, dueSteps: health.dueSteps, oldestDueAt: health.oldestDueAt, expiredLeases: health.expiredLeases }));
+      // D-133: what the last hour's jobs say (failure rates, slow reads, queue waits, timeouts), at most every 10 min.
+      if (started.getTime() - this.lastMetricsAlert >= METRICS_ALERT_EVERY_MS) {
+        this.lastMetricsAlert = started.getTime();
+        const metrics = await this.metrics(METRICS_WINDOW_MS).catch(() => null);
+        for (const alert of metrics?.alerts ?? []) console.error("ALERT document-jobs metrics", alert);
+      }
     }
     // Once an hour (the first tick of the hour), drop the record of runs older than the history window.
     if (started.getUTCMinutes() === 0) {
@@ -92,6 +105,13 @@ export class JobDispatcher {
       await this.repo.purgeRunnerTicks(before).catch((e) => console.error("job dispatch history not purged", e instanceof Error ? e.name : "unknown"));
     }
     return tick;
+  }
+
+  /** D-133: the harness's metrics over the last `windowMs`, this deployment's jobs only (counts, times, estimated cost). */
+  async metrics(windowMs: number = METRICS_WINDOW_MS): Promise<JobMetrics> {
+    const to = this.clock.now();
+    const from = new Date(to.getTime() - windowMs);
+    return jobMetrics(await this.repo.listRecentJobs(this.scope, from.toISOString(), METRICS_MAX_JOBS), { from, to });
   }
 
   /**

@@ -7,7 +7,8 @@ import type { ExtractionOutput } from "@/domain/extraction";
 import { JOB_POLICY_VERSION, newStep, type DocumentJob } from "@/domain/jobs";
 import type { Extractor } from "../ports";
 import { BatchService, DEFAULT_READING_LIMITS } from "../service";
-import { DEFAULT_JOB_TIMINGS } from "../jobs/runner";
+import { DEFAULT_JOB_TIMINGS, JobRunner } from "../jobs/runner";
+import { forceRace } from "../jobs/race-gates";
 import { LocalDocumentStorage } from "./local";
 import { createTestDatabase, pgAdminUrl, type TestDatabase } from "./pg-test-db";
 import { PostgresRepository } from "./postgres";
@@ -34,6 +35,11 @@ const SLIP: ExtractionOutput = {
 };
 const PNG = (n: number) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, n & 255, n >> 8]);
 const LEASE = DEFAULT_JOB_TIMINGS.leaseMs;
+/**
+ * The provider's limits are counted per minute and per day across this file's tests (one shared database), including
+ * calls made at other tests' simulated dates; wide here so no test depends on the order the others ran in.
+ */
+const WIDE_PROVIDER = { perDay: 5000, perMinute: 5000, tokensPerDay: 1_000_000_000 };
 
 describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
   let db: TestDatabase;
@@ -68,7 +74,7 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
   const service = (repo: PostgresRepository, read: () => Promise<ExtractionOutput>) => {
     const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: read };
     // Wider concurrency and rate limits than Production's, so several documents can wait at once in one test organisation.
-    const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 50 }, organisation: { perDay: 500, perMinute: 100, concurrent: 50 }, user: { perDay: 500, perMinute: 100 } };
+    const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 50 }, organisation: { perDay: 500, perMinute: 100, concurrent: 50 }, user: { perDay: 500, perMinute: 100 }, provider: WIDE_PROVIDER };
     return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, sleep: async () => {}, documentJobs: true, readingLimits });
   };
   /** A stored document with a job whose first step is due, written directly (no reading). */
@@ -230,7 +236,7 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
     };
     const limited = (repo: PostgresRepository) => {
       const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: read };
-      const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 2 }, organisation: { perDay: 500, perMinute: 100, concurrent: 2 }, user: { perDay: 500, perMinute: 100 } };
+      const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 2 }, organisation: { perDay: 500, perMinute: 100, concurrent: 2 }, user: { perDay: 500, perMinute: 100 }, provider: WIDE_PROVIDER };
       return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, random: () => 0, sleep: async () => {}, documentJobs: true, readingLimits });
     };
     const ids: { org: typeof a; id: string }[] = [];
@@ -278,7 +284,7 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
     };
     const make = (repo: PostgresRepository, concurrent: number) => {
       const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: read };
-      const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent }, organisation: { perDay: 500, perMinute: 100, concurrent }, user: { perDay: 500, perMinute: 100 } };
+      const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent }, organisation: { perDay: 500, perMinute: 100, concurrent }, user: { perDay: 500, perMinute: 100 }, provider: WIDE_PROVIDER };
       return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, random: () => 0, sleep: async () => {}, documentJobs: true, readingLimits, jobScope: "d129-parallel", dispatchLimits: { parallel: 4, maxSteps: 8 } });
     };
     const ids: string[] = [];
@@ -378,6 +384,86 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
       await db.sql.unsafe(`drop trigger if exists test_fail_save_trg on audit_events`);
       await db.sql.unsafe(`drop function if exists test_fail_save_fn()`);
       await db.sql.unsafe(`drop table if exists test_fail_save`);
+    }
+  });
+
+  it("D-133: metrics from PostgreSQL — this deployment's recent jobs only, with their steps", async () => {
+    clock = new Date("2026-11-08T09:00:00.000Z"); // its own day (shared database)
+    const make = (repo: PostgresRepository, scope: string) => {
+      const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: async () => SLIP };
+      const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 50 }, organisation: { perDay: 500, perMinute: 100, concurrent: 50 }, user: { perDay: 500, perMinute: 100 }, provider: { perDay: 5000, perMinute: 5000, tokensPerDay: 1_000_000_000 } };
+      return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, sleep: async () => {}, documentJobs: true, readingLimits, jobScope: scope });
+    };
+    const mine = make(pool(), "d133-metrics");
+    for (let i = 0; i < 2; i++) {
+      const doc = await mine.forActor(a).upload({ bytes: PNG(++n), originalName: `m-${n}.png` });
+      await (await mine.forActor(a).startReading(doc.id, { allowPaid: true })).finish();
+    }
+    const m = await mine.jobMetrics();
+    expect(m.jobs).toMatchObject({ total: 2, byStatus: { needs_review: 2 } });
+    expect(m.steps.read_document).toMatchObject({ attempts: 2, succeeded: 2 });
+    expect(m.steps.save_reading).toMatchObject({ attempts: 2, succeeded: 2 });
+    expect((await make(pool(), "d133-other").jobMetrics()).jobs.total).toBe(0); // another deployment's jobs are not counted
+  });
+
+  it("D-134: a step that finishes while a claim is in flight — its next step is claimed in the same run (forced interleaving, PostgreSQL)", async () => {
+    const repo = pool();
+    const { job } = await jobWithDueStep(repo);
+    const race = forceRace(repo);
+    const ran: string[] = [];
+    const runner = new JobRunner(
+      repo,
+      {
+        executeStep: async ({ step }) => {
+          ran.push(step.step);
+          if (step.step === "read_document") {
+            await race.queried; // the in-flight claim has looked before this step's completion commits the save
+            return { status: "succeeded", output: { result: null, failure: { message: "x", category: "unknown" }, attempts: [], providerCalled: false, reservationId: null }, outputSchema: "read-outcome@1", next: newStep(job.id, a.orgId, "save_reading", 2, randomUUID(), clock, { fromStepId: step.id }) };
+          }
+          return { status: "succeeded", output: { documentStatus: "in_review" }, outputSchema: "job-end@1", job: { status: "needs_review" } };
+        },
+        abandon: async () => {},
+      },
+      { now: () => clock, newId: () => randomUUID() },
+      DEFAULT_JOB_TIMINGS,
+    );
+    expect(await runner.runJob(job.id)).toBe(2);
+    expect(ran).toEqual(["read_document", "save_reading"]);
+    const stored = (await repo.getJob(job.id))!;
+    expect(stored.job.status).toBe("needs_review");
+    expect(stored.steps.map((x) => [x.step, x.status, x.attempt])).toEqual([["read_document", "succeeded", 1], ["save_reading", "succeeded", 1]]);
+  });
+
+  it("D-134: two runners on separate connections work the same job at once, one of them forced into the race: every step runs exactly once", async () => {
+    const setupRepo = pool();
+    const plain = pool(); // the other runner's own connections, reused across rounds
+    for (let round = 0; round < 3; round++) {
+      const { job } = await jobWithDueStep(setupRepo);
+      const ran: string[] = [];
+      const make = (repo: PostgresRepository, race?: { queried: Promise<void> }) =>
+        new JobRunner(
+          repo,
+          {
+            executeStep: async ({ step }) => {
+              ran.push(step.step);
+              if (step.step === "read_document") {
+                if (race) await Promise.race([race.queried, new Promise((r) => setTimeout(r, 50))]);
+                return { status: "succeeded", output: { result: null, failure: { message: "x", category: "unknown" }, attempts: [], providerCalled: false, reservationId: null }, outputSchema: "read-outcome@1", next: newStep(job.id, a.orgId, "save_reading", 2, randomUUID(), clock, { fromStepId: step.id }) };
+              }
+              return { status: "succeeded", output: { documentStatus: "in_review" }, outputSchema: "job-end@1", job: { status: "needs_review" } };
+            },
+            abandon: async () => {},
+          },
+          { now: () => clock, newId: () => randomUUID() },
+          DEFAULT_JOB_TIMINGS,
+        );
+      const raced = pool(); // a fresh repository object per round: the gates are single-use
+      const race = forceRace(raced);
+      await Promise.all([make(raced, race).runJob(job.id), make(plain).runJob(job.id)]);
+      expect(ran.sort()).toEqual(["read_document", "save_reading"]); // each step once across both runners
+      const stored = (await setupRepo.getJob(job.id))!;
+      expect(stored.job.status).toBe("needs_review");
+      expect(stored.steps.every((x) => x.status === "succeeded" && x.attempt === 1)).toBe(true);
     }
   });
 
