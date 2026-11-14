@@ -74,6 +74,105 @@ export function browserSpeaker(): Speaker {
   };
 }
 
+/** What the server said about one spoken line: audio to play, or why there is none. */
+type ServerAnswer = { audio: Blob } | { refused: "off" | "busy" | "failed" };
+
+/**
+ * D-126 (V3): the assistant's own voice (Gnani, through `/api/voice/speech` with its reservations and limits, D-086),
+ * falling back to the browser's voice for any line the server does not speak. A line said again in this session (the
+ * same words, the same language) is played from memory, not requested again. When the server says spoken replies are
+ * off on this installation, it is not asked again this session.
+ */
+export function serviceSpeaker({ fallback = browserSpeaker(), fetchFn = (input: RequestInfo, init?: RequestInit) => fetch(input, init), play = playBlob }: { fallback?: Speaker; fetchFn?: (input: RequestInfo, init?: RequestInit) => Promise<Response>; play?: (audio: Blob, signal: AbortSignal) => Promise<void> } = {}): Speaker & { readonly served: number; readonly fellBack: number } {
+  const cache = new Map<string, Blob>();
+  let off = false;
+  let current: AbortController | null = null;
+  const stats = { served: 0, fellBack: 0 };
+  const ask = async (text: string, lang: NarrationLang, signal: AbortSignal): Promise<ServerAnswer> => {
+    const key = `${lang}|${text}`;
+    const hit = cache.get(key);
+    if (hit) return { audio: hit };
+    try {
+      const r = await fetchFn("/api/voice/speech", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, language: lang }), signal });
+      if (r.ok) {
+        const audio = await r.blob();
+        if (cache.size > 50) cache.delete(cache.keys().next().value!);
+        cache.set(key, audio);
+        return { audio };
+      }
+      const code = ((await r.json().catch(() => null)) as { code?: string; error?: { code?: string } } | null);
+      const c = code?.code ?? code?.error?.code;
+      if (c === "FEATURE_DISABLED") return { refused: "off" };
+      return { refused: r.status === 429 || c === "RATE_LIMITED" ? "busy" : "failed" };
+    } catch {
+      return { refused: "failed" };
+    }
+  };
+  const speaker = {
+    available: true,
+    get served() {
+      return stats.served;
+    },
+    get fellBack() {
+      return stats.fellBack;
+    },
+    async speak(text: string, lang: NarrationLang) {
+      const control = new AbortController();
+      current = control;
+      const answer: ServerAnswer = off ? { refused: "off" } : await ask(text, lang, control.signal);
+      if (control.signal.aborted) return;
+      if ("audio" in answer) {
+        try {
+          await play(answer.audio, control.signal);
+          stats.served++;
+          return;
+        } catch {
+          // The browser would not play it (e.g. no permission to play sound yet): the browser's voice says it instead.
+        }
+      } else if (answer.refused === "off") off = true;
+      if (control.signal.aborted) return;
+      stats.fellBack++;
+      if (fallback.available) await fallback.speak(text, lang);
+    },
+    stop() {
+      current?.abort();
+      current = null;
+      fallback.stop();
+    },
+  };
+  return speaker;
+}
+
+/** Plays audio until it ends, fails or is stopped. A file that never reports its end is cut after a while. */
+async function playBlob(audio: Blob, signal: AbortSignal): Promise<void> {
+  const url = URL.createObjectURL(audio);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const a = new Audio(url);
+      const limit = setTimeout(resolve, 30_000);
+      const end = () => {
+        clearTimeout(limit);
+        resolve();
+      };
+      signal.addEventListener("abort", () => {
+        a.pause();
+        end();
+      });
+      a.onended = end;
+      a.onerror = () => {
+        clearTimeout(limit);
+        reject(new Error("audio could not be played"));
+      };
+      a.play().catch((e) => {
+        clearTimeout(limit);
+        reject(e);
+      });
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export interface Narration {
   /** null: never chosen on this device (off). */
   choice: "on" | "off" | null;

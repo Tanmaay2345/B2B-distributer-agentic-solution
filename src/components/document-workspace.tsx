@@ -31,7 +31,7 @@ import { ConversationPanel, type HeardLanguage, type LanguageExtra } from "@/com
 import { openMicrophoneFromClick } from "@/components/microphone-permission";
 import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversation-text";
 import { fieldAnchor } from "@/components/review";
-import { NarrationControl, browserSpeaker, useNarration } from "@/components/narrator";
+import { NarrationControl, serviceSpeaker, useNarration } from "@/components/narrator";
 
 const NO_EVENTS: never[] = [];
 /** Refresh while the document is being read. An "uploaded" document is not being read (uploads do not start reading). */
@@ -51,7 +51,8 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
   const base = `/api/batches/${id}`;
   const [view, setView] = useState<BatchView | null>(initial?.view ?? null);
   // D-125: spoken progress from the server's events; it keeps running when the page moves on, to say the ending once.
-  const [speaker] = useState(() => browserSpeaker());
+  // D-126: the assistant's voice when the server has one (Gnani), the browser's otherwise.
+  const [speaker] = useState(() => serviceSpeaker());
   const narration = useNarration({ documentId: id, events: view?.progress ?? NO_EVENTS, speaker });
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
   /** Append-only audit trail (null until loaded, or when it could not be loaded). */

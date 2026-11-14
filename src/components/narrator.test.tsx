@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProgressEvent } from "@/domain/progress-events";
-import { LANGUAGE_KEY, NARRATION_KEY, NARRATION_SETTLE_MS, NarrationControl, useNarration, type Speaker } from "./narrator";
+import { LANGUAGE_KEY, NARRATION_KEY, NARRATION_SETTLE_MS, NarrationControl, serviceSpeaker, useNarration, type Speaker } from "./narrator";
 
 /** D-125: the voice control — opt-in, remembered, each update once, stoppable, captioned. A fake voice; no audio. */
 const at = "2026-11-13T09:00:00.000Z";
@@ -115,5 +115,81 @@ describe("the voice control (D-125)", () => {
     expect(speaker.said).toEqual([]);
     expect(screen.getByRole("status").textContent).toMatch(/^(आपका डॉक्यूमेंट मिल गया|डॉक्यूमेंट आ गया है)/);
     expect(screen.getByText("This browser has no voice: updates are shown here only.")).toBeTruthy();
+  });
+});
+
+describe("the assistant's own voice, with the browser's as fallback (D-126)", () => {
+  beforeEach(() => vi.useRealTimers());
+  const audio = () => new Response(new Blob([new Uint8Array([1, 2, 3])], { type: "audio/mpeg" }), { status: 200 });
+  const refused = (status: number, code: string) => new Response(JSON.stringify({ ok: false, error: { code, message: "x" } }), { status, headers: { "content-type": "application/json" } });
+  function setup(answers: (() => Response | Promise<Response>)[]) {
+    // A browser voice that finishes each line at once.
+    const said: string[] = [];
+    const fallback: Speaker & { said: string[] } = { available: true, said, speak: async (text) => void said.push(text), stop: () => {} };
+    const sent: { url: string; body: unknown }[] = [];
+    const fetchFn = vi.fn(async (url: RequestInfo, init?: RequestInit) => {
+      sent.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      return answers[Math.min(sent.length, answers.length) - 1]();
+    });
+    const played: number[] = [];
+    let playResult: () => Promise<void> = async () => {};
+    const speaker = serviceSpeaker({ fallback, fetchFn, play: async () => (played.push(1), playResult()) });
+    return { speaker, fallback, sent, played, failPlay: () => (playResult = async () => { throw new Error("blocked"); }) };
+  }
+
+  it("Gnani speaks it through the app's speech route, in the narration's language; the browser's voice is not used", async () => {
+    const { speaker, fallback, sent, played } = setup([audio]);
+    await speaker.speak("Aapke 2 draft orders save ho gaye hain.", "hinglish");
+    expect(sent).toEqual([{ url: "/api/voice/speech", body: { text: "Aapke 2 draft orders save ho gaye hain.", language: "hinglish" } }]);
+    expect(played).toEqual([1]);
+    expect(fallback.said).toEqual([]);
+    expect(speaker.served).toBe(1);
+  });
+
+  it("the same words again in this session are played from memory, not requested (and paid for) again", async () => {
+    const { speaker, sent, played } = setup([audio]);
+    await speaker.speak("Ek moment dijiye.", "hinglish");
+    await speaker.speak("Ek moment dijiye.", "hinglish");
+    await speaker.speak("Ek moment dijiye.", "en");
+    expect(sent).toHaveLength(2); // a different language is different audio
+    expect(played).toHaveLength(3);
+  });
+
+  it("spoken replies off on this installation: the browser's voice, and the server is not asked again", async () => {
+    const { speaker, fallback, sent } = setup([() => refused(403, "FEATURE_DISABLED")]);
+    await speaker.speak("One.", "en");
+    await speaker.speak("Two.", "en");
+    expect(sent).toHaveLength(1);
+    expect(fallback.said).toEqual(["One.", "Two."]);
+  });
+
+  it("busy (Gnani takes one request at a time) or failed: that line in the browser's voice, the next one asks again", async () => {
+    const { speaker, fallback, sent, played } = setup([() => refused(429, "RATE_LIMITED"), () => { throw new TypeError("offline"); }, audio]);
+    await speaker.speak("One.", "en");
+    await speaker.speak("Two.", "en");
+    await speaker.speak("Three.", "en");
+    expect(sent).toHaveLength(3);
+    expect(fallback.said).toEqual(["One.", "Two."]);
+    expect(played).toEqual([1]);
+  });
+
+  it("audio the browser will not play (no permission to play sound yet): the browser's voice says it instead", async () => {
+    const { speaker, fallback, failPlay } = setup([audio]);
+    failPlay();
+    await speaker.speak("One.", "en");
+    expect(fallback.said).toEqual(["One."]);
+    expect(speaker.fellBack).toBe(1);
+  });
+
+  it("Stop while the audio is being fetched: nothing is said", async () => {
+    let answer!: (r: Response) => void;
+    const { speaker, fallback, played } = setup([() => new Promise<Response>((r) => (answer = r))]);
+    const said = speaker.speak("One.", "en");
+    await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+    speaker.stop();
+    answer(audio());
+    await said;
+    expect(played).toEqual([]);
+    expect(fallback.said).toEqual([]);
   });
 });

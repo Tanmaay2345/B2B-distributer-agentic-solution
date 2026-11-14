@@ -116,6 +116,15 @@ export interface TextToSpeech {
     spokenAs?: { language: string; voice: string };
     fallback?: boolean;
   }>;
+  /**
+   * D-126: the same reply as audio that arrives while it is being made (Gnani's documented Server-Sent Events), so
+   * playing can start sooner. Optional; the stream errors if the provider stops before saying it has finished.
+   */
+  synthesizeStream?(input: { text: string; language?: ReplyLanguage; beforeRequest?: () => Promise<void> }): Promise<{
+    stream: ReadableStream<Uint8Array>;
+    mimeType: "audio/mpeg";
+    spokenAs: { language: string; voice: string };
+  }>;
 }
 /** Longest reply sent for speech; the assistant's replies are a sentence or two. */
 export const MAX_SPEECH_TEXT = 400;

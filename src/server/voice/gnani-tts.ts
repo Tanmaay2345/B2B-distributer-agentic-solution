@@ -19,6 +19,13 @@ import { SpeechError, type TextToSpeech } from "./ports";
  * and the answer says so (`fallback`): the caller can tell the person rather than pretend.
  */
 export const GNANI_TTS_URL = "https://api.vachana.ai/api/v1/tts/inference";
+/**
+ * D-126: streaming (docs.gnani.ai/api/TTS/tts-sse, read 2026-11-13): the same request at /api/v1/tts/sse answers with
+ * Server-Sent Events — `start`, then `chunk` events whose `audio` is base64 audio to append in order, then `complete`
+ * (empty audio, `is_final: true`); `error` carries `{ type, message }`. Errors before the stream are the REST codes
+ * (400, 403, 429 "only 1 active request is allowed at a time", 500, 503). MP3 chunks append into one playable file.
+ */
+export const GNANI_TTS_SSE_URL = "https://api.vachana.ai/api/v1/tts/sse";
 export type GnaniTtsModel = "timbre-v2.5" | "timbre-v3.0";
 const TIMEOUT_MS = 20_000;
 
@@ -71,10 +78,28 @@ export class GnaniTextToSpeech implements TextToSpeech {
     }
   }
 
+  /** D-126: the reply as a stream of MP3 bytes as Gnani makes them. One request; the language's voice, no second try. */
+  async synthesizeStream({ text, language, beforeRequest }: { text: string; language?: ReplyLanguage; beforeRequest?: () => Promise<void> }) {
+    if (!this.apiKey) throw new SpeechError("NOT_CONFIGURED", "Spoken replies are not configured: GNANI_API_KEY is not set on the server.");
+    const spokenAs = language && language !== "hinglish" ? GNANI_REPLY_VOICE[language] : { language: this.language, voice: this.voice };
+    await beforeRequest?.();
+    const response = await this.send(GNANI_TTS_SSE_URL, text, spokenAs);
+    if (!response.body) throw new SpeechError("FAILED", "The speech service returned no audio.");
+    return { stream: sseAudio(response.body), mimeType: "audio/mpeg" as const, spokenAs };
+  }
+
   private async request(text: string, spoken: { language: string; voice: string }) {
+    const response = await this.send(GNANI_TTS_URL, text, spoken);
+    const audio = new Uint8Array(await response.arrayBuffer());
+    if (audio.length === 0) throw new SpeechError("FAILED", "The speech service returned no audio.");
+    return { audio, mimeType: "audio/mpeg" as const };
+  }
+
+  /** One request to Gnani; a refusal becomes a SpeechError (never the key, never Gnani's text). */
+  private async send(url: string, text: string, spoken: { language: string; voice: string }): Promise<Response> {
     let response: Response;
     try {
-      response = await this.fetchFn(GNANI_TTS_URL, {
+      response = await this.fetchFn(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-API-Key-ID": this.apiKey },
         body: JSON.stringify({
@@ -101,12 +126,76 @@ export class GnaniTextToSpeech implements TextToSpeech {
       if (response.status >= 500) throw new SpeechError("UNAVAILABLE", `The speech service is temporarily unavailable (${response.status}).`);
       throw new SpeechError("FAILED", `The speech service returned an error (${response.status}).`);
     }
-    const audio = new Uint8Array(await response.arrayBuffer());
-    if (audio.length === 0) throw new SpeechError("FAILED", "The speech service returned no audio.");
-    return { audio, mimeType: "audio/mpeg" as const };
+    return response;
   }
 
   private redact(text: string): string {
     return this.apiKey ? text.split(this.apiKey).join("[REDACTED]") : text;
   }
+}
+
+/**
+ * Gnani's Server-Sent Events → the audio bytes, in order (D-126). Ends with `complete`; an `error` event, malformed
+ * data, or the stream ending without `complete` errors the stream (part of a reply is never passed off as all of it).
+ */
+export function sseAudio(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finished = false;
+  const fail = (message: string) => new SpeechError("FAILED", message);
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      for (;;) {
+        const boundary = buffer.search(/\r?\n\r?\n/);
+        if (boundary >= 0) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary).replace(/^\r?\n\r?\n/, "");
+          let event = "message";
+          const data: string[] = [];
+          for (const line of block.split(/\r?\n/)) {
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+          }
+          if (event === "start" || data.length === 0) continue;
+          let payload: { audio?: unknown; is_final?: unknown } | null;
+          try {
+            payload = JSON.parse(data.join("\n")) as { audio?: unknown; is_final?: unknown };
+          } catch {
+            payload = null;
+          }
+          if (event === "error") {
+            await reader.cancel().catch(() => {});
+            controller.error(fail("The speech service stopped while reading the reply aloud."));
+            return;
+          }
+          if (!payload || (payload.audio !== undefined && typeof payload.audio !== "string")) {
+            await reader.cancel().catch(() => {});
+            controller.error(fail("The speech service sent audio that could not be read."));
+            return;
+          }
+          const audio = typeof payload.audio === "string" && payload.audio ? new Uint8Array(Buffer.from(payload.audio, "base64")) : null;
+          if (audio?.length) controller.enqueue(audio);
+          if (event === "complete" || payload.is_final === true) {
+            finished = true;
+            await reader.cancel().catch(() => {});
+            controller.close();
+            return;
+          }
+          if (audio?.length) return; // one chunk per pull: the reader decides the pace
+          continue;
+        }
+        const { done, value } = await reader.read();
+        if (done) {
+          if (!finished) controller.error(fail("The speech service ended the reply before it was complete."));
+          else controller.close();
+          return;
+        }
+        buffer += decoder.decode(value, { stream: true });
+      }
+    },
+    async cancel() {
+      await reader.cancel().catch(() => {});
+    },
+  });
 }

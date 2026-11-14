@@ -411,6 +411,8 @@ export interface ServiceDeps {
   speech?: SpeechToText;
   /** Spoken replies (D-076); absent = the browser's own voice reads them. */
   speechOutput?: TextToSpeech;
+  /** D-126: spoken replies may also be streamed (TTS_STREAMING=on, when the speech service can). Off by default. */
+  speechStreaming?: boolean;
   interpreter?: CommandInterpreter;
   defaultLanguage?: SpeechLanguage;
   /** Per-user requests per minute for transcription and interpretation. */
@@ -711,6 +713,7 @@ export class BatchService {
       extractionInfo: () => this.extractionInfo(),
       voiceInfo: () => this.voiceInfo(),
       speak: (text: string, language?: ReplyLanguage) => this.speak(actor, text, language),
+      speakStream: (text: string, language?: ReplyLanguage) => this.speakStream(actor, text, language),
       list: () => this.list(actor),
       /** The documents without their change logs: what lists need (D-087). */
       listSummaries: () => this.deps.repo.listBatches(actor.orgId, { edits: false }),
@@ -2767,6 +2770,57 @@ export class BatchService {
       console.error("speech output error", error instanceof Error ? error.message : "unknown");
       throw new ServiceError("SPEECH_FAILED", "The reply could not be read aloud.", { reason: "FAILED" });
     }
+  }
+
+  /**
+   * D-126: a reply read aloud as a stream, under the same limits and reservation as `speak`. The reservation is settled
+   * when the stream ends: used (it reached the provider) when it finished or the listener stopped it, failed otherwise.
+   */
+  private async speakStream(actor: Actor, text: string, language?: ReplyLanguage): Promise<{ stream: ReadableStream<Uint8Array>; mimeType: "audio/mpeg"; spokenAs: { language: string; voice: string } }> {
+    const tts = this.deps.speechOutput;
+    if (!tts?.synthesizeStream || !this.deps.speechStreaming) throw new ServiceError("FEATURE_DISABLED", "Streamed spoken replies are not switched on for this installation.");
+    const clean = text.replace(/\s+/g, " ").trim();
+    if (!clean) throw new ServiceError("VALIDATION_FAILED", "Nothing to read aloud.");
+    if (clean.length > MAX_SPEECH_TEXT) throw new ServiceError("VALIDATION_FAILED", `Replies read aloud are limited to ${MAX_SPEECH_TEXT} characters.`);
+    if (!this.limiter.take(`tts:${actor.orgId}:${actor.userId}`)) throw new ServiceError("RATE_LIMITED", "Too many spoken replies. Wait a minute and try again.");
+    const gate = await this.beginVoice(actor, "speak", tts);
+    let answer: Awaited<ReturnType<NonNullable<TextToSpeech["synthesizeStream"]>>>;
+    try {
+      if (!tts.gatesRequests) await gate.beforeRequest();
+      answer = await tts.synthesizeStream({ text: clean, ...(language ? { language } : {}), beforeRequest: gate.beforeRequest });
+    } catch (error) {
+      await gate.settle(false);
+      if (error instanceof ServiceError) throw error;
+      if (error instanceof SpeechError) throw new ServiceError("SPEECH_FAILED", error.message, { reason: error.code });
+      console.error("speech stream error", error instanceof Error ? error.name : "unknown");
+      throw new ServiceError("SPEECH_FAILED", "The reply could not be read aloud.", { reason: "FAILED" });
+    }
+    const reader = answer.stream.getReader();
+    let settled = false;
+    const settle = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      void gate.settle(ok);
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            settle(true);
+            controller.close();
+          } else controller.enqueue(value);
+        } catch (error) {
+          settle(false);
+          controller.error(error);
+        }
+      },
+      async cancel() {
+        settle(true); // the listener stopped it; the request was made
+        await reader.cancel().catch(() => {});
+      },
+    });
+    return { stream, mimeType: answer.mimeType, spokenAs: answer.spokenAs };
   }
 
   extractionInfo(): { provider: string; enabled: boolean; external: boolean } {

@@ -268,6 +268,8 @@ export function getService(): BatchService {
       extractor: createExtractor(),
       speech: createSpeech(),
       speechOutput: createSpeechOutput(),
+      // D-126: streamed spoken replies, only when explicitly turned on.
+      speechStreaming: process.env.TTS_STREAMING?.trim() === "on",
       interpreter: createInterpreter(),
       defaultLanguage: speechLanguage(),
       demoLimits: demoLimits(),
