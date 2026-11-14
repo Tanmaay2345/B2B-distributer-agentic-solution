@@ -265,6 +265,48 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
     }
   });
 
+  it("D-129: one tick reads in parallel on PostgreSQL; waiting jobs go back to queued; the queue statistics query works on the real schema", async () => {
+    clock = new Date("2026-11-11T09:00:00.000Z"); // two days before this file's other tests: the per-minute limits of the other tests (shared database) stay untouched
+    let active = 0;
+    let most = 0;
+    const read = async () => {
+      active++;
+      most = Math.max(most, active);
+      await new Promise((r) => setTimeout(r, 60));
+      active--;
+      return SLIP;
+    };
+    const make = (repo: PostgresRepository, concurrent: number) => {
+      const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: read };
+      const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent }, organisation: { perDay: 500, perMinute: 100, concurrent }, user: { perDay: 500, perMinute: 100 } };
+      return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, random: () => 0, sleep: async () => {}, documentJobs: true, readingLimits, jobScope: "d129-parallel", dispatchLimits: { parallel: 4, maxSteps: 8 } });
+    };
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const doc = await make(pool(), 50).forActor(a).upload({ bytes: PNG(++n), originalName: `par-${n}.png` });
+      await make(pool(), 50).forActor(a).startReading(doc.id, { allowPaid: true });
+      ids.push(doc.id);
+    }
+    const server = make(pool(), 50);
+    await server.dispatchJobs("scheduler");
+    expect(most).toBeGreaterThanOrEqual(2); // measured on PostgreSQL: more than one reading at once within one tick
+    for (const id of ids) expect((await server.forActor(a).view(id)).batch.status).toBe("in_review");
+    // A job that only waits its turn is queued again, and counted as such.
+    const blocked = make(pool(), 0);
+    const doc = await blocked.forActor(b).upload({ bytes: PNG(++n), originalName: `wait-${n}.png` });
+    await blocked.forActor(b).startReading(doc.id, { allowPaid: true });
+    clock = new Date(clock.getTime() + 6_000);
+    await blocked.dispatchJobs("scheduler");
+    const [{ status }] = await db.sql`select status from document_jobs where batch_id = ${doc.id}::uuid`;
+    expect(status).toBe("queued");
+    const health = await blocked.schedulerHealth();
+    expect(health).toMatchObject({ queuedJobs: 1, dueSteps: 0 });
+    expect(health.oldestQueuedAt).not.toBeNull();
+    // Leave nothing due for the other tests of this file (some claim any due step).
+    const [{ id: jobId }] = await db.sql`select id from document_jobs where batch_id = ${doc.id}::uuid`;
+    await pool().endJob(jobId, "cancelled", clock);
+  });
+
   it("end to end: a request stops while saving; another server resumes it; one read, one save, the review as before", async () => {
     let reads = 0;
     const read = async () => (reads++, SLIP);

@@ -281,6 +281,8 @@ export function getService(): BatchService {
       documentJobs: process.env.DOCUMENT_JOBS?.trim() === "on",
       // D-118: Preview and Production share one database; each deployment's runners work only on its own jobs.
       jobScope: jobScope(),
+      // D-129: how much one scheduler run takes on (steps in all, at the same time). Defaults in dispatcher.ts.
+      dispatchLimits: dispatchLimits(),
       // D-119: a backup reader only when explicitly configured (unset: the primary alone, as before).
       ...fallbackExtractorConfig(),
       // D-121/D-122: the fallback path's reader for document jobs, only when explicitly configured.
@@ -351,4 +353,15 @@ export function fallbackDocumentReaderConfig(env: NodeJS.ProcessEnv = process.en
     return {};
   }
   return { fallbackDocumentReader: ocrDocumentReader(new CloudVisionOcr({ apiKey: env.GOOGLE_CLOUD_VISION_API_KEY }), { minConfidence }) };
+}
+
+/** D-129: JOB_DISPATCH_MAX_STEPS (1–40) and JOB_DISPATCH_PARALLEL (1–8); anything else keeps the default. */
+export function dispatchLimits(env: NodeJS.ProcessEnv = process.env): { maxSteps?: number; parallel?: number } {
+  const n = (name: string, min: number, max: number) => {
+    const v = Number(env[name]?.trim());
+    return Number.isInteger(v) && v >= min && v <= max ? v : undefined;
+  };
+  const maxSteps = n("JOB_DISPATCH_MAX_STEPS", 1, 40);
+  const parallel = n("JOB_DISPATCH_PARALLEL", 1, 8);
+  return { ...(maxSteps ? { maxSteps } : {}), ...(parallel ? { parallel } : {}) };
 }

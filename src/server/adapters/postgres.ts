@@ -1012,6 +1012,9 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
           update document_jobs set status = coalesce(${completion.job.status ?? null}, status), failure_category = coalesce(${completion.job.failureCategory ?? null}, failure_category),
             path = coalesce(${("path" in completion.job ? completion.job.path : null) ?? null}, path), updated_at = ${at}
           where id = ${step.jobId}::uuid`;
+      } else if (completion.status === "retry" && completion.deferred) {
+        // D-129: a step that only waits its turn puts its job back in the queue (it is not being worked on).
+        await tx`update document_jobs set status = 'queued', updated_at = ${at} where id = ${step.jobId}::uuid and status = 'running'`;
       } else await tx`update document_jobs set updated_at = ${at} where id = ${step.jobId}::uuid`;
       return true;
     });
@@ -1025,6 +1028,21 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
 
   async purgeRunnerTicks(before: string) {
     return (await this.sql`delete from job_runner_ticks where started_at < ${before}::timestamptz returning id`).length;
+  }
+
+  async jobQueueStats(scope: string, now: Date) {
+    const at = now.toISOString();
+    const [r] = await this.sql`
+      select
+        count(*) filter (where s.status = 'pending' and s.next_run_at <= ${at}::timestamptz)::int as due,
+        min(s.next_run_at) filter (where s.status = 'pending' and s.next_run_at <= ${at}::timestamptz) as oldest,
+        count(*) filter (where s.status = 'running' and s.lease_until >= ${at}::timestamptz)::int as running,
+        count(*) filter (where s.status = 'running' and s.lease_until < ${at}::timestamptz)::int as expired,
+        (select count(*)::int from document_jobs q where q.runner_scope = ${scope} and q.status = 'queued') as queued,
+        (select min(q.created_at) from document_jobs q where q.runner_scope = ${scope} and q.status = 'queued') as oldest_queued
+      from document_job_steps s join document_jobs j on j.id = s.job_id
+      where j.runner_scope = ${scope} and j.status in ('queued', 'running')`;
+    return { dueSteps: r.due, oldestDueAt: r.oldest ? new Date(r.oldest).toISOString() : null, runningSteps: r.running, expiredLeases: r.expired, queuedJobs: r.queued, oldestQueuedAt: r.oldest_queued ? new Date(r.oldest_queued).toISOString() : null };
   }
 
   async listRunnerTicks(limit: number) {

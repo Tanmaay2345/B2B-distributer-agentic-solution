@@ -73,12 +73,33 @@ export class JobRunner {
    * new claim once `claimUntil` has passed (a step already started runs to its end, within its own time limit).
    * Reports what each step ended with. Claims are atomic, so any number of dispatches may run at the same time.
    */
-  async dispatch(limits: { maxSteps: number; claimUntil: number }): Promise<StepRun[]> {
+  async dispatch(limits: { maxSteps: number; claimUntil: number; parallel?: number }): Promise<StepRun[]> {
+    // D-129: up to `parallel` steps at the same time (before: one after another, so one tick started about one paid
+    // reading and a queue drained at about one document a minute); claims stop at `maxSteps` or once `claimUntil` passes.
+    const parallel = Math.max(1, Math.floor(limits.parallel ?? 1));
     const runs: StepRun[] = [];
-    while (runs.length < limits.maxSteps && this.clock.now().getTime() < limits.claimUntil) {
-      const claim = await this.repo.claimStep({ scope: this.scope }, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
-      if (!claim) break;
-      runs.push({ jobId: claim.job.id, step: claim.step.step, attempt: claim.step.attempt, outcome: await this.execute(claim) });
+    const active = new Set<Promise<void>>();
+    let more = true;
+    const fill = async () => {
+      while (more && runs.length < limits.maxSteps && active.size < parallel && this.clock.now().getTime() < limits.claimUntil) {
+        const claim = await this.repo.claimStep({ scope: this.scope }, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
+        if (!claim) {
+          more = false; // nothing due now; a step that finishes may add one, so look again then
+          return;
+        }
+        const run: StepRun = { jobId: claim.job.id, step: claim.step.step, attempt: claim.step.attempt, outcome: "claim_lost" };
+        runs.push(run);
+        const done: Promise<void> = this.execute(claim)
+          .then((outcome) => void (run.outcome = outcome), () => undefined)
+          .finally(() => active.delete(done));
+        active.add(done);
+      }
+    };
+    for (;;) {
+      await fill();
+      if (active.size === 0) break;
+      await Promise.race(active);
+      more = true;
     }
     return runs;
   }

@@ -1,6 +1,6 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { after } from "next/server";
 import { getService } from "@/server/container";
+import { refuseWithoutRunnerSecret } from "@/server/jobs/runner-secret";
 
 /**
  * The scheduler's door to the document job runner (D-118). Called every minute by Supabase pg_cron through pg_net, with
@@ -13,11 +13,8 @@ import { getService } from "@/server/container";
  *     so the scheduler's short request timeout never cuts a reading off.
  */
 export async function POST(request: Request) {
-  const secret = process.env.JOB_RUNNER_SECRET?.trim() ?? "";
-  if (secret.length < 32) return Response.json({ ok: false, error: { code: "NOT_FOUND", message: "Not found." } }, { status: 404 });
-  const header = request.headers.get("authorization") ?? "";
-  const given = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-  if (!sameSecret(given, secret)) return Response.json({ ok: false, error: { code: "UNAUTHENTICATED", message: "Not allowed." } }, { status: 401 });
+  const refused = refuseWithoutRunnerSecret(request);
+  if (refused) return refused;
 
   const body = (await request.json().catch(() => null)) as { trigger?: unknown } | null;
   const trigger = body?.trigger === "manual" ? "manual" : "scheduler";
@@ -34,11 +31,4 @@ export async function POST(request: Request) {
 /** Only POST: a scheduler request, never a link someone opens. */
 export function GET() {
   return Response.json({ ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use POST." } }, { status: 405, headers: { Allow: "POST" } });
-}
-
-/** Constant-time comparison of two secrets of any length (hashed first, so lengths do not leak either). */
-function sameSecret(given: string, expected: string): boolean {
-  const a = createHash("sha256").update(given).digest();
-  const b = createHash("sha256").update(expected).digest();
-  return timingSafeEqual(a, b) && given.length > 0;
 }

@@ -627,6 +627,8 @@ export class JsonFileRepository implements BatchRepository {
       if (completion.status !== "retry" && completion.job) {
         const j = completion.job;
         db.documentJobs![job.id] = { ...job, status: j.status ?? job.status, failureCategory: j.failureCategory ?? job.failureCategory, path: ("path" in j && j.path) || job.path, updatedAt: at };
+      } else if (completion.status === "retry" && completion.deferred && job.status === "running") {
+        db.documentJobs![job.id] = { ...job, status: "queued", updatedAt: at }; // D-129: waiting its turn, back in the queue
       } else db.documentJobs![job.id] = { ...job, updatedAt: at };
       await this.write(db);
       return true;
@@ -654,7 +656,24 @@ export class JsonFileRepository implements BatchRepository {
     });
   }
 
-  listRunnerTicks(limit: number) {
+  async jobQueueStats(scope: string, now: Date) {
+    const db = await this.read();
+    const at = now.toISOString();
+    const jobs = Object.values(db.documentJobs ?? {}).filter((j) => j.runnerScope === scope && ACTIVE_JOB_STATUSES.has(j.status));
+    const ids = new Set(jobs.map((j) => j.id));
+    const steps = Object.values(db.documentJobSteps ?? {}).filter((st) => ids.has(st.jobId));
+    const due = steps.filter((st) => st.status === "pending" && st.nextRunAt <= at);
+    return {
+      dueSteps: due.length,
+      oldestDueAt: due.map((st) => st.nextRunAt).sort()[0] ?? null,
+      runningSteps: steps.filter((st) => st.status === "running" && (st.leaseUntil ?? "") >= at).length,
+      expiredLeases: steps.filter((st) => st.status === "running" && (st.leaseUntil ?? "") < at).length,
+      queuedJobs: jobs.filter((j) => j.status === "queued").length,
+      oldestQueuedAt: jobs.filter((j) => j.status === "queued").map((j) => j.createdAt).sort()[0] ?? null,
+    };
+  }
+
+    listRunnerTicks(limit: number) {
     return this.exclusive(async () => [...((await this.read()).runnerTicks ?? [])].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, limit));
   }
 

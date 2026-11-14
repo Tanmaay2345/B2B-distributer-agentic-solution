@@ -28,7 +28,7 @@ import { consolidate, identifyRetailer, recogniseProducts, type ConsolidationSum
 import { clearedPlan, planLiveDrafts, type LiveDraft, type LivePlan } from "@/domain/live-drafts";
 import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type RunnerTick, type StepCompletion } from "@/domain/jobs";
 import { JobRunner, type JobRunnerTimings } from "./jobs/runner";
-import { JobDispatcher, type DispatchLimits } from "./jobs/dispatcher";
+import { JobDispatcher, type DispatchLimits, type SchedulerHealth } from "./jobs/dispatcher";
 import { FAILURE_POLICY, type ExtractionFailureCategory } from "@/domain/extraction-failure";
 import type { DemoPassDecision, ReadingLimits, ReservationDecision, ReservationOutcome, UsageDay, VoiceKind } from "@/domain/reading-quota";
 import { compareAfterAnswer, integrationContext, understandDocument, type IntegrationContext, type PlacementChoice } from "@/domain/integration";
@@ -653,7 +653,7 @@ export class BatchService {
       deps.jobTimings,
       deps.jobScope ?? "default",
     );
-    this.dispatcher = new JobDispatcher(deps.repo, this.runner, { now: () => this.now(), newId: () => this.newId() }, () => deps.documentJobs === true, deps.dispatchLimits);
+    this.dispatcher = new JobDispatcher(deps.repo, this.runner, { now: () => this.now(), newId: () => this.newId() }, () => deps.documentJobs === true, deps.dispatchLimits, deps.jobScope ?? "default");
   }
 
   /**
@@ -664,6 +664,11 @@ export class BatchService {
   dispatchJobs(trigger: "scheduler" | "manual" = "scheduler"): Promise<RunnerTick> {
     return this.dispatcher.tick(trigger);
   }
+  /** D-129: the scheduler's and the queue's health, for monitoring (counts and times only). */
+  schedulerHealth(): Promise<SchedulerHealth> {
+    return this.dispatcher.health();
+  }
+
 
   /** Whether readings run as durable jobs here (D-117). */
   get documentJobsEnabled(): boolean {

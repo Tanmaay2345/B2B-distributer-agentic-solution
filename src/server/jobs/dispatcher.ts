@@ -16,13 +16,37 @@ import type { JobRunner } from "./runner";
 export interface DispatchLimits {
   /** Steps one tick claims at most. */
   maxSteps: number;
+  /** D-129: steps one tick runs at the same time. Paid readings are still bounded by the reading limits (D-084). */
+  parallel: number;
   /** No new step is claimed after this long; a step already started runs to its own end (Gemini stops at 120 s). */
   claimBudgetMs: number;
   /** The record of runs is kept this long. */
   historyDays: number;
 }
 
-export const DEFAULT_DISPATCH_LIMITS: DispatchLimits = { maxSteps: 4, claimBudgetMs: 20_000, historyDays: 14 };
+export const DEFAULT_DISPATCH_LIMITS: DispatchLimits = { maxSteps: 8, parallel: 4, claimBudgetMs: 20_000, historyDays: 14 };
+
+/** D-129: how the scheduler and the queue are doing, for monitoring (ids and counts only, no organisation data). */
+export interface SchedulerHealth {
+  ok: boolean;
+  /** Why it is not ok: no recent run while work waits, a backlog older than allowed, runs failing, leases expired. */
+  problems: ("no_recent_tick" | "backlog" | "ticks_failing" | "expired_leases")[];
+  /** When the most recent run ended (runs are recorded at their end). */
+  lastTickAt: string | null;
+  lastOkTickAt: string | null;
+  dueSteps: number;
+  oldestDueAt: string | null;
+  runningSteps: number;
+  expiredLeases: number;
+  queuedJobs: number;
+  /** The oldest job still waiting its turn (D-128 queue). */
+  oldestQueuedAt: string | null;
+}
+
+/** D-129: thresholds for SchedulerHealth (the scheduler runs every minute; a reading takes up to a few minutes). */
+export const HEALTH_LIMITS = { tickWithinMs: 3 * 60_000, backlogWithinMs: 10 * 60_000, failingTicks: 3 };
+/** Runs looked at for the latest end: enough to cover overlapping runs of the last few minutes. */
+const HEALTH_RECENT_TICKS = 20;
 
 export class JobDispatcher {
   private limits: DispatchLimits;
@@ -33,6 +57,8 @@ export class JobDispatcher {
     private clock: { now: () => Date; newId: () => string },
     private enabled: () => boolean,
     limits: Partial<DispatchLimits> = {},
+    /** This deployment's jobs (D-118): its health counts only them. */
+    private scope: string = "default",
   ) {
     this.limits = { ...DEFAULT_DISPATCH_LIMITS, ...limits };
   }
@@ -45,7 +71,7 @@ export class JobDispatcher {
     if (!this.enabled()) return { ...base, finishedAt: started.toISOString(), claimed: 0, outcome: "disabled", errorCategory: null, steps: [] };
     let tick: RunnerTick;
     try {
-      const steps = await this.runner.dispatch({ maxSteps: this.limits.maxSteps, claimUntil: started.getTime() + this.limits.claimBudgetMs });
+      const steps = await this.runner.dispatch({ maxSteps: this.limits.maxSteps, parallel: this.limits.parallel, claimUntil: started.getTime() + this.limits.claimBudgetMs });
       tick = { ...base, finishedAt: this.clock.now().toISOString(), claimed: steps.length, outcome: steps.length ? "ok" : "idle", errorCategory: null, steps };
     } catch (error) {
       // The run itself failed (e.g. the database): the next tick simply tries again; nothing is retried here.
@@ -55,11 +81,42 @@ export class JobDispatcher {
       tick = { ...base, finishedAt: this.clock.now().toISOString(), claimed: 0, outcome: "error", errorCategory: category.slice(0, 80), steps: [] };
     }
     await this.repo.recordRunnerTick(tick).catch((e) => console.error("job dispatch not recorded", e instanceof Error ? e.name : "unknown"));
+    // D-129: each run also says when work is backing up (an alert line monitoring can match: "ALERT document-jobs").
+    if (tick.outcome !== "error") {
+      const health = await this.health().catch(() => null);
+      if (health && !health.ok) console.error("ALERT document-jobs", JSON.stringify({ problems: health.problems, dueSteps: health.dueSteps, oldestDueAt: health.oldestDueAt, expiredLeases: health.expiredLeases }));
+    }
     // Once an hour (the first tick of the hour), drop the record of runs older than the history window.
     if (started.getUTCMinutes() === 0) {
       const before = new Date(started.getTime() - this.limits.historyDays * 24 * 60 * 60 * 1000).toISOString();
       await this.repo.purgeRunnerTicks(before).catch((e) => console.error("job dispatch history not purged", e instanceof Error ? e.name : "unknown"));
     }
     return tick;
+  }
+
+  /**
+   * D-129: is the scheduler running and keeping up? Not ok when work is due but no run happened recently (the schedule
+   * stopped), when the oldest due step has waited too long (a backlog), when the last runs all failed, or when leases
+   * expired without being taken over (workers dying, nobody picking up).
+   */
+  async health(): Promise<SchedulerHealth> {
+    const now = this.clock.now().getTime();
+    const [stats, recent] = await Promise.all([this.repo.jobQueueStats(this.scope, this.clock.now()), this.repo.listRunnerTicks(HEALTH_RECENT_TICKS)]);
+    // A run is recorded when it ENDS, minutes after its start when it read documents: what shows the scheduler is alive
+    // is the most recent end (review fix: the newest start of a busy scheduler is always minutes old).
+    const ended = (t: { finishedAt: string }) => Date.parse(t.finishedAt);
+    const byEnd = [...recent].sort((a, b) => ended(b) - ended(a));
+    const lastTickAt = byEnd[0]?.finishedAt ?? null;
+    const lastOk = byEnd.find((t) => t.outcome === "ok" || t.outcome === "idle");
+    const ticks = recent.slice(0, HEALTH_LIMITS.failingTicks); // the latest runs by start, for "keeps failing"
+    const waiting = stats.dueSteps > 0 || stats.runningSteps > 0 || stats.queuedJobs > 0;
+    const problems: SchedulerHealth["problems"] = [];
+    if (waiting && (!lastTickAt || now - Date.parse(lastTickAt) > HEALTH_LIMITS.tickWithinMs)) problems.push("no_recent_tick");
+    // A backlog: a due step not picked up for too long, or a reading waiting its turn in the queue for too long.
+    const oldest = [stats.oldestDueAt, stats.oldestQueuedAt].filter((x): x is string => x !== null).map(Date.parse);
+    if (oldest.length && now - Math.min(...oldest) > HEALTH_LIMITS.backlogWithinMs) problems.push("backlog");
+    if (ticks.length >= HEALTH_LIMITS.failingTicks && ticks.every((t) => t.outcome === "error")) problems.push("ticks_failing");
+    if (stats.expiredLeases > 0 && (!lastTickAt || now - Date.parse(lastTickAt) > HEALTH_LIMITS.tickWithinMs)) problems.push("expired_leases");
+    return { ok: problems.length === 0, problems, lastTickAt, lastOkTickAt: lastOk?.finishedAt ?? null, ...stats };
   }
 }
