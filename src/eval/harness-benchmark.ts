@@ -28,7 +28,7 @@ export interface HarnessDoc {
 }
 
 /** Providers that bill per request. Anything else here is an offline fake. */
-export const PAID_PROVIDERS: ReadonlySet<string> = new Set(["gemini", "claude", "cloud-vision"]);
+export const PAID_PROVIDERS: ReadonlySet<string> = new Set(["gemini", "claude", "google-cloud-vision"]);
 const TERMINAL: ReadonlySet<BatchStatus> = new Set(["in_review", "extraction_failed", "cancelled", "populated"]);
 export const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 

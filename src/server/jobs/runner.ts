@@ -43,6 +43,13 @@ export interface JobRunnerTimings {
   parallelSteps: number;
   /** D-130: replaces a step's own time limit (WORKERS[step].timeoutMs); tests use short ones. */
   stepTimeoutMs?: Partial<Record<JobStepName, number>>;
+  /**
+   * D-140: a run started by a request (`runJob`, `recover`) claims no new step after this long. A step already claimed
+   * runs to its end within its own limit, so one request's work ends within budget + the longest step (125 s + 170 s =
+   * 295 s), inside a 300 s function limit — never cut off mid-step. What is left waits for the next status check or
+   * the scheduler. The scheduler's own runs (`dispatch`) have their own, shorter claim window.
+   */
+  claimBudgetMs: number;
 }
 
 /** D-130: a step that ran past its time limit. Its work may still finish; nothing it returns is recorded. */
@@ -59,7 +66,9 @@ export class StepTimeoutError extends Error {
  * the save: 3 + 2 × 20 + 1 + 2 = 46 (before: 40, so a 20-section slip stopped short of its save in the run that read it).
  */
 export const MAX_STEPS_PER_RUN = 64;
-export const DEFAULT_JOB_TIMINGS: JobRunnerTimings = { leaseMs: 3 * 60 * 1000, heartbeatMs: 30 * 1000, maxStepsPerRun: MAX_STEPS_PER_RUN, parallelSteps: 4 };
+/** D-140: see `JobRunnerTimings.claimBudgetMs`. Long enough that a fallback still starts after Gemini's 120 s limit. */
+export const REQUEST_CLAIM_BUDGET_MS = 125_000;
+export const DEFAULT_JOB_TIMINGS: JobRunnerTimings = { leaseMs: 3 * 60 * 1000, heartbeatMs: 30 * 1000, maxStepsPerRun: MAX_STEPS_PER_RUN, parallelSteps: 4, claimBudgetMs: REQUEST_CLAIM_BUDGET_MS };
 
 export class JobRunner {
   private timings: JobRunnerTimings;
@@ -138,11 +147,12 @@ export class JobRunner {
    * steps, e.g. one per retailer section), it looks again. Ends when nothing is running and nothing can be claimed.
    */
   private async run(filter: { jobId?: string; batchId?: string }): Promise<number> {
+    const claimUntil = this.clock.now().getTime() + this.timings.claimBudgetMs; // D-140
     let ran = 0;
     let finished = 0; // D-134: steps that ended (each may have added new due steps)
     const active = new Set<Promise<void>>();
     const fill = async () => {
-      while (ran < this.timings.maxStepsPerRun && active.size < this.timings.parallelSteps) {
+      while (ran < this.timings.maxStepsPerRun && active.size < this.timings.parallelSteps && this.clock.now().getTime() < claimUntil) {
         const claim = await this.repo.claimStep({ ...filter, scope: this.scope }, this.clock.newId(), this.clock.now(), this.timings.leaseMs);
         if (!claim) return;
         ran++;

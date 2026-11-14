@@ -21,6 +21,9 @@
     "supabase:synthetic-accounts": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/supabase-synthetic-accounts.ts",
     "check:supabase:preview": "node --env-file=.env.preview.local --conditions=react-server --import tsx scripts/check-supabase.ts --preview",
     "supabase:synthetic-accounts:preview": "SUPABASE_TEST_ENV_FILE=.env.supabase-preview-test.local node --env-file=.env.preview.local --conditions=react-server --import tsx scripts/supabase-synthetic-accounts.ts --preview",
+    "migrations:status:preview": "node --env-file=.env.preview.local --conditions=react-server --import tsx scripts/migration-status.ts --preview",
+    "migrations:apply:preview": "node --env-file=.env.preview.local --conditions=react-server --import tsx scripts/preview-migrate.ts",
+    "verify:providers": "node --env-file=.env.providers.local --conditions=react-server --import tsx scripts/real-provider-check.ts",
     "supabase:workflow": "node --env-file-if-exists=.env.local --env-file-if-exists=.env.supabase-test.local --conditions=react-server --import tsx scripts/supabase-workflow.ts",
     "supabase:latency": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/supabase-latency.ts"
   },
