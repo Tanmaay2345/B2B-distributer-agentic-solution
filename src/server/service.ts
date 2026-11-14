@@ -22,6 +22,8 @@ import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@
 import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
 import { estimateCost } from "@/domain/provider-prices";
 import { progressEvents, type ProgressEvent } from "@/domain/progress-events";
+import { answerProgressQuestion, classifyQuestion, type ProgressAnswer } from "@/domain/progress-questions";
+import { narrationLang } from "@/domain/narration";
 import { consolidate, identifyRetailer, recogniseProducts, type ConsolidationSummary, type ProductFindings, type RetailerFinding } from "@/domain/section-agents";
 import { clearedPlan, planLiveDrafts, type LiveDraft, type LivePlan } from "@/domain/live-drafts";
 import { ACTIVE_JOB_STATUSES, JOB_POLICY_VERSION, jobSummary, newStep, type ClaimedStep, type DocumentJob, type JobStep, type JobSummary, type RunnerTick, type StepCompletion } from "@/domain/jobs";
@@ -714,6 +716,7 @@ export class BatchService {
       voiceInfo: () => this.voiceInfo(),
       speak: (text: string, language?: ReplyLanguage) => this.speak(actor, text, language),
       speakStream: (text: string, language?: ReplyLanguage) => this.speakStream(actor, text, language),
+      askProgress: (batchId: string, input: { text: string; lastLanguage?: ReplyLanguage }) => this.askProgress(actor, batchId, input),
       list: () => this.list(actor),
       /** The documents without their change logs: what lists need (D-087). */
       listSummaries: () => this.deps.repo.listBatches(actor.orgId, { edits: false }),
@@ -2770,6 +2773,22 @@ export class BatchService {
       console.error("speech output error", error instanceof Error ? error.message : "unknown");
       throw new ServiceError("SPEECH_FAILED", "The reply could not be read aloud.", { reason: "FAILED" });
     }
+  }
+
+  /**
+   * D-127: a question asked while the document is processed, answered from its stored progress events (D-124) or the
+   * app's fixed rules, in the language it was asked in. Read-only: nothing is changed, nothing is sent to a provider.
+   */
+  private async askProgress(actor: Actor, batchId: string, input: { text: string; lastLanguage?: ReplyLanguage }): Promise<ProgressAnswer & { language: ReplyLanguage }> {
+    const text = input.text.replace(/\s+/g, " ").trim();
+    if (!text) throw new ServiceError("VALIDATION_FAILED", "Ask the question as 'text'.");
+    if (!this.limiter.take(`progress-q:${actor.orgId}:${actor.userId}`)) throw new ServiceError("RATE_LIMITED", "Too many questions at once. Wait a moment and ask again.");
+    const view = await this.view(actor, batchId);
+    const heard = detectLanguage(text, { previous: input.lastLanguage ?? null });
+    // Hindi heard in Roman letters is answered in Hinglish (Roman); Devanagari in Devanagari (D-082 scripts).
+    const lang = heard.reply === "hi" && heard.script === "roman" ? "hinglish" : narrationLang(heard.reply);
+    const answer = answerProgressQuestion(classifyQuestion(text), view.progress, lang, this.now());
+    return { ...answer, language: lang };
   }
 
   /**

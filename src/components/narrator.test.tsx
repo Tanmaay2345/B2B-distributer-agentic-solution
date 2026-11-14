@@ -2,7 +2,8 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProgressEvent } from "@/domain/progress-events";
-import { LANGUAGE_KEY, NARRATION_KEY, NARRATION_SETTLE_MS, NarrationControl, serviceSpeaker, useNarration, type Speaker } from "./narrator";
+import { LANGUAGE_KEY, NARRATION_KEY, NARRATION_SETTLE_MS, NarrationControl, serviceSpeaker, useAsk, useNarration, type AskDeps, type Speaker } from "./narrator";
+import type { StartRecording } from "./voice-assistant";
 
 /** D-125: the voice control — opt-in, remembered, each update once, stoppable, captioned. A fake voice; no audio. */
 const at = "2026-11-13T09:00:00.000Z";
@@ -191,5 +192,68 @@ describe("the assistant's own voice, with the browser's as fallback (D-126)", ()
     await said;
     expect(played).toEqual([]);
     expect(fallback.said).toEqual([]);
+  });
+});
+
+describe("asking while it is processed (D-127)", () => {
+  /** A microphone that hears speech, then ends the recording; or one that hears nothing. */
+  const mic = (speech = true): StartRecording => async (onAutoStop, onLevel) => {
+    queueMicrotask(() => {
+      for (let t = 0; t <= 1200; t += 85) onLevel?.(speech && t > 350 ? 0.6 : 0.005, t);
+      onAutoStop();
+    });
+    return { stop: async () => new Uint8Array([1, 2]), cancel: () => {} };
+  };
+  function Ask({ events, speaker, deps }: { events: ProgressEvent[]; speaker: Speaker; deps: AskDeps }) {
+    const narration = useNarration({ documentId: "q", events, speaker });
+    const asking = useAsk(narration, deps);
+    return <NarrationControl narration={narration} asking={asking} />;
+  }
+
+  it("Ask stops what is being said, holds the narration, says and shows the answer, then the narration goes on, combined", async () => {
+    localStorage.setItem(NARRATION_KEY, "on");
+    const speaker = fakeSpeaker();
+    const asked: string[] = [];
+    const deps: AskDeps = { startRecording: mic(), transcribe: async () => ({ transcript: "How many shops have you identified?", language: "en" }), ask: async (text) => (asked.push(text), { text: "I've found 2 retailer sections.", lang: "en" }) };
+    const { rerender } = render(<Ask events={[received, reading]} speaker={speaker} deps={deps} />);
+    await settle();
+    expect(speaker.said).toHaveLength(1); // the start, being said
+    fireEvent.click(screen.getByRole("button", { name: "Ask a question" }));
+    expect(speaker.stops).toBeGreaterThanOrEqual(1); // narration stopped at once
+    // Meanwhile the document moves on: nothing is narrated while the question is open.
+    rerender(<Ask events={[received, reading, read, saving]} speaker={speaker} deps={deps} />);
+    await settle();
+    await vi.waitFor(() => expect(speaker.said.at(-1)).toBe("I've found 2 retailer sections."));
+    expect(asked).toEqual(["How many shops have you identified?"]);
+    expect(screen.getByRole("status").textContent).toBe("I've found 2 retailer sections.");
+    expect(screen.getByText("You asked: “How many shops have you identified?”")).toBeTruthy();
+    expect(speaker.said).toHaveLength(2); // the progress that happened meanwhile was not said over the answer
+    speaker.finish(); // the answer ends
+    await act(async () => {});
+    await settle();
+    expect(speaker.said).toHaveLength(3);
+    expect(speaker.said[2]).toMatch(/^I found 2 shops and 3 lines\./); // the narration goes on with one combined update
+    expect(localStorage.getItem(LANGUAGE_KEY)).toBe("en"); // and from now on in the language the person spoke
+  });
+
+  it("nothing heard: said so, nothing asked, the narration goes on", async () => {
+    localStorage.setItem(NARRATION_KEY, "on");
+    const speaker = fakeSpeaker();
+    const ask = vi.fn();
+    render(<Ask events={[received, reading]} speaker={speaker} deps={{ startRecording: mic(false), transcribe: vi.fn(), ask }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Ask a question" }));
+    await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toBe("I didn't hear a question. Press Ask and try again."));
+    expect(ask).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Ask a question" })).toBeTruthy();
+  });
+
+  it("the answer is shown even with voice updates off, because it was asked for", async () => {
+    localStorage.setItem(NARRATION_KEY, "off");
+    const speaker = fakeSpeaker();
+    render(<Ask events={[received, reading]} speaker={speaker} deps={{ startRecording: mic(), transcribe: async () => ({ transcript: "is it saved" }), ask: async () => ({ text: "Not yet — the slip is still being read.", lang: "en" }) }} />);
+    await settle();
+    expect(speaker.said).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Ask a question" }));
+    await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("Not yet — the slip is still being read."));
   });
 });

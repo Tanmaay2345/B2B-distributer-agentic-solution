@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { narrationLang, narrationText, planNarration, type NarrationLang } from "@/domain/narration";
 import type { ProgressEvent } from "@/domain/progress-events";
+import { Endpointer, type EndpointConfig } from "./endpointer";
+import { startMicRecording, type StartRecording } from "./voice-assistant";
 
 /**
  * Spoken progress while a document is processed (D-125, voice agent V2). It only says what the server's progress
@@ -182,6 +184,10 @@ export interface Narration {
   caption: { text: string; lang: NarrationLang } | null;
   speaking: boolean;
   voiceAvailable: boolean;
+  /** D-127: while held (a question is being asked or answered), nothing new is narrated; events wait and are combined. */
+  hold(on: boolean): void;
+  /** D-127: says an answer now (after stopping anything being said), with its caption. */
+  say(text: string, lang: NarrationLang): Promise<void>;
 }
 
 export function useNarration({ documentId, events, speaker, settleMs = NARRATION_SETTLE_MS }: { documentId: string; events: readonly ProgressEvent[]; speaker: Speaker; settleMs?: number }): Narration {
@@ -190,6 +196,7 @@ export function useNarration({ documentId, events, speaker, settleMs = NARRATION
     return v === "on" || v === "off" ? v : null;
   });
   const on = choice === "on";
+  const [held, setHeld] = useState(false);
   const [caption, setCaption] = useState<Narration["caption"]>(null);
   const [speaking, setSpeaking] = useState(false);
   const said = useRef<Set<string>>(new Set(JSON.parse(read("session", NARRATED_KEY(documentId)) ?? "[]") as string[]));
@@ -232,7 +239,7 @@ export function useNarration({ documentId, events, speaker, settleMs = NARRATION
 
   // New events: wait until they settle, plan once, mark what the plan covers as said, then speak it.
   useEffect(() => {
-    if (!on) return;
+    if (!on || held) return;
     const t = setTimeout(() => {
       const lines = planNarration(events, said.current);
       if (lines.length === 0) return;
@@ -248,7 +255,7 @@ export function useNarration({ documentId, events, speaker, settleMs = NARRATION
       void play();
     }, settleMs);
     return () => clearTimeout(t);
-  }, [events, on, settleMs, speaker, play, remember]);
+  }, [events, on, held, settleMs, speaker, play, remember]);
 
   useEffect(() => () => stop(), [stop]);
 
@@ -257,12 +264,123 @@ export function useNarration({ documentId, events, speaker, settleMs = NARRATION
     setChoice(value ? "on" : "off");
     if (!value) stop();
   };
-  return { choice, on, setOn, stop, caption: on ? caption : null, speaking, voiceAvailable: speaker.available };
+  const hold = useCallback(
+    (value: boolean) => {
+      if (value) stop();
+      setHeld(value);
+    },
+    [stop],
+  );
+  const say = useCallback(
+    async (text: string, lang: NarrationLang) => {
+      stop();
+      setCaption({ text, lang });
+      if (!speaker.available) return;
+      queue.current = [{ text, lang }];
+      await play();
+    },
+    [stop, speaker, play],
+  );
+  // An answer is shown even with voice updates off: it was asked for.
+  return { choice, on, setOn, stop, caption: on || held ? caption : null, speaking, voiceAvailable: speaker.available, hold, say };
 }
 
-/** The voice control and the caption of what is said. */
-export function NarrationControl({ narration }: { narration: Narration }) {
+/** Listening for one question (D-127): it ends soon after the person stops, and gives up if nothing is said. */
+export const QUESTION_ENDPOINT: Partial<EndpointConfig> = { endOfSpeechMs: 1400, noSpeechTimeoutMs: 7000, maxRecordingMs: 15000 };
+
+export type AskState = "idle" | "listening" | "thinking" | "answering";
+export interface AskDeps {
+  /** The recording, transcribed by the app's speech service (Gnani REST, D-022). */
+  transcribe: (audio: Uint8Array) => Promise<{ transcript: string; language?: string }>;
+  /** The server's answer from the document's stored progress (D-127). */
+  ask: (text: string, lastLanguage?: string) => Promise<{ text: string; lang: NarrationLang }>;
+  startRecording?: StartRecording;
+}
+
+/**
+ * Asking a question while the document is processed (D-127): pressing Ask stops what is being said and holds the
+ * narration, records one question, has it transcribed and answered, says and shows the answer, then lets the narration
+ * go on (what happened meanwhile is combined into one update). Pressing it again, or Stop, ends it at once.
+ */
+export function useAsk(narration: Narration, deps: AskDeps) {
+  const [state, setState] = useState<AskState>("idle");
+  const [heard, setHeard] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const turn = useRef(0);
+  const recorder = useRef<{ stop(): Promise<Uint8Array>; cancel(): void } | null>(null);
+  const { hold, say } = narration;
+  const { transcribe, ask, startRecording = startMicRecording } = deps;
+
+  const end = useCallback(() => {
+    turn.current++;
+    recorder.current?.cancel();
+    recorder.current = null;
+    setState("idle");
+    hold(false);
+  }, [hold]);
+
+  const start = useCallback(async () => {
+    const mine = ++turn.current;
+    hold(true);
+    setHeard(null);
+    setProblem(null);
+    setState("listening");
+    const ep = new Endpointer(QUESTION_ENDPOINT);
+    let finish!: () => void;
+    const finished = new Promise<void>((r) => (finish = r));
+    let spoke = false;
+    try {
+      recorder.current = await startRecording(
+        () => finish(),
+        (level, atMs) => {
+          const st = ep.push(level, atMs);
+          if (st.heardSpeech) spoke = true;
+          if (st.decision) finish();
+        },
+        () => finish(),
+      );
+    } catch (e) {
+      if (mine !== turn.current) return;
+      setProblem(e instanceof Error ? e.message : "The microphone could not be opened.");
+      end();
+      return;
+    }
+    await finished;
+    if (mine !== turn.current || !recorder.current) return;
+    const audio = await recorder.current.stop().catch(() => null);
+    recorder.current = null;
+    if (mine !== turn.current) return;
+    if (!audio || !spoke) {
+      setProblem("I didn't hear a question. Press Ask and try again.");
+      end();
+      return;
+    }
+    setState("thinking");
+    try {
+      const lastLanguage = read("local", LANGUAGE_KEY) ?? undefined;
+      const words = await transcribe(audio);
+      if (mine !== turn.current) return;
+      if (!words.transcript.trim()) throw new Error("I didn't catch that. Press Ask and try again.");
+      setHeard(words.transcript);
+      const answer = await ask(words.transcript, words.language ?? lastLanguage);
+      if (mine !== turn.current) return;
+      write("local", LANGUAGE_KEY, answer.lang); // the conversation's language from now on (D-082)
+      setState("answering");
+      await say(answer.text, answer.lang);
+    } catch (e) {
+      if (mine === turn.current) setProblem(e instanceof Error ? e.message : "The question could not be answered.");
+    } finally {
+      if (mine === turn.current) end();
+    }
+  }, [ask, end, hold, say, startRecording, transcribe]);
+
+  return { state, heard, problem, start, end };
+}
+
+/** The voice control and the caption of what is said; with `asking`, the Ask button (D-127). */
+export function NarrationControl({ narration, asking }: { narration: Narration; asking?: ReturnType<typeof useAsk> }) {
   const { choice, on, setOn, stop, caption, speaking, voiceAvailable } = narration;
+  const asks = asking ?? null;
   return (
     <div className="narration" data-narration={on ? "on" : "off"}>
       {choice === null ? (
@@ -274,11 +392,18 @@ export function NarrationControl({ narration }: { narration: Narration }) {
           {on ? "Voice updates: on" : "Voice updates: off"}
         </button>
       )}
-      {on && speaking && (
-        <button type="button" className="btn" onClick={stop}>
+      {asks && (
+        <button type="button" className="btn" aria-pressed={asks.state !== "idle"} onClick={() => (asks.state === "idle" ? void asks.start() : asks.end())}>
+          {asks.state === "listening" ? "Listening… (tap to stop)" : asks.state === "thinking" ? "Finding the answer…" : asks.state === "answering" ? "Answering (tap to stop)" : "Ask a question"}
+        </button>
+      )}
+      {(on || asks?.state === "answering") && speaking && (
+        <button type="button" className="btn" onClick={() => (asks?.state === "answering" ? asks.end() : stop())}>
           Stop
         </button>
       )}
+      {asks?.heard && <span className="narration-note">You asked: “{asks.heard}”</span>}
+      {asks?.problem && <span className="narration-note" role="alert">{asks.problem}</span>}
       {on && !voiceAvailable && <span className="narration-note">This browser has no voice: updates are shown here only.</span>}
       {caption && (
         <p className="narration-caption" role="status" aria-live="polite" lang={HTML_LANG[caption.lang]}>
