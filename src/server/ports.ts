@@ -111,6 +111,12 @@ export interface BatchRepository {
   findAgentTaskByRequestId(orgId: string, userId: string, requestId: string): Promise<AgentTask | null>;
   listAgentTasks(orgId: string, userId: string): Promise<AgentTask[]>;
   /**
+   * D-144: agent tasks that follow document jobs in this environment (`following.scope`), oldest first, for the
+   * scheduler to advance — of every organisation (the scheduler is the server's own worker; each task is then advanced
+   * as its own owner, through the same organisation-scoped service).
+   */
+  listFollowingAgentTasks(scope: string, limit: number): Promise<AgentTask[]>;
+  /**
    * Inserts a new task only if its owner has no active task (`isActiveTask` at `now`) and no task
    * with the same requestId, in ONE atomic step with its audit events (P1). Refused inserts write
    * nothing. In SQL this is a transaction (or a partial unique index on the owner's active task).

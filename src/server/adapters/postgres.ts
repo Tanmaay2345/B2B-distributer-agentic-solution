@@ -829,6 +829,14 @@ export class PostgresRepository implements BatchRepository, MembershipDirectory 
     return rows.length ? (rows[0].task as AgentTask) : null;
   }
 
+  async listFollowingAgentTasks(scope: string, limit: number): Promise<AgentTask[]> {
+    const rows = await this.sql`
+      select task from agent_tasks
+      where state = 'executing' and jsonb_typeof(task -> 'following') = 'object' and task -> 'following' ->> 'scope' = ${scope}
+      order by updated_at asc limit ${limit}`;
+    return rows.map((r) => r.task as AgentTask);
+  }
+
   async listAgentTasks(orgId: string, userId: string): Promise<AgentTask[]> {
     const rows = await this.sql`
       select task from agent_tasks where org_id = ${orgId}::uuid and created_by = ${userId}::uuid order by created_at desc`.catch(invalidIdAsEmpty);

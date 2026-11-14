@@ -366,6 +366,34 @@ suite("Row Level Security (defence in depth for direct browser access)", () => {
     await expect(as("authenticated", A.userId, (tx) => tx`update agent_tasks set state = 'cancelled'`)).rejects.toThrow(/permission denied/);
   });
 
+  it("D-144: the scheduler's list of agent tasks following document jobs — this environment's only, executing only, oldest first", async () => {
+    const owners = [await db.addAccount("Distributor F1"), await db.addAccount("Distributor F2"), await db.addAccount("Distributor F3"), await db.addAccount("Distributor F4")];
+    const at = (s: number) => new Date(clock.getTime() + s * 1000);
+    const task = (owner: { orgId: string; userId: string }, state: AgentTask["state"], following: AgentTask["following"]): AgentTask => ({
+      id: randomUUID(), orgId: owner.orgId, createdBy: owner.userId, createdAt: at(0).toISOString(), updatedAt: at(0).toISOString(), revision: 0,
+      kind: "process_documents", state, input: { text: "Process today's slips", transcriptionId: null, via: "voice" },
+      scope: { day: "2026-10-22", timezone: "Asia/Kolkata", includeEarlier: false }, documents: [], pending: null,
+      knownIds: { batches: [], rows: [], groups: [], proposals: [] }, skipped: [], handledRequests: [], lease: null, log: [], outcome: null, following,
+    });
+    const [older, newer, otherScope, waiting] = [
+      task(owners[0], "executing", { since: at(0).toISOString(), until: null, scope: "production" }),
+      task(owners[1], "executing", { since: at(0).toISOString(), until: null, scope: "production" }),
+      task(owners[2], "executing", { since: at(0).toISOString(), until: null, scope: "preview" }),
+      task(owners[3], "awaiting_approval", null),
+    ];
+    expect((await db.repo.insertAgentTask(older, [], null, at(1))).ok).toBe(true);
+    expect((await db.repo.insertAgentTask(newer, [], null, at(2))).ok).toBe(true);
+    expect((await db.repo.insertAgentTask(otherScope, [], null, at(3))).ok).toBe(true);
+    expect((await db.repo.insertAgentTask(waiting, [], null, at(4))).ok).toBe(true);
+    const ids = (ts: AgentTask[]) => ts.map((t) => t.id);
+    expect(ids(await db.repo.listFollowingAgentTasks("production", 10))).toEqual([older.id, newer.id]);
+    expect(ids(await db.repo.listFollowingAgentTasks("production", 1))).toEqual([older.id]);
+    expect(ids(await db.repo.listFollowingAgentTasks("preview", 10))).toEqual([otherScope.id]);
+    // No longer following (moved on): no longer listed.
+    expect((await db.repo.saveAgentTask({ ...older, following: null, state: "awaiting_approval", revision: 1 }, 0, [], at(5))).ok).toBe(true);
+    expect(ids(await db.repo.listFollowingAgentTasks("production", 10))).toEqual([newer.id]);
+  });
+
   it("creates the documents bucket as private with the upload limits", async () => {
     const [bucket] = await db.sql`select public, file_size_limit, allowed_mime_types from storage.buckets where id = 'documents'`;
     expect(bucket.public).toBe(false);

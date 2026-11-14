@@ -47,13 +47,31 @@ const TOOL_SCHEMAS = {
   confirm_change: z.object({ batchId: Id, proposalId: Id, confirmedValue: z.string().trim().min(1).max(20).optional() }).strict(),
   reject_change: z.object({ batchId: Id, proposalId: Id }).strict(),
   approve_document: z.object({ batchId: Id, revision: z.number().int().min(0) }).strict(),
+  /**
+   * D-143 (document jobs on): start the document's reading as a durable job through the existing reading path
+   * (limits, reservation, claim, job). Returns at once; the backend orchestrator runs the job.
+   */
+  start_reading: z.object({ batchId: Id }).strict(),
+  /** D-143: the person's answer to the backend's placement question; the backend validates it (stale revision → refused). */
+  answer_placement: z
+    .object({
+      batchId: Id,
+      target: Id.nullable(),
+      choice: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("known"), name: z.string().trim().min(1).max(120) }).strict(),
+        z.object({ kind: z.literal("document"), groupId: Id }).strict(),
+        z.object({ kind: z.literal("new"), name: z.string().trim().min(1).max(120).optional() }).strict(),
+      ]),
+      revision: z.number().int().min(0),
+    })
+    .strict(),
 } as const;
 
 export type ToolName = keyof typeof TOOL_SCHEMAS;
 export type ToolArgs<N extends ToolName> = z.infer<(typeof TOOL_SCHEMAS)[N]>;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 /** Tools that can change stored data (all through existing services). */
-export const MUTATING_TOOLS: ReadonlySet<ToolName> = new Set(["extract_document", "start_manual_entry", "propose_change", "run_command", "confirm_change", "reject_change", "approve_document"]);
+export const MUTATING_TOOLS: ReadonlySet<ToolName> = new Set(["extract_document", "start_manual_entry", "propose_change", "run_command", "confirm_change", "reject_change", "approve_document", "start_reading", "answer_placement"]);
 
 const RUN: { [N in ToolName]: (api: ActorApi, a: ToolArgs<N>, via: "voice" | "text_command") => Promise<unknown> } = {
   list_documents: (api) => api.list(),
@@ -65,6 +83,8 @@ const RUN: { [N in ToolName]: (api: ActorApi, a: ToolArgs<N>, via: "voice" | "te
   confirm_change: (api, a) => api.confirmProposal(a.batchId, a.proposalId, { confirmedValue: a.confirmedValue }),
   reject_change: (api, a) => api.rejectProposal(a.batchId, a.proposalId),
   approve_document: (api, a) => api.confirm(a.batchId, a.revision),
+  start_reading: (api, a) => api.startReading(a.batchId, { allowPaid: true }), // the agent asks "paid?" before this
+  answer_placement: (api, a) => api.answerPlacement(a.batchId, { target: a.target, choice: a.choice, expectedRevision: a.revision }),
 };
 
 /** Refused before anything runs: unknown tool, bad arguments, an id this task was never given. */

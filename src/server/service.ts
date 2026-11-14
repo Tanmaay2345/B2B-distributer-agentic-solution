@@ -691,6 +691,11 @@ export class BatchService {
     return this.deps.documentJobs === true;
   }
 
+  /** D-144: this deployment's job scope (D-118): its scheduler advances only jobs and agent tasks of this scope. */
+  get jobScopeName(): string {
+    return this.deps.jobScope ?? "default";
+  }
+
   /** A view of the service bound to one actor (used by routes and tests). */
   forActor(actor: Actor) {
     return {

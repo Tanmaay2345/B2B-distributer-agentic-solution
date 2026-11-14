@@ -488,6 +488,16 @@ export class JsonFileRepository implements BatchRepository {
     });
   }
 
+  listFollowingAgentTasks(scope: string, limit: number) {
+    return this.exclusive(async () =>
+      Object.values((await this.read()).agentTasks)
+        .filter((t) => t.state === "executing" && t.following && t.following.scope === scope)
+        .map(({ requestId: _r, ...task }) => task as AgentTask)
+        .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+        .slice(0, limit),
+    );
+  }
+
   listAgentTasks(orgId: string, userId: string) {
     return this.exclusive(async () =>
       Object.values((await this.read()).agentTasks)

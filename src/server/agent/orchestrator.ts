@@ -15,6 +15,8 @@ import {
   type AgentTask,
 } from "@/domain/agent";
 import { resolveRetailer } from "@/domain/actions";
+import { nextQuestion } from "@/domain/integration";
+import type { ProgressEvent } from "@/domain/progress-events";
 import type { Actor, AuditEvent, Batch, Issue, IssueCode } from "@/domain/types";
 import type { BatchRepository } from "../ports";
 import { ServiceError, type ActionOutcome, type BatchService, type BatchView, type ProposalDecision } from "../service";
@@ -88,7 +90,15 @@ export interface AgentTimings {
 }
 
 /** What the API returns: the task without internal bookkeeping, plus display helpers. */
-export type AgentTaskView = Omit<AgentTask, "knownIds" | "handledRequests" | "lease"> & { label: string; interrupted: boolean };
+/**
+ * D-143: `progress` — for each document the task is still working on, its document job (if any) and the progress events
+ * the backend recorded (D-124: built from stored job and reading state only, never guessed). The conversation narrates
+ * these; it never invents a stage.
+ */
+export type AgentTaskView = Omit<AgentTask, "knownIds" | "handledRequests" | "lease"> & { label: string; interrupted: boolean; progress?: { batchId: string; name: string; jobId: string | null; events: ProgressEvent[] }[] };
+
+/** D-143: how long one request may spend starting and following readings before it hands the rest to the next check. */
+export const FOLLOW_BUDGET_MS = 240_000;
 
 type RequestMeta = { revision?: number; requestId?: string };
 
@@ -102,6 +112,8 @@ class Run {
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   /** True once this request has done anything (a tool call or a transition). */
   acted = false;
+  /** D-143: readings this request started as jobs; run together (each bounded by the job runner's own budget). */
+  finishers: (() => Promise<unknown>)[] = [];
 
   constructor(
     private svc: AgentService,
@@ -145,7 +157,7 @@ class Run {
   startHeartbeat(ms: number) {
     this.heartbeat = setInterval(() => {
       void this.withLock(async () => {
-        if (!WORKING_STATES.has(this.task.state)) return;
+        if (!WORKING_STATES.has(this.task.state) || this.task.following) return;
         const prev = this.task.revision;
         const next: AgentTask = { ...this.task, lease: { until: new Date(this.svc.now().getTime() + this.svc.timings.leaseMs).toISOString() }, revision: prev + 1 };
         const saved = await this.svc.repo.saveAgentTask(next, prev, [], this.svc.now());
@@ -219,7 +231,8 @@ class Run {
     const handled = requestId && !this.task.handledRequests.includes(requestId) ? [...this.task.handledRequests, requestId].slice(-50) : this.task.handledRequests;
     // A working task renews its lease at every checkpoint, so a long run that keeps saving is never
     // mistaken for an interrupted one (and taken over by a retry, a cancel or a new start).
-    const lease = WORKING_STATES.has(this.task.state) ? { until: new Date(this.svc.now().getTime() + this.svc.timings.leaseMs).toISOString() } : this.task.lease;
+    // D-143: a task following document jobs is held by no request (lease null); `following.until` guards an advance.
+    const lease = this.task.following ? null : WORKING_STATES.has(this.task.state) ? { until: new Date(this.svc.now().getTime() + this.svc.timings.leaseMs).toISOString() } : this.task.lease;
     const next: AgentTask = { ...this.task, lease, revision: prev + 1, updatedAt: this.at(), handledRequests: handled };
     const saved = await this.svc.repo.saveAgentTask(next, prev, this.events, this.svc.now());
     if (!saved.ok && saved.reason === "active") {
@@ -315,8 +328,10 @@ export class AgentService {
 
   toView(task: AgentTask): AgentTaskView {
     const { knownIds: _k, handledRequests: _h, lease, ...rest } = task;
-    const interrupted = WORKING_STATES.has(task.state) && (!lease || Date.parse(lease.until) < this.now().getTime());
-    const label = interrupted
+    const interrupted = WORKING_STATES.has(task.state) && !task.following && (!lease || Date.parse(lease.until) < this.now().getTime());
+    const label = task.following && !task.cancelRequested
+      ? "Reading documents — following their processing"
+      : interrupted
       ? task.cancelRequested
         ? "Interrupted while cancelling — cancel again to close it"
         : "Interrupted — retry to continue"
@@ -400,7 +415,68 @@ export class AgentService {
   }
 
   async get(actor: Actor, taskId: string): Promise<AgentTaskView> {
-    return this.toView(await this.load(actor, taskId));
+    const task = await this.load(actor, taskId);
+    const view = this.toView(task);
+    if (TERMINAL_STATES.has(task.state)) return view;
+    // D-143: the backend's own progress events for the documents still being worked on (read-only).
+    const api = this.deps.batches.forActor(actor);
+    const active = task.documents.filter((d) => d.status === "reading" || d.status === "pending").slice(0, 20);
+    const progress = await Promise.all(
+      active.map(async (d) => {
+        const v = await api.view(d.batchId).catch(() => null);
+        return { batchId: d.batchId, name: d.name, jobId: d.jobId ?? null, events: v?.progress ?? [] };
+      }),
+    );
+    return { ...view, progress };
+  }
+
+  /**
+   * D-143/D-144: moves a task that follows document jobs on, from the backend's own state only. Called by the SCHEDULER
+   * (`advanceFollowing`, from the job tick) — never by the browser: the frontend only observes. It runs no job step (the
+   * tick's dispatch does that); it reads each document's status and takes in what finished: read documents are checked,
+   * failures carry the backend's reason, and when nothing is reading any more the task goes on to its questions or
+   * approval. A revision-checked save of `following.until` makes sure two ticks never advance it at once.
+   */
+  async advance(actor: Actor, taskId: string): Promise<void> {
+    const task = await this.load(actor, taskId);
+    if (task.state !== "executing" || !task.following) return;
+    if (task.following.until && Date.parse(task.following.until) > this.now().getTime()) return; // another check has it
+    const run = new Run(this, task, this.deps.batches.forActor(actor), actor);
+    run.task = { ...run.task, following: { ...task.following, until: new Date(this.now().getTime() + this.timings.leaseMs).toISOString() } };
+    try {
+      await run.save();
+    } catch (e) {
+      if (e instanceof ServiceError && e.code === "CONFLICT") return; // another check took it first
+      throw e;
+    }
+    await this.guard(run, async (r) => {
+      if (r.task.cancelRequested) {
+        r.task = { ...r.task, following: null };
+        await this.finishCancel(r, null);
+        return;
+      }
+      if (await this.collectReadings(r)) return;
+      for (const doc of r.task.documents.filter((d) => d.status === "pending")) await this.reviewDocument(r, doc.batchId);
+      await r.save();
+      await this.next(r);
+    });
+  }
+
+  /**
+   * D-144: the scheduler's part for agent tasks (called by the job tick after its dispatch). Advances every task of this
+   * environment that follows document jobs, oldest first, each as its OWN owner through the same organisation-scoped
+   * service (so isolation is the same as for the person), until `until` or `limit`. One task's error is recorded on that
+   * task (by `advance`) and never stops the others. Returns how many tasks it looked at.
+   */
+  async advanceFollowing(opts: { until: number; limit?: number }): Promise<number> {
+    const tasks = await this.repo.listFollowingAgentTasks(this.deps.batches.jobScopeName, opts.limit ?? 20);
+    let n = 0;
+    for (const t of tasks) {
+      if (this.now().getTime() >= opts.until) break;
+      n++;
+      await this.advance({ userId: t.createdBy, orgId: t.orgId }, t.id).catch((e) => console.error("agent task advance", e instanceof Error ? e.name : "unknown"));
+    }
+    return n;
   }
 
   async list(actor: Actor): Promise<AgentTaskView[]> {
@@ -626,8 +702,11 @@ export class AgentService {
       const run = new Run(this, task, this.deps.batches.forActor(actor), actor);
       run.mayFinishCancel = false;
       const interrupted = this.toView(task).interrupted;
+      // D-143: following document jobs with no check advancing it right now: nothing is working on the task itself.
+      const idleFollowing = Boolean(task.following && (!task.following.until || Date.parse(task.following.until) <= this.now().getTime()));
+      if (idleFollowing) run.task = { ...run.task, following: null };
       try {
-        if (WORKING_STATES.has(task.state) && !interrupted) {
+        if (WORKING_STATES.has(task.state) && !interrupted && !idleFollowing) {
           if (task.cancelRequested) return this.toView(task);
           run.task = { ...run.task, cancelRequested: { at: this.now().toISOString(), by: actor.userId } };
           run.events.push(this.event(task, actor, "agent_cancel_requested", "Cancellation requested; the current step finishes, nothing new starts.", task.id, { state: task.state }));
@@ -830,6 +909,12 @@ export class AgentService {
       if (doc.needsReading) await this.readDocument(run, doc.batchId, allowPaid);
       else if (doc.batchStatus === "extracting") await this.waitForReading(run, doc.batchId);
     }
+    if (this.jobsOn) {
+      // D-143: the readings this request started run together, each within the job runner's own budget; whatever is
+      // still running afterwards is followed by the scheduler (D-144) instead of holding this request.
+      await Promise.allSettled(run.finishers.splice(0).map((f) => f()));
+      if (await this.collectReadings(run)) return;
+    }
     for (const doc of run.task.documents.filter((d) => d.status === "pending")) await this.reviewDocument(run, doc.batchId);
     await run.save();
     await this.next(run);
@@ -852,6 +937,22 @@ export class AgentService {
     }
     run.updateDoc(batchId, { status: "reading", message: `Reading with the ${info.provider} reader…` });
     await run.save(); // the document shows "reading" while it runs
+    if (this.jobsOn) {
+      // D-143: through the job system — the backend creates the job, runs it, falls back, recovers. The agent keeps the
+      // job id and follows it; it does not read the document itself.
+      const started = await run.tool("start_reading", { batchId });
+      if (!started.ok) {
+        run.updateDoc(batchId, { status: "extraction_failed", needsReading: false, message: started.message });
+        await run.save();
+        return;
+      }
+      run.finishers.push((started.value as { finish: () => Promise<unknown> }).finish);
+      const jobId = await this.jobIdOf(run, batchId);
+      run.updateDoc(batchId, { needsReading: false, jobId, message: "Being read (processing job started)." });
+      run.done(batchId, "reading started");
+      await run.save();
+      return;
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const r = await Promise.race([
       run.tool("extract_document", { batchId }),
@@ -877,6 +978,12 @@ export class AgentService {
   private async waitForReading(run: Run, batchId: string) {
     run.updateDoc(batchId, { status: "reading", message: "Being read by another operation; waiting for it (not reading it twice)." });
     await run.save();
+    if (this.jobsOn) {
+      // D-143: follow the job already reading it, by its id, instead of polling for a fixed time.
+      run.updateDoc(batchId, { jobId: await this.jobIdOf(run, batchId) });
+      await run.save();
+      return;
+    }
     const until = Date.now() + this.timings.waitForReadingMs;
     for (;;) {
       const r = await run.quietRead(batchId);
@@ -935,6 +1042,49 @@ export class AgentService {
   }
 
   /** Asks the next answerable question, or moves on to approval. */
+  private get jobsOn(): boolean {
+    return this.deps.batches.documentJobsEnabled;
+  }
+
+  /** The document's current job (the newest), read through the org-scoped service; null without one. */
+  private async jobIdOf(run: Run, batchId: string): Promise<string | null> {
+    const jobs = await run.api.jobs(batchId).catch(() => []);
+    return jobs[0]?.id ?? null;
+  }
+
+  /**
+   * D-143: takes in what the documents' jobs have done: a read document goes on to its checks, a failed reading is
+   * reported with the backend's own reason, anything still reading is followed. Returns true while the task follows
+   * readings (saved, held by no request; the scheduler's tick advances it, D-144).
+   */
+  private async collectReadings(run: Run): Promise<boolean> {
+    for (const doc of run.task.documents.filter((d) => d.status === "reading")) {
+      const r = await run.quietRead(doc.batchId);
+      if (!r.ok) {
+        run.updateDoc(doc.batchId, { status: "needs_review", message: r.message });
+        continue;
+      }
+      const b = (r.value as BatchView).batch;
+      if (b.status === "extracting") continue;
+      run.views.delete(doc.batchId);
+      if (b.status === "in_review") {
+        run.done(doc.batchId, "read (now in review)");
+        run.updateDoc(doc.batchId, { batchStatus: b.status, status: "pending", message: null });
+      } else if (b.status === "extraction_failed") {
+        run.updateDoc(doc.batchId, { batchStatus: b.status, status: "extraction_failed", message: b.extraction?.error ?? "Reading failed." });
+      } else run.updateDoc(doc.batchId, { batchStatus: b.status, status: "pending", message: null });
+    }
+    const still = run.task.documents.filter((d) => d.status === "reading");
+    if (still.length) {
+      if (!run.task.following) run.note(`Following ${still.length} document(s) still being processed; progress is shown as the backend reports it.`);
+      run.task = { ...run.task, following: { since: run.task.following?.since ?? this.now().toISOString(), until: null, scope: this.deps.batches.jobScopeName } };
+      await run.save();
+      return true;
+    }
+    if (run.task.following) run.task = { ...run.task, following: null };
+    return false;
+  }
+
   private async next(run: Run) {
     for (const doc of run.task.documents.filter((d) => d.status === "needs_review" || d.status === "ready")) {
       let view = run.views.get(doc.batchId);
@@ -949,6 +1099,23 @@ export class AgentService {
         const r = review0.rows.find((x) => x.id === rowId);
         return r ? `"${r.productName.value ?? r.productName.raw ?? "unnamed product"}" (${r.quantity.value ?? r.quantity.raw ?? "?"} ${r.unit.value ?? r.unit.raw ?? ""})`.replace(" )", ")") : "this line";
       };
+      // 0. D-143: a retailer section that looks like one on record, or whose name is unclear: the backend's own
+      // placement question. The answer goes back to the backend, which validates it; nothing is merged or guessed.
+      // Only where there is something on record to choose from: a missing or unreadable name with no look-alike is the
+      // field question below ("say the retailer's name").
+      const pq = nextQuestion(review0);
+      const placed = pq && pq.target !== null ? review0.understanding?.placements.find((p) => p.groupId === pq.target) : undefined;
+      if (pq && pq.target !== null && (placed?.candidates.length ?? 0) > 0 && !run.task.skipped.includes(`${doc.batchId}:${pq.target}:placement`)) {
+        return this.ask(run, {
+          kind: "placement",
+          text: `${doc.name}: ${pq.text} Say ${pq.options.map((o) => `"${o.label}"`).join(" or ")} — or "skip" to leave it for manual review.`,
+          batchId: doc.batchId,
+          target: { kind: "group", id: pq.target, field: "retailerName" },
+          expects: "choice",
+          choices: pq.options.map((o) => o.label),
+          placement: { options: pq.options },
+        });
+      }
       // 1. Lines not linked to any retailer: ask which retailer on this document they belong to.
       const loose = review0.rows.find((x) => x.groupId === null && !run.task.skipped.includes(`${doc.batchId}:${x.id}:assign`));
       if (loose && groupNames.length) {
@@ -1039,7 +1206,7 @@ export class AgentService {
 
   private async answerField(run: Run, q: AgentQuestion, answer: string, requestId?: string) {
     const key =
-      q.kind === "assign" ? `${q.batchId}:${q.target!.id}:assign` : q.kind === "unit" ? `${q.batchId}:${q.target!.id}:unit-check` : q.kind === "duplicate" ? `${q.batchId}:${q.target!.id}:duplicate` : `${q.batchId}:${q.target!.id}:${q.target!.field}`;
+      q.kind === "assign" ? `${q.batchId}:${q.target!.id}:assign` : q.kind === "placement" ? `${q.batchId}:${q.target!.id}:placement` : q.kind === "unit" ? `${q.batchId}:${q.target!.id}:unit-check` : q.kind === "duplicate" ? `${q.batchId}:${q.target!.id}:duplicate` : `${q.batchId}:${q.target!.id}:${q.target!.field}`;
     // "keep" acknowledges a warning (unit as written, both duplicate lines): nothing changes.
     if ((q.kind === "unit" || q.kind === "duplicate") && /^(?:keep|keep it|keep both|ok|fine)\b/i.test(answer)) {
       run.note(`Kept as written: ${q.text.split(": ")[1]?.split(" Say ")[0] ?? q.text}`);
@@ -1064,6 +1231,7 @@ export class AgentService {
       run.task = { ...run.task, pending: { kind: "question", question: { ...q, attempts, error } } };
       if (run.task.state !== "awaiting_clarification") run.move("awaiting_clarification", "answer not accepted");
     };
+    if (q.kind === "placement") return this.answerPlacement(run, q, answer, reject, requestId);
     let value = answer;
     let action: Record<string, unknown> | null = null;
     const t = q.target!;
@@ -1109,6 +1277,50 @@ export class AgentService {
       pending: { kind: "change", batchId: q.batchId!, proposalId: p.id, issueKey: key, question: p.preview.question, reasons: p.reasons, valueCheck: p.valueCheck ?? null, error: null },
     };
     run.move("awaiting_change_confirmation");
+  }
+
+  /**
+   * D-143: the person's answer to a placement question, matched to one of the backend's own options (never a free
+   * name), then submitted to the backend, which validates it against the document's current revision. A refused answer
+   * is asked again; an accepted one is the person's decision, recorded by the backend with its audit.
+   */
+  private async answerPlacement(run: Run, q: AgentQuestion, answer: string, reject: (error: string) => Promise<void>, requestId?: string) {
+    const options = q.placement?.options ?? [];
+    const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9\u0900-\u097f]+/g, " ").trim();
+    const said = norm(answer);
+    const known = options.filter((o) => o.choice.kind === "known");
+    // "No" / "new" / "different" / "none" → the new-store option; "yes" / "same" → the one store on record (only when
+    // there is exactly one); otherwise the store's name, as on record (or a clear start of it).
+    const saysNew = /^(?:no|nahi|nahin|na|new|a new one|new retailer|new store|naya|nayi|alag|different|none|neither)\b/.test(said);
+    const saysYes = /^(?:yes|haan|han|ha|ji|same|wahi|vahi|correct|right)\b/.test(said);
+    const nameOf = (o: (typeof options)[number]) => norm(o.choice.kind === "known" ? o.choice.name : o.label);
+    const matches = saysNew
+      ? options.filter((o) => o.choice.kind === "new")
+      : saysYes && known.length === 1
+        ? known
+        : said.length >= 3
+          ? known.filter((o) => nameOf(o) === said || nameOf(o).startsWith(said) || said.startsWith(nameOf(o)) || norm(o.label) === said)
+          : [];
+    if (matches.length !== 1) return reject(`Please say one of: ${options.map((o) => `"${o.label}"`).join(", ")} — or "skip".`);
+    const view = ((await run.quietRead(q.batchId!)) as { ok: true; value: BatchView }).value;
+    if (!view?.batch.review) return reject("This document can no longer be changed here.");
+    run.task = { ...run.task, pending: null };
+    await this.begin(run, "executing", requestId);
+    const r = await run.tool("answer_placement", { batchId: q.batchId, target: q.target!.id, choice: matches[0].choice, revision: view.batch.revision });
+    if (!r.ok) {
+      if (r.code === "VALIDATION_FAILED" || r.code === "STALE_REVISION") {
+        run.task = { ...run.task, pending: { kind: "question", question: { ...q, attempts: q.attempts + 1, error: r.message } } };
+        run.move("awaiting_clarification", "answer not accepted");
+        return;
+      }
+      run.note(`Not recorded: ${r.message}`, false);
+    } else {
+      run.note(`Recorded (by the backend): ${matches[0].label}.`);
+      run.done(q.batchId!, `retailer confirmed: ${matches[0].label}`);
+    }
+    run.views.delete(q.batchId!);
+    await this.reviewDocument(run, q.batchId!);
+    return this.next(run);
   }
 
   /** Final report from backend-confirmed document states only. */

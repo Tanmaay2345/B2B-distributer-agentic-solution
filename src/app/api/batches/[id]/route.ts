@@ -1,24 +1,13 @@
-import { after } from "next/server";
 import { handle } from "@/server/http";
 import { scoped, type Params } from "@/server/route";
 
 /**
- * Batch state (job status), review data, issues, approval proposal, drafts, metrics.
- * With durable jobs on (D-117), a check of a document that is being read also resumes its job when a step is due or was
- * left by an interrupted request, after the answer is sent. It never changes the answer and does nothing otherwise.
+ * Batch state (job status), review data, issues, approval proposal, drafts, metrics, and the progress events of its
+ * reading (D-124). READ-ONLY (D-144): checking a document never runs or resumes its job — the backend's scheduler does
+ * that (POST /api/internal/jobs/tick), whether or not anyone is looking. Before D-144 a check of a document being read
+ * also resumed its job after answering (D-117), which made progress depend on someone keeping the page open.
  */
 export async function GET(request: Request, { params }: Params<"id">) {
   const { id } = await params;
-  return handle(async () => {
-    const service = scoped(request);
-    const view = await service.view(id);
-    if (view.batch.status === "extracting") {
-      try {
-        after(() => service.recoverJobs(id).catch((e) => console.error("job recovery", e instanceof Error ? e.name : "unknown")));
-      } catch {
-        // Outside a request (scripts): the answer matters; the recovery can wait for the next check.
-      }
-    }
-    return view;
-  });
+  return handle(async () => scoped(request).view(id));
 }

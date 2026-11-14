@@ -4,7 +4,8 @@ import type { BatchRepository } from "../ports";
 
 /**
  * The durable document job runner (D-117, harness Phase 2). A library, not a process: whoever calls `runJob` or
- * `recover` (the upload's `after()`, a status check, later a scheduler) works through the steps that are due, one claim
+ * `recover` (the upload's `after()`, or a script) works through the steps that are due, and the scheduler's `dispatch` (D-118,
+ * D-144: the only trigger once a request has ended) does the same for every job; one claim
  * at a time, and stops. Nothing assumes the caller lives longer than one request.
  *
  *   * claim      — the repository hands out a due step with a new claim id and a lease (atomic; two callers never get
@@ -46,8 +47,8 @@ export interface JobRunnerTimings {
   /**
    * D-140: a run started by a request (`runJob`, `recover`) claims no new step after this long. A step already claimed
    * runs to its end within its own limit, so one request's work ends within budget + the longest step (125 s + 170 s =
-   * 295 s), inside a 300 s function limit — never cut off mid-step. What is left waits for the next status check or
-   * the scheduler. The scheduler's own runs (`dispatch`) have their own, shorter claim window.
+   * 295 s), inside a 300 s function limit — never cut off mid-step. What is left waits for the scheduler's next tick (D-144:
+   * a status check no longer resumes jobs). The scheduler's own runs (`dispatch`) have their own, shorter claim window.
    */
   claimBudgetMs: number;
 }

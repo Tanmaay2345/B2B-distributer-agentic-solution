@@ -107,18 +107,28 @@ export interface AgentDocument {
   orderIds: string[];
   /** What this task actually did to the document, backend-confirmed (used in every report, incl. cancellation). */
   done: string[];
+  /**
+   * D-143: the document job this task follows for this document (document jobs on). The agent never runs the job; the
+   * backend orchestrator does. The id lets the conversation follow the job's own status and progress events.
+   */
+  jobId?: string | null;
 }
 
 export interface AgentQuestion {
   id: string;
   /** scope: include earlier documents; field: a missing/unclear value; assign: which retailer a line belongs to;
    *  unit: an unrecognised unit (warning); duplicate: a line that appears twice (warning). */
-  kind: "scope" | "field" | "assign" | "unit" | "duplicate";
+  kind: "scope" | "field" | "assign" | "unit" | "duplicate" | "placement";
   text: string;
   /** For field questions: what is being asked for, on which record. */
   batchId?: string;
   target?: { kind: "row" | "group"; id: string; field: "quantity" | "unit" | "productName" | "retailerName" };
-  expects: "yes_no" | "number" | "unit" | "text" | "retailer" | "unit_or_keep" | "remove_or_keep";
+  expects: "yes_no" | "number" | "unit" | "text" | "retailer" | "unit_or_keep" | "remove_or_keep" | "choice";
+  /**
+   * D-143, "placement": is a retailer section on the slip one already on record, or a new one? The options come from the
+   * backend's own placement question (`nextQuestion`); the answer is submitted to the backend, which validates it.
+   */
+  placement?: { options: { label: string; choice: { kind: "known"; name: string } | { kind: "document"; groupId: string } | { kind: "new"; name?: string } }[] };
   /** For "assign": the retailers on this document the answer must match. */
   choices?: string[];
   attempts: number;
@@ -190,6 +200,13 @@ export interface AgentTask {
   cancelRequested?: { at: string; by: string } | null;
   /** The agent's reply to the last typed correction when it did not lead to a change (e.g. "which retailer?"). */
   notice?: string | null;
+  /**
+   * D-143/D-144: the task is following document jobs that are still running (state stays "executing"). No request holds
+   * it, so it is not "interrupted"; the SCHEDULER advances it (the job tick, `AgentService.advanceFollowing`), never the
+   * browser. `until` is held by the tick advancing it right now (two ticks never advance it at once); `scope` is the
+   * environment whose scheduler advances it (D-118).
+   */
+  following?: { since: string; until: string | null; scope?: string } | null;
   log: AgentLogEntry[];
   /** Final report, set only from backend-confirmed results. */
   outcome: { summary: string; approved: string[]; manualReview: string[]; failed: string[]; documents?: AgentReportRow[] } | null;

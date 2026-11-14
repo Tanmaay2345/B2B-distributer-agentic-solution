@@ -283,3 +283,37 @@ describe("agent panel: one box for the agent task and workspace commands (D-046)
     expect(calls.some((c) => c.url === "/api/agent/tasks" && c.body)).toBe(false);
   });
 });
+
+describe("D-143: following the backend's jobs, and its retailer question", () => {
+  it("a task following its document jobs: the backend's status, and spoken progress offered from the backend's events", async () => {
+    const following = base({
+      state: "executing",
+      pending: null,
+      following: { since: "2026-10-22T05:00:00Z", until: null },
+      label: "Reading documents — following their processing",
+      documents: [{ batchId: "b1", name: "s02.png", uploadedAt: "", batchStatus: "extracting", status: "reading", needsReading: false, revision: 0, retailers: [], blocking: [], warnings: [], message: null, orderIds: [], done: [], jobId: "job-1" }],
+      progress: [{ batchId: "b1", name: "s02.png", jobId: "job-1", events: [{ id: "e1", kind: "received", at: "2026-10-22T05:00:00Z" }, { id: "e2", kind: "reading_started", at: "2026-10-22T05:00:01Z", reader: "primary", retry: false }] as never }],
+    });
+    replies["/api/agent/tasks"] = [ok({ tasks: [following] })];
+    render(<AgentPanel />);
+    expect(await screen.findByText(/Reading documents — following their processing/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Turn on voice updates" })).toBeTruthy(); // opt-in, never automatic
+  });
+
+  it("the retailer question shows the backend's options; choosing one sends exactly that answer", async () => {
+    const asking = base({
+      state: "awaiting_clarification",
+      pending: { kind: "question", question: { id: "q1", kind: "placement", text: "today.png: Is “Raju Store” the same store as “Raju General Store”?", batchId: "b1", target: { kind: "group", id: "g1", field: "retailerName" }, expects: "choice", choices: ["Yes, Raju General Store", "No, it's a different store"], attempts: 0, error: null } },
+      label: "Waiting for your answer",
+    });
+    replies["/api/agent/tasks"] = [ok({ tasks: [asking] })];
+    replies["POST /api/agent/tasks/t1/answer"] = [ok(base({ state: "awaiting_approval", pending: null }))];
+    const user = userEvent.setup();
+    render(<AgentPanel />);
+    const choice = await screen.findByRole("button", { name: "Yes, Raju General Store" });
+    expect(screen.getByRole("button", { name: "No, it's a different store" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Skip" })).toBeTruthy(); // leave it for the review page
+    await user.click(choice);
+    await waitFor(() => expect(calls.find((c) => c.url === "/api/agent/tasks/t1/answer")?.body).toMatchObject({ revision: 3, questionId: "q1", answer: "Yes, Raju General Store" }));
+  });
+});

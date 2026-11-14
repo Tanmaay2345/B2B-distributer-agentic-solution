@@ -12,6 +12,7 @@ import { ConfirmDialog } from "./confirm-dialog";
 import { withDemoPass } from "./demo-pass";
 import { micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { documentHref } from "./opening";
+import { NarrationControl, serviceSpeaker, useNarration, type Speaker } from "./narrator";
 
 /**
  * Minimal panel for the deterministic agent (D-034, Phase 1): start a task by typing or
@@ -228,6 +229,7 @@ export function AgentPanel({
           <p className="small">
             <span className="muted">{task.input.via === "voice" ? "Heard" : "Request"}:</span> “{task.input.text}”
           </p>
+          <TaskNarration task={task} />
 
           {task.documents.length > 0 && (
             <table className="grid">
@@ -365,13 +367,13 @@ export function AgentPanel({
                     Remove
                   </button>
                 )}
-                {p.question.kind === "assign" &&
+                {(p.question.kind === "assign" || p.question.kind === "placement") &&
                   (p.question.choices ?? []).map((c) => (
                     <button key={c} className="btn" type="button" disabled={busy} onClick={() => void send(`${base}/answer`, { revision: task.revision, questionId: p.question.id, answer: c })}>
                       {c}
                     </button>
                   ))}
-                {(p.question.kind === "field" || p.question.kind === "assign") && (
+                {(p.question.kind === "field" || p.question.kind === "assign" || p.question.kind === "placement") && (
                   <button className="btn" type="button" disabled={busy} onClick={() => void send(`${base}/answer`, { revision: task.revision, questionId: p.question.id, answer: "skip" })}>
                     Skip
                   </button>
@@ -550,4 +552,25 @@ export function AgentPanel({
       )}
     </section>
   );
+}
+
+const NO_EVENTS: never[] = [];
+
+/**
+ * D-143: spoken progress of the task's documents, from the backend's own progress events (D-124) only — the same
+ * opt-in narration as the document page (D-125/D-126: the assistant's voice, captions, each event said once, a few
+ * combined lines at a time). One document at a time, the first one still being processed, so two voices never speak
+ * together. It never calls the server itself and never says a stage the backend has not recorded.
+ */
+function TaskNarration({ task }: { task: AgentTaskView }) {
+  const [speaker] = useState<Speaker>(() => serviceSpeaker());
+  const docs = task.progress ?? [];
+  const current = docs.find((d) => !d.events.some((e) => e.kind === "saved" || e.kind === "failed")) ?? docs[docs.length - 1];
+  if (!current || current.events.length === 0) return null;
+  return <DocumentNarration key={current.batchId} documentId={current.batchId} events={current.events} speaker={speaker} />;
+}
+
+function DocumentNarration({ documentId, events, speaker }: { documentId: string; events: NonNullable<AgentTaskView["progress"]>[number]["events"]; speaker: Speaker }) {
+  const narration = useNarration({ documentId, events: events ?? NO_EVENTS, speaker });
+  return <NarrationControl narration={narration} />;
 }
