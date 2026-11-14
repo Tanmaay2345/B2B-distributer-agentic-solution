@@ -69,7 +69,7 @@ type Reply = () => Response | Promise<Response>;
  * A service with the real Gemini adapter (real SDK, scripted network) and the real Cloud Vision adapter (fake fetch).
  * `gemini: "hang"` makes Gemini never answer, so its own time limit (shortened here) ends the read.
  */
-function setup(o: { gemini: Reply[] | "hang"; vision?: Reply[] }) {
+function setup(o: { gemini: Reply[] | "hang"; vision?: Reply[]; jobs?: boolean; testFaults?: boolean }) {
   const geminiSeen: string[] = [];
   const sleeps: number[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -90,7 +90,7 @@ function setup(o: { gemini: Reply[] | "hang"; vision?: Reply[] }) {
   }) as unknown as typeof fetch;
   const ocr = new CloudVisionOcr({ apiKey: VISION_KEY, fetch: visionFetch, sleep: async (ms) => void sleeps.push(ms) });
   const repo = new JsonFileRepository(path.join(dir, "db.json"));
-  const service = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor: gemini, fallbackDocumentReader: ocrDocumentReader(ocr), now: () => clock, sleep: async () => {}, documentJobs: true });
+  const service = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor: gemini, fallbackDocumentReader: ocrDocumentReader(ocr), now: () => clock, sleep: async () => {}, documentJobs: o.jobs ?? true, readerTestFaults: o.testFaults });
   const s = service.forActor({ userId: "anita", orgId: "org-a" });
   return { service, s, repo, geminiSeen, visionSent, sleeps };
 }
@@ -286,5 +286,73 @@ describe("D-137: Gemini first, Cloud Vision at once on a temporary failure", () 
     expect(view.orders).toEqual([]);
     expect(view.batch.population ?? null).toBeNull();
     expect((await s.orders()).orders).toEqual([]);
+  });
+});
+
+/**
+ * D-139: the same immediate fallback on the INLINE path — document jobs off, as in Production today. Before D-139 a
+ * configured Cloud Vision reader was silently never used there (Gemini 503 → failed, Vision called 0 times).
+ */
+describe("D-139: the immediate fallback without document jobs (the inline path)", () => {
+  it("Gemini 503: Cloud Vision reads at once in the same reading; one save; provenance and cost of both providers", async () => {
+    const { s, geminiSeen, visionSent, repo } = setup({ jobs: false, gemini: [gemini503, gemini503, gemini503], vision: [() => json(visionAnswer(SLIP))] });
+    const id = await readOnce(s);
+    const view = await s.view(id);
+    expect(view.batch.status).toBe("in_review");
+    expect(view.batch.extraction).toMatchObject({ provider: "google-cloud-vision", fallbackFrom: { provider: "gemini", category: "provider_unavailable" } });
+    expect(geminiSeen).toHaveLength(GEMINI_MAX_ATTEMPTS);
+    expect(visionSent).toHaveLength(1);
+    expect(await s.jobs(id)).toEqual([]); // no job: the inline path
+    expect(view.issues.map((i) => i.code)).toContain("READ_BY_BACKUP_READER");
+    expect(view.batch.review!.groups.map((g) => g.retailerName.value)).toEqual(["Raju General Store", "Patel Kirana"]);
+    const events = await understood(s, id);
+    expect(events).toHaveLength(1);
+    const reading = events[0].after!.reading as { attempts: { provider: string; outcome: string }[]; cost: { usd: number } | null; validation: { outcome: string } };
+    expect(reading.attempts.map((a) => [a.provider, a.outcome])).toEqual([["gemini", "error"], ["gemini", "error"], ["gemini", "error"], ["google-cloud-vision", "answered"]]);
+    expect(reading.validation.outcome).toBe("accepted");
+    expect(reading.cost).toMatchObject({ usd: 0.0015 });
+    expect(await repo.getExtraction(id)).toMatchObject({ provider: "google-cloud-vision" });
+    expect(view.orders).toEqual([]);
+  });
+
+  it("Gemini succeeds: Cloud Vision is never called", async () => {
+    const { s, visionSent } = setup({ jobs: false, gemini: [geminiOk] });
+    const id = await readOnce(s);
+    expect((await s.view(id)).batch.extraction).toMatchObject({ provider: "gemini" });
+    expect(visionSent).toHaveLength(0);
+  });
+
+  it("invalid credentials: no fallback, one alert line", async () => {
+    const { s, visionSent } = setup({ jobs: false, gemini: [gemini401] });
+    const id = await readOnce(s);
+    expect((await s.view(id)).batch.status).toBe("extraction_failed");
+    expect(visionSent).toHaveLength(0);
+    expect(alerts()).toEqual(["ALERT document-jobs provider_config gemini credentials"]);
+  });
+
+  it("a PDF over 5 pages: refused whole, nothing sent to Cloud Vision, both reasons stated", async () => {
+    const { s, visionSent } = setup({ jobs: false, gemini: [gemini503, gemini503, gemini503] });
+    const id = await readOnce(s, await pdfOf(6), "order.pdf");
+    const view = await s.view(id);
+    expect(view.batch.status).toBe("extraction_failed");
+    expect(view.batch.extraction!.error).toMatch(/6 pages; the backup reader \(Cloud Vision\) reads at most 5/);
+    expect(visionSent).toHaveLength(0);
+    expect(view.canRetryExtraction).toBe(true);
+  });
+
+  it("the Preview test switch fails only the primary: Gemini is not called, Cloud Vision reads for real", async () => {
+    const { s, geminiSeen, visionSent } = setup({ jobs: false, testFaults: true, gemini: [], vision: [() => json(visionAnswer(SLIP))] });
+    const id = await readOnce(s, PNG(9), "slip__fail_gemini_503__.png");
+    expect((await s.view(id)).batch.extraction).toMatchObject({ provider: "google-cloud-vision", fallbackFrom: { category: "provider_unavailable" } });
+    expect(geminiSeen).toHaveLength(0);
+    expect(visionSent).toHaveLength(1);
+  });
+
+  it("with document jobs on, the job's own step is the only fallback: Cloud Vision is called once, not twice", async () => {
+    const { s, visionSent } = setup({ jobs: true, gemini: [gemini503, gemini503, gemini503], vision: [() => json(visionAnswer(SLIP)), () => json(visionAnswer(SLIP))] });
+    const id = await readOnce(s);
+    expect((await s.view(id)).batch.status).toBe("in_review");
+    expect(visionSent).toHaveLength(1);
+    expect((await s.jobs(id))[0].path).toBe("fallback");
   });
 });

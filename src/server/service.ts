@@ -1156,8 +1156,7 @@ export class BatchService {
     if (read.result && (step.step === "fallback_read" || this.deps.sectionChecks === "all")) return this.fanOutSections(job, step, read);
     const category = read.failure?.category;
     // D-137: a configuration fault (credentials, model, setting) is never handed to another reader — it would only hide
-    // it — and is said at once, in a line a monitor can match. No key, no document: provider and category only.
-    if (category && CONFIGURATION_FAULTS.has(category)) console.error(`ALERT document-jobs provider_config ${read.reader?.provider ?? this.deps.extractor.provider} ${category}`);
+    // it. Its alert line is written where every reading is saved (saveReadOutcome), on both paths (D-139).
     if (read.result || !category || !this.deps.fallbackDocumentReader || step.step === "fallback_read" || !FAILURE_POLICY[category].fallbackEligible) return save();
     // Moving on to another read: this one's reservation is given back now (still counted if it reached the provider).
     await this.settleReading(read.reservationId, read.providerCalled ? "failed" : "released");
@@ -1371,7 +1370,7 @@ export class BatchService {
       const bytes = await this.deps.storage.get(started.document.storageKey);
       // D-138: in Preview verification only, a file name may ask the PRIMARY reader to fail on purpose (never the fallback).
       const injected = !readerOverride && this.deps.readerTestFaults ? testFaultFor(started.document.originalName) : null;
-      const reader = readerOverride ?? (injected ? injectedFaultReader(this.reader(), injected) : this.reader());
+      const reader = readerOverride ?? this.reader(injected);
       if (!reader.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
       if (!reservationId) await this.recordReadingStage(batchId, "reading", claimId);
@@ -1420,6 +1419,10 @@ export class BatchService {
         failure = unexpectedReadFailure(error, read.reservationId).failure;
       }
     } else if (!failure) failure = { message: "Extraction failed unexpectedly. Please retry or enter the order manually.", category: "unknown" };
+    // D-137/D-139: a configuration fault is said at once, in a line a monitor can match — on the job path and the inline
+    // path alike, once per save of the reading (a job's save step that is retried writes it again). No key, no document:
+    // provider and category only.
+    if (failure && CONFIGURATION_FAULTS.has(failure.category)) console.error(`ALERT document-jobs provider_config ${answeredBy.provider} ${failure.category}`);
     if (failure === null && understood) {
       const review = understood;
       const fallbackFrom = read.result?.source.fallbackFrom;
@@ -2969,10 +2972,18 @@ export class BatchService {
     return { provider, enabled: provider !== "disabled", external: paid(provider) || (backup !== undefined && paid(backup)) };
   }
 
-  /** The reader of every reading: the primary alone, or with the backup reader when one is configured (D-119). */
-  private reader(): DocumentReader {
-    const primary = readerFromExtractor(this.deps.extractor);
-    return this.deps.fallbackExtractor ? fallbackReader(primary, readerFromExtractor(this.deps.fallbackExtractor)) : primary;
+  /**
+   * The reader of every reading: the primary alone, or with a backup reader (D-119). D-139: without document jobs, the
+   * fallback document reader (Cloud Vision, FALLBACK_READER) is that backup — read at once after an eligible failure,
+   * within the same reading — so the immediate fallback works on the inline path too (before D-139 it was silently
+   * unused there). With document jobs the fallback is the job's own `fallback_read` step instead, never both.
+   * `injected` (D-138, Preview only) makes the PRIMARY fail on purpose; the backup still reads for real.
+   */
+  private reader(injected?: ExtractionFailureCategory | null): DocumentReader {
+    const real = readerFromExtractor(this.deps.extractor);
+    const primary = injected ? injectedFaultReader(real, injected) : real;
+    const backup = this.deps.fallbackExtractor ? readerFromExtractor(this.deps.fallbackExtractor) : !this.deps.documentJobs ? this.deps.fallbackDocumentReader : undefined;
+    return backup ? fallbackReader(primary, backup) : primary;
   }
 
   list(actor: Actor) {
