@@ -73,7 +73,7 @@ interface ReadOutcomeLike {
   result?: { source?: { provider?: string; model?: string | null } } | null;
   failure?: { category?: string } | null;
   reader?: { provider?: string; model?: string | null };
-  attempts?: { outcome?: string; provider?: string; servedModel?: string | null; units?: number | null; tokens?: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null }[];
+  attempts?: { outcome?: string; provider?: string; servedModel?: string | null; units?: number | null; errorName?: string | null; tokens?: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null }[];
 }
 
 export function quantiles(values: readonly number[]): Quantiles {
@@ -137,6 +137,7 @@ export function jobMetrics(jobs: readonly { job: DocumentJob; steps: JobStep[] }
       }
       const name = out.reader?.provider ?? out.result?.source?.provider ?? (s.step === "fallback_read" ? "fallback" : "primary");
       for (const a of out.attempts ?? []) {
+        if (a.errorName === "InjectedTestFault") continue; // D-138: a Preview test failure sent nothing; not a provider's failure
         const p = (providers[a.provider ?? name] ??= { requests: 0, errors: 0, timeouts: 0, refused: 0, failureRate: null });
         if (a.outcome === "refused") {
           p.refused++;

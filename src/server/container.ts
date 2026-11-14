@@ -10,6 +10,7 @@ import { ClaudeExtractor } from "./extractors/claude";
 import { DisabledExtractor, MisconfiguredExtractor } from "./extractors/disabled";
 import { FixtureExtractor } from "./extractors/fixture";
 import { GeminiExtractor } from "./extractors/gemini";
+import { readerTestFaults } from "./extractors/test-faults";
 import { SyntheticExtractor } from "./extractors/synthetic";
 import { CloudVisionOcr } from "./ocr/cloud-vision";
 import { ocrDocumentReader } from "./ocr/ocr-reader";
@@ -291,6 +292,8 @@ export function getService(): BatchService {
       ...fallbackDocumentReaderConfig(),
       // D-120: drafts saved at validation, only when explicitly turned on (needs the D-120 migration).
       liveDrafts: process.env.LIVE_DRAFTS?.trim() === "on",
+      // D-138: injected primary-reader failures for Preview verification; refused in Production.
+      readerTestFaults: readerTestFaults(),
     });
   }
   return globalForService.batchService;

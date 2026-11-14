@@ -21,6 +21,7 @@ import {
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
 import { estimateCost, estimateUnitCost } from "@/domain/provider-prices";
+import { injectedFaultReader, testFaultFor } from "./extractors/test-faults";
 import { progressEvents, type ProgressEvent } from "@/domain/progress-events";
 import { answerProgressQuestion, classifyQuestion, type ProgressAnswer } from "@/domain/progress-questions";
 import { narrationLang } from "@/domain/narration";
@@ -486,6 +487,8 @@ export interface ServiceDeps {
    * reader's only, as since D-123; "all" — Gemini's too (JOB_SECTION_CHECKS=all).
    */
   sectionChecks?: "fallback" | "all";
+  /** D-138: READER_TEST_FAULTS (Preview verification only; never on in Production, see `readerTestFaults`). */
+  readerTestFaults?: boolean;
   /**
    * Which deployment this is, for document jobs (D-118): production, preview or development. Jobs are created with it and
    * runners claim only jobs with it, because Preview and Production share one database (D-070).
@@ -1366,7 +1369,9 @@ export class BatchService {
       // Unreachable by the routes above; it keeps this the one place a paid provider is called, and only with a reservation.
       if (this.extractionInfo().external && !reservationId) throw new Error("paid reading without a reservation");
       const bytes = await this.deps.storage.get(started.document.storageKey);
-      const reader = readerOverride ?? this.reader();
+      // D-138: in Preview verification only, a file name may ask the PRIMARY reader to fail on purpose (never the fallback).
+      const injected = !readerOverride && this.deps.readerTestFaults ? testFaultFor(started.document.originalName) : null;
+      const reader = readerOverride ?? (injected ? injectedFaultReader(this.reader(), injected) : this.reader());
       if (!reader.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
       if (!reservationId) await this.recordReadingStage(batchId, "reading", claimId);
