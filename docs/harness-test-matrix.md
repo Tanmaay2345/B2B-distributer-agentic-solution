@@ -25,7 +25,7 @@ and no environment runs these jobs yet (see "Not covered").
 | Ambiguous retailer | `domain/integration.test.ts` (placement `needs_choice`); `jobs/section-agents.test.ts` › look-alikes become notes | Offline | Asked about, never assigned or merged |
 | Missing product | `domain/section-agents.test.ts`; `domain/integration.test.ts` | Offline | Accepted and flagged new; nothing filled in |
 | Unclear quantity or unit | `domain/domain.test.ts` (validation); `domain/ocr-structure.test.ts` › a weight or volume at the end … | Offline | `unclear` → blocking issue → human review |
-| Very large document | `jobs/recovery.test.ts` › 100 retailers and 500 lines | Offline | Saved once; Gemini's 16,000-token output cap is NOT exercised (fake reader) |
+| Very large document | `jobs/recovery.test.ts` › 100 retailers and 500 lines; `extractors/gemini.test.ts` › D-135: a reply cut at the output limit … | Offline | Saved once; a reply cut at Gemini's 16,000-token limit is `incomplete_output` ("split it"), never saved in part, also when marked completed (fake client: the real ceiling is NOT measured, docs/large-documents.md) |
 | Queue saturation | `jobs/queue.test.ts` › a reading never waits for ever; `jobs/scheduler-health.test.ts` › a backlog … alert line | Offline | Ends refused with the reason after 30 min; backlog reported |
 | Cancellation during the graph | `jobs/recovery.test.ts` › the document is cancelled while its section checks run | Offline | Job cancelled, nothing saved |
 
@@ -50,5 +50,5 @@ and no environment runs these jobs yet (see "Not covered").
 
 - A real pg_cron schedule invoking the tick (no environment has one).
 - Real Gemini, Gnani or Cloud Vision behaviour (all fakes).
-- Gemini's own output-token limit on a very large slip.
+- Gemini's real output ceiling on a very large slip (estimated at 55–70 lines; M8 measures it, with approval).
 - Separate machines (the PostgreSQL tests use separate pools in one process).

@@ -5,7 +5,7 @@ import { toReviewState } from "@/domain/extraction";
 import { expectedOutput, loadCases } from "@/eval/synthetic";
 import { createExtractor } from "../container";
 import { ExtractionError } from "../ports";
-import { DEFAULT_GEMINI_MODEL, GEMINI_RESPONSE_SCHEMA, GeminiExtractor, type GeminiClient } from "./gemini";
+import { DEFAULT_GEMINI_MODEL, GEMINI_MAX_OUTPUT_TOKENS, GEMINI_RESPONSE_SCHEMA, GeminiExtractor, nearOutputCap, type GeminiClient } from "./gemini";
 
 /**
  * Gemini adapter tests. Every test uses a fake client: no network, no API key,
@@ -98,7 +98,7 @@ describe("Gemini adapter: output handling", () => {
     ["wrong structure", { status: "completed", output_text: JSON.stringify({ retailers: [] }) }, /expected structure/],
     ["invented status value", { status: "completed", output_text: JSON.stringify({ ...multiStore, retailer_groups: [{ ...multiStore.retailer_groups[0], retailer_name: { status: "guessed", value: "X", raw: null } }] }) }, /expected structure/],
     ["empty output", { status: "completed" }, /no result/],
-    ["incomplete", { status: "incomplete" }, /stopped before finishing/],
+    ["incomplete", { status: "incomplete" }, /cut off/],
     ["failed", { status: "failed" }, /did not complete/],
   ])("rejects %s output without passing anything to review", async (_label, result, message) => {
     const { client } = fake(result as { status: string; output_text?: string });
@@ -178,7 +178,7 @@ describe("Gemini adapter: unusable answers fail safely (never guessed)", () => {
   it.each([
     ["invalid JSON", { status: "completed", output_text: "{not json" }, /not valid JSON/],
     ["a schema mismatch", { status: "completed", output_text: JSON.stringify({ is_sales_document: true, retailer_groups: "Sharma" }) }, /did not match the expected structure/],
-    ["an incomplete answer", { status: "incomplete" }, /stopped before finishing/],
+    ["an incomplete answer", { status: "incomplete" }, /cut off/],
     ["an empty answer", { status: "completed", output_text: "" }, /returned no result/],
     ["an unexpected status", { status: "failed" }, /did not complete the extraction/],
   ])("rejects %s as a retryable extraction failure", async (_name, result, message) => {
@@ -186,6 +186,36 @@ describe("Gemini adapter: unusable answers fail safely (never guessed)", () => {
     const error = await new GeminiExtractor({ apiKey: FAKE_KEY, client, sleep: async () => {} }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
     expect(error).toBeInstanceOf(ExtractionError);
     expect(error.message).toMatch(message);
+  });
+
+  it("D-135: a reply cut at the output limit is reported as too long, not as malformed, even when marked completed", async () => {
+    const full = JSON.stringify(multiStore);
+    const nearCap = { total_input_tokens: 2_000, total_output_tokens: 14_900, total_thought_tokens: 900, total_tokens: 17_800 };
+    const read = (result: Parameters<typeof fake>[0]) => new GeminiExtractor({ apiKey: FAKE_KEY, client: fake(result).client, sleep: async () => {} }).extract({ bytes: PNG, mimeType: "image/png" }).catch((e) => e);
+    // Cut mid-JSON at the limit: truncation.
+    for (const status of ["completed", "incomplete", "budget_exceeded"]) {
+      const error = await read({ status, output_text: full.slice(0, full.length / 2), usage: nearCap });
+      expect(error).toMatchObject({ category: "incomplete_output" });
+      expect(error.message).toMatch(/more lines than one reading can return.*Split it/);
+    }
+    // Parses but cut at a field boundary (schema fails) at the limit: also truncation.
+    const error = await read({ status: "completed", output_text: JSON.stringify({ is_sales_document: true }), usage: nearCap });
+    expect(error).toMatchObject({ category: "incomplete_output" });
+    // The same bad reply far below the limit stays malformed: a short garbled answer is not a long document.
+    const small = { total_output_tokens: 1_500, total_thought_tokens: 700 };
+    expect(await read({ status: "completed", output_text: full.slice(0, 40), usage: small })).toMatchObject({ category: "malformed_output" });
+    expect(await read({ status: "completed", output_text: full.slice(0, 40) })).toMatchObject({ category: "malformed_output" });
+    // A complete, valid reply that happens to be near the limit is accepted as it is.
+    expect(await read({ status: "completed", output_text: full, usage: nearCap })).toEqual(multiStore);
+  });
+
+  it("D-135: the request asks for the documented output limit; thinking counts toward it", async () => {
+    const { client, create } = fake({ status: "completed", output_text: JSON.stringify(multiStore) });
+    await new GeminiExtractor({ apiKey: FAKE_KEY, client }).extract({ bytes: PNG, mimeType: "image/png" });
+    expect(create.mock.calls[0][0]).toMatchObject({ generation_config: { max_output_tokens: GEMINI_MAX_OUTPUT_TOKENS } });
+    expect(nearOutputCap({ total_output_tokens: 14_000, total_thought_tokens: 1_200 })).toBe(true); // 15,200 = 95 %
+    expect(nearOutputCap({ total_output_tokens: 14_000, total_thought_tokens: 1_000 })).toBe(false);
+    expect(nearOutputCap(undefined)).toBe(false);
   });
 
   it("gives up after the time limit instead of leaving the document stuck", async () => {

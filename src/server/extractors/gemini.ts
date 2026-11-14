@@ -148,6 +148,23 @@ export interface GeminiExtractorOptions {
 export const GEMINI_TIMEOUT_MS = 120_000;
 
 /**
+ * D-135: the most a reading may write. Gemini counts its thinking against this limit, so the room left for the answer
+ * shrinks as thinking grows. Measured on a real synthetic slip (6 lines, 3 retailers): about 1,535 answer tokens and
+ * 680–1,210 thinking tokens, so roughly 200–250 answer tokens per line including each retailer's fields. That puts one
+ * reading's ceiling near 55–70 lines: an ESTIMATE from one slip, not a measured limit (docs/large-documents.md).
+ */
+export const GEMINI_MAX_OUTPUT_TOKENS = 16_000;
+/** A reply that does not parse after using this share of the limit is treated as cut off, not as malformed. */
+export const GEMINI_OUTPUT_CAP_SHARE = 0.95;
+const TOO_LONG_MESSAGE = "This document has more lines than one reading can return, so Gemini's answer was cut off and nothing was saved. Split it into smaller uploads (fewer pages, or one part of the photo at a time) and read each part.";
+
+/** True when a reply used (almost) all of the output limit: a parse failure then means truncation. */
+export function nearOutputCap(usage: { total_output_tokens?: number; total_thought_tokens?: number } | undefined, cap = GEMINI_MAX_OUTPUT_TOKENS): boolean {
+  if (!usage) return false;
+  return (usage.total_output_tokens ?? 0) + (usage.total_thought_tokens ?? 0) >= cap * GEMINI_OUTPUT_CAP_SHARE;
+}
+
+/**
  * Retry policy (D-047, D-114): the SDK's hidden retries are off. At most GEMINI_MAX_ATTEMPTS requests per
  * extraction, only for transient failures (408, 429, 5xx, connection errors), never for a daily or
  * zero quota or a permanent error (400, 401, 403, 404). The wait is Google's own Retry-After / RetryInfo when
@@ -227,7 +244,7 @@ export class GeminiExtractor implements Extractor {
       system_instruction: EXTRACTION_SYSTEM_PROMPT,
       input: [{ type: "text", text: EXTRACTION_USER_PROMPT }, media],
       response_format: { type: "text", mime_type: "application/json", schema: GEMINI_RESPONSE_SCHEMA },
-      generation_config: { thinking_level: "medium", max_output_tokens: 16000 },
+      generation_config: { thinking_level: "medium", max_output_tokens: GEMINI_MAX_OUTPUT_TOKENS },
       store: false,
     });
 
@@ -241,22 +258,26 @@ export class GeminiExtractor implements Extractor {
 
     if (interaction.status !== "completed") {
       if (interaction.status === "incomplete" || interaction.status === "budget_exceeded") {
-        throw new ExtractionError("Gemini stopped before finishing this document. Split it into smaller uploads and retry.", "incomplete_output");
+        throw new ExtractionError(TOO_LONG_MESSAGE, "incomplete_output");
       }
       throw new ExtractionError(`Gemini did not complete the extraction (status: ${interaction.status}). Please retry.`, "incomplete_output");
     }
     if (!interaction.output_text) {
       throw new ExtractionError("Gemini returned no result. Please retry or enter the order manually.", "malformed_output");
     }
+    // A reply cut at the output limit can still say "completed" (D-135): it then fails to parse, and that is truncation.
+    const cutOff = nearOutputCap(u);
     let parsed: unknown;
     try {
       parsed = JSON.parse(interaction.output_text);
     } catch {
+      if (cutOff) throw new ExtractionError(TOO_LONG_MESSAGE, "incomplete_output");
       throw new ExtractionError("Gemini's result was not valid JSON. Please retry or enter the order manually.", "malformed_output");
     }
     // The domain only ever sees schema-valid data; anything else is rejected, never repaired by guessing.
     const checked = ExtractionOutputSchema.safeParse(parsed);
     if (!checked.success) {
+      if (cutOff) throw new ExtractionError(TOO_LONG_MESSAGE, "incomplete_output");
       throw new ExtractionError("Gemini's result did not match the expected structure. Please retry or enter the order manually.", "malformed_output");
     }
     return checked.data;
