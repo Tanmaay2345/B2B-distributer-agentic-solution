@@ -283,6 +283,8 @@ export function getService(): BatchService {
       jobScope: jobScope(),
       // D-129: how much one scheduler run takes on (steps in all, at the same time). Defaults in dispatcher.ts.
       dispatchLimits: dispatchLimits(),
+      // D-131: section checks for every reading (JOB_SECTION_CHECKS=all) or the fallback's only (default).
+      sectionChecks: process.env.JOB_SECTION_CHECKS?.trim() === "all" ? "all" : "fallback",
       // D-119: a backup reader only when explicitly configured (unset: the primary alone, as before).
       ...fallbackExtractorConfig(),
       // D-121/D-122: the fallback path's reader for document jobs, only when explicitly configured.

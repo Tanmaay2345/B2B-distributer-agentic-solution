@@ -190,6 +190,8 @@ export const READING_SAVE_ATTEMPTS = 3;
 export const FALLBACK_DELAY_MS = 4 * 60 * 1000;
 /** D-123: more retailer sections than this on one slip: saved as read, without the section agents. */
 export const MAX_SECTION_AGENTS = 20;
+/** D-131: how long one job's section checks share the organisation's records on one server. */
+export const SECTION_RECORDS_TTL_MS = 60_000;
 /** D-128: a queued reading is tried again no sooner than this, growing per wait up to QUEUE_MAX_BACKOFF_MS. */
 export const QUEUE_MIN_WAIT_MS = 5_000;
 export const QUEUE_MAX_BACKOFF_MS = 60_000;
@@ -478,6 +480,11 @@ export interface ServiceDeps {
    * fallback; a failed reading is saved as a failure exactly as before.
    */
   fallbackDocumentReader?: DocumentReader;
+  /**
+   * D-131: which readings go through the per-section checks and consolidation: "fallback" (default) — the fallback
+   * reader's only, as since D-123; "all" — Gemini's too (JOB_SECTION_CHECKS=all).
+   */
+  sectionChecks?: "fallback" | "all";
   /** D-121: wait before the delayed Gemini retry (default 4 min: recoveries were seen after 4–9 min; under the 5-min stale limit). */
   fallbackDelayMs?: number;
   /**
@@ -624,6 +631,8 @@ function fromChosenValue(value: string, carry: Carry): Interpretation {
 export class BatchService {
   private now: () => Date;
   private random: () => number;
+  /** D-131: per job, the records its section checks share (see sectionRecords). */
+  private sectionRecordsCache = new Map<string, { until: number; records: Promise<{ context: IntegrationContext; products: string[] | undefined }> }>();
   private newId: () => string;
   private sleep: (ms: number) => Promise<void>;
   private limiter: RateLimiter;
@@ -1121,8 +1130,9 @@ export class BatchService {
   private async afterRead(job: DocumentJob, step: JobStep, read: ReadOutcome): Promise<StepCompletion> {
     const at = this.now();
     const save = (): StepCompletion => ({ status: "succeeded", output: read, outputSchema: "read-outcome@1", next: newStep(job.id, job.orgId, "save_reading", step.seq + 1, this.newId(), at, { fromStepId: step.id }) });
-    // D-123: a fallback reading goes through the section agents and consolidation before its one save.
-    if (step.step === "fallback_read" && read.result) return this.fanOutSections(job, step, read);
+    // D-123: a fallback reading goes through the section agents and consolidation before its one save; with
+    // JOB_SECTION_CHECKS=all (D-131) Gemini's reading does too — the same graph for both readers.
+    if (read.result && (step.step === "fallback_read" || this.deps.sectionChecks === "all")) return this.fanOutSections(job, step, read);
     const category = read.failure?.category;
     if (read.result || !category || !this.deps.fallbackDocumentReader || step.step === "fallback_read" || !FAILURE_POLICY[category].fallbackEligible) return save();
     // Moving on to another read: this one's reservation is given back now (still counted if it reached the provider).
@@ -1184,8 +1194,8 @@ export class BatchService {
     }
 
     try {
-      const context = await this.integrationContextFor(batch);
-      const products = this.deps.liveDrafts ? (await this.deps.repo.getCatalogue(job.orgId)).products.map((p) => p.name) : undefined;
+      // D-131: the organisation's records are loaded once per job and shared by its section checks (not 2 per section).
+      const { context, products } = await this.sectionRecords(job, batch);
       const section = step.input.section as number | "unassigned";
       const finding = step.step === "identify_retailer" ? identifyRetailer(output, section as number, context) : recogniseProducts(output, section, { ...context, products });
       return { status: "succeeded", output: { finding }, outputSchema: step.step === "identify_retailer" ? "retailer-finding@1" : "product-findings@1" };
@@ -1194,6 +1204,27 @@ export class BatchService {
       console.error("section agent left out", step.step, error instanceof Error ? error.name : "unknown");
       return { status: "succeeded", output: { finding: null, error: "not_completed" }, outputSchema: "agent-skipped@1" };
     }
+  }
+
+  /**
+   * D-131: the records a job's section checks compare with, loaded once per job on this server and shared (they run
+   * side by side and need the same records). Kept for SECTION_RECORDS_TTL_MS; a failed load is not kept, so a retry
+   * loads again. Read-only data of the job's own organisation.
+   */
+  private sectionRecords(job: DocumentJob, batch: Batch): Promise<{ context: IntegrationContext; products: string[] | undefined }> {
+    const now = Date.now();
+    for (const [key, entry] of this.sectionRecordsCache) if (entry.until < now) this.sectionRecordsCache.delete(key);
+    const hit = this.sectionRecordsCache.get(job.id);
+    if (hit) return hit.records;
+    const records = (async () => {
+      const context = await this.integrationContextFor(batch);
+      const products = this.deps.liveDrafts ? (await this.deps.repo.getCatalogue(job.orgId)).products.map((p) => p.name) : undefined;
+      return { context, products };
+    })();
+    if (this.sectionRecordsCache.size >= 200) this.sectionRecordsCache.delete(this.sectionRecordsCache.keys().next().value!);
+    this.sectionRecordsCache.set(job.id, { until: now + SECTION_RECORDS_TTL_MS, records });
+    records.catch(() => this.sectionRecordsCache.delete(job.id));
+    return records;
   }
 
   /**

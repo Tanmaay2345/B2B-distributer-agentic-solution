@@ -307,6 +307,31 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
     await pool().endJob(jobId, "cancelled", clock);
   });
 
+  it("D-131: Gemini's reading through the whole graph on PostgreSQL, two servers dispatching: every step once, one save", async () => {
+    clock = new Date("2026-11-10T09:00:00.000Z"); // its own day: other tests' per-minute counts stay untouched
+    let reads = 0;
+    const three = { ...SLIP, retailer_groups: [SLIP.retailer_groups[0], { ...SLIP.retailer_groups[0], retailer_name: f("Patel Kirana") }, { ...SLIP.retailer_groups[0], retailer_name: f("Sharma Stores") }] };
+    const make = (repo: PostgresRepository) => {
+      const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: async () => (reads++, three) };
+      // Wide limits, the provider's too: this file's tests share one database, and their calls count in every window.
+      const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 50 }, organisation: { perDay: 500, perMinute: 100, concurrent: 50 }, user: { perDay: 500, perMinute: 100 }, provider: { perDay: 5000, perMinute: 5000, tokensPerDay: 1_000_000_000 } };
+      return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, sleep: async () => {}, documentJobs: true, readingLimits, sectionChecks: "all", jobScope: "d131-graph", dispatchLimits: { parallel: 4, maxSteps: 8 } });
+    };
+    const s = make(pool()).forActor(a);
+    const doc = await s.upload({ bytes: PNG(++n), originalName: `graph-${n}.png` });
+    await s.startReading(doc.id, { allowPaid: true });
+    const servers = [make(pool()), make(pool())];
+    for (let i = 0; i < 6 && (await s.view(doc.id)).batch.status === "extracting"; i++) await Promise.all(servers.map((svc) => svc.dispatchJobs("scheduler")));
+    expect((await s.view(doc.id)).batch.status).toBe("in_review");
+    expect(reads).toBe(1);
+    const steps = await db.sql`select s.step, s.step_key, s.status, s.attempt from document_job_steps s join document_jobs j on j.id = s.job_id where j.batch_id = ${doc.id}::uuid`;
+    expect(steps).toHaveLength(9); // read, 3 × 2 checks, consolidate, save
+    expect(steps.every((r) => r.status === "succeeded" && r.attempt === 1)).toBe(true);
+    expect(new Set(steps.map((r) => `${r.step}:${r.step_key}`)).size).toBe(9);
+    const [{ n: understood }] = await db.sql`select count(*)::int as n from audit_events where batch_id = ${doc.id}::uuid and action = 'document_understood'`;
+    expect(understood).toBe(1);
+  });
+
   it("end to end: a request stops while saving; another server resumes it; one read, one save, the review as before", async () => {
     let reads = 0;
     const read = async () => (reads++, SLIP);

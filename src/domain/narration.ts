@@ -100,7 +100,9 @@ export function planNarration(events: readonly ProgressEvent[], said: ReadonlySe
 
   const combined = of("consolidated")[0];
   const combining = of("consolidation_started")[0];
-  if (combined || (saving && !saving.combined)) {
+  // Saving after the checks is said with "combined" (D-131 review: a save event arriving on its own, after the combined
+  // update was said, is not said again).
+  if (combined) {
     const covered = ids([...(combining ? [combining] : []), ...(combined ? [combined] : []), ...(saving && !saving.combined ? [saving] : [])]);
     lines.push({ kind: "combined_saving", ids: covered, adopted: combined?.adopted ?? 0, notes: combined?.notes ?? 0, lookAlikes });
     take(covered);

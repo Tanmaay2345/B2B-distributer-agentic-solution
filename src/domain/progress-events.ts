@@ -13,9 +13,9 @@ import type { Batch, Issue } from "./types";
  *   * Every event has a stable id made of the reading's claim and the job step (and attempt) it comes from, never of
  *     the time it was looked at, so the same fact always has the same id and a listener can announce each id once.
  *     A list never holds an id twice; a new reading of the same document (a retry) has new ids.
- *   * On Gemini's path, placing the sections, checking the products and saving the drafts happen in one atomic save
- *     (D-109): one `saving` event with `combined: true` says so; separate agent events exist only for the fallback
- *     path's real per-section steps (D-123).
+ *   * Where placing the sections, checking the products and saving happen in one atomic save (D-109: Gemini's path by
+ *     default), one `saving` event with `combined: true` says so; separate check events exist only where the job has
+ *     the real per-section steps (the fallback path, D-123; every path with JOB_SECTION_CHECKS=all, D-131).
  *   * Without document jobs (DOCUMENT_JOBS off), the events come from the reading's recorded stages alone.
  */
 
@@ -88,7 +88,7 @@ export function progressEvents(input: ProgressInput): ProgressEvent[] {
   const end = found && found.at < latest ? { ...found, at: latest } : found;
   if (end) {
     // A save happens only after the reading; without jobs, its stage says it was read.
-    if (end.kind === "saved" && !events.some((e) => e.kind === "saving")) add({ id: id("saving"), kind: "saving", at: end.at, combined: !job || job.job.path === "primary" });
+    if (end.kind === "saved" && !events.some((e) => e.kind === "saving")) add({ id: id("saving"), kind: "saving", at: end.at, combined: !job || !job.steps.some((x) => x.step === "consolidate") });
     add(end);
   }
   // By time; at the same time, in the order the steps happened (steps by position, each step's facts in order).
@@ -183,7 +183,8 @@ function jobEvents(job: { job: DocumentJob; steps: JobStep[] }, id: (...p: (stri
       // A save of a failed reading saves no drafts: it is not announced as saving (the failure follows).
       const from = steps.find((x) => x.id === s.input.fromStepId) ?? steps.find((x) => x.step === "read_document" && x.status === "succeeded");
       if (!(from?.output as ReadOutcomeLike | null)?.result) continue;
-      if (at) add({ id: id("saving"), kind: "saving", at, combined: job.job.path === "primary" });
+      // Combined only when no separate section checks ran (D-131: with JOB_SECTION_CHECKS=all, Gemini's path has them).
+      if (at) add({ id: id("saving"), kind: "saving", at, combined: !steps.some((x) => x.step === "consolidate") });
       retries(s, "saving");
     }
   }
