@@ -6,14 +6,13 @@ import type { ExtractionOutput } from "@/domain/extraction";
 import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import { JsonFileRepository, LocalDocumentStorage } from "../adapters/local";
 import { ExtractionError, readerFromExtractor, type DocumentReader, type Extractor } from "../ports";
-import { BatchService, FALLBACK_DELAY_MS } from "../service";
+import { BatchService } from "../service";
 import { JOB_POLICY_VERSION, newStep, type DocumentJob } from "@/domain/jobs";
 import { DEFAULT_JOB_TIMINGS } from "./runner";
 
 /**
- * D-121, Phase 5 P5.2: Gemini stays the reader; the fallback path is taken only after Gemini ended with a failure that
- * allows it (FAILURE_POLICY), and for a temporary failure only after one delayed Gemini retry. A used-up quota goes to
- * the fallback at once. The switch happens once, the document is saved once, and with no fallback configured nothing
+ * D-121, Phase 5 P5.2, and D-137: Gemini stays the reader; the fallback path is taken only after Gemini ended with a
+ * failure that allows it (FAILURE_POLICY) — at once, in the same job (D-137 removed the 4-minute delayed retry). The switch happens once, the document is saved once, and with no fallback configured nothing
  * changes. The fallback reader here is a fake (the OCR reader is P5.3).
  */
 
@@ -70,7 +69,7 @@ const AGENTS = ["identify_retailer:s0=succeeded", "recognise_products:s0=succeed
 const stepsOf = async (s: ReturnType<typeof setup>["s"], id: string) => (await s.jobs(id))[0].steps.map((x) => `${x.step}${x.stepKey ? `:${x.stepKey}` : ""}=${x.status}`);
 
 describe("no fallback configured: unchanged (D-121)", () => {
-  it("a 503 is saved as a failure exactly as before: one read, one save, no delayed retry", async () => {
+  it("without a fallback reader, a 503 is saved as a failure exactly as before: one read, one save", async () => {
     const { s, calls } = setup([fail("provider_unavailable")], null);
     const id = await read(s);
     expect((await s.view(id)).batch.status).toBe("extraction_failed");
@@ -88,57 +87,36 @@ describe("no fallback configured: unchanged (D-121)", () => {
   });
 });
 
-describe("a temporary Gemini failure: one delayed Gemini retry first (D-121)", () => {
-  it("the delayed retry waits its time, and when Gemini answers the fallback is never used", async () => {
-    const { s, calls } = setup([fail("provider_unavailable"), slip("gemini later")], [slip("ocr")]);
+describe("a temporary Gemini failure: the fallback reads at once (D-137, replacing D-121's delayed retry)", () => {
+  it("no waiting step: the same job switches once to the fallback path and saves its reading once", async () => {
+    const { s, calls } = setup([fail("provider_timeout"), slip("gemini later")], [slip("ocr")]);
     const id = await read(s);
-    expect((await s.view(id)).batch.status).toBe("extracting"); // still being read, not a failure
-    expect(await stepsOf(s, id)).toEqual(["read_document=succeeded", "read_document:delayed=pending"]);
-    const delayed = (await s.jobs(id))[0].steps[1];
-    expect(Date.parse(delayed.nextRunAt!) - clock.getTime()).toBe(FALLBACK_DELAY_MS);
-    expect(await s.recoverJobs(id)).toBe(0); // not due yet: nothing runs early
-    advance(FALLBACK_DELAY_MS);
-    expect(await s.recoverJobs(id)).toBe(2); // the delayed read, then its save
     const view = await s.view(id);
-    expect(view.batch.status).toBe("in_review");
-    expect(view.batch.review!.documentNotes).toEqual(["gemini later"]);
-    expect(view.batch.extraction!.fallbackFrom).toBeUndefined();
-    expect(calls).toEqual({ gemini: 2, fallback: 0 });
-    expect((await s.jobs(id))[0].path).toBe("primary");
-    expect(await understood(s, id)).toBe(1);
-  });
-
-  it("when the delayed retry fails too, the job switches once to the fallback path and saves its reading once", async () => {
-    const { s, calls } = setup([fail("provider_overloaded_timeout"), fail("provider_timeout")], [slip("ocr")]);
-    const id = await read(s);
-    advance(FALLBACK_DELAY_MS);
-    expect(await s.recoverJobs(id)).toBe(6); // delayed read, fallback read, the section's two agents, consolidation, save
-    const view = await s.view(id);
-    expect(view.batch.status).toBe("in_review");
+    expect(view.batch.status).toBe("in_review"); // read in the same run: nothing is left waiting
     expect(view.batch.review!.documentNotes).toEqual(["ocr"]);
     expect(view.batch.extraction).toMatchObject({ provider: "test-ocr", fallbackFrom: { provider: "test-gemini", model: "g-1", category: "provider_timeout" } });
     const [job] = await s.jobs(id);
     expect(job.path).toBe("fallback");
-    expect(await stepsOf(s, id)).toEqual(["read_document=succeeded", "read_document:delayed=succeeded", "fallback_read=succeeded", ...AGENTS, "consolidate=succeeded", "save_reading=succeeded"]);
-    expect(calls).toEqual({ gemini: 2, fallback: 1 });
+    expect(await stepsOf(s, id)).toEqual(["read_document=succeeded", "fallback_read=succeeded", ...AGENTS, "consolidate=succeeded", "save_reading=succeeded"]);
+    expect(job.steps.some((st) => st.stepKey === "delayed")).toBe(false);
+    expect(calls).toEqual({ gemini: 1, fallback: 1 }); // Gemini is not asked again
     expect(await understood(s, id)).toBe(1);
     expect(await s.recoverJobs(id)).toBe(0); // nothing left: no second save, no second read
   });
 });
 
-describe("a long wait is not a stuck reading (D-121)", () => {
-  it("2 min of failed tries, the 4-min wait, then 2 min more: never offered as \"Retry extraction\" while the job is working", async () => {
+describe("the switch takes no extra time (D-137)", () => {
+  it("2 min of failed Gemini tries, then the fallback straight away: the reading ends without any further wait", async () => {
+    const t0 = clock.getTime();
     const slow = (a: Answer) => () => {
       advance(2 * 60 * 1000); // a read that used its full time
       if (a instanceof Error) throw a;
       return a as ExtractionOutput;
     };
-    const { s } = setup([slow(fail("provider_unavailable")), slow(fail("provider_timeout"))], [slip("ocr")]);
+    const { s } = setup([slow(fail("provider_unavailable"))], [slip("ocr")]);
     const id = await read(s);
-    advance(FALLBACK_DELAY_MS);
-    expect((await s.view(id)).canRetryExtraction).toBe(false); // 6 min since the start, 4 since the reading last moved on
-    expect(await s.recoverJobs(id)).toBe(6);
     expect((await s.view(id)).batch.status).toBe("in_review");
+    expect(clock.getTime() - t0).toBe(2 * 60 * 1000); // only Gemini's own time: no 4-minute wait
   });
 });
 

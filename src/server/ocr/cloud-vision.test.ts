@@ -71,6 +71,14 @@ async function readWith(ocr: CloudVisionOcr, bytes = PNG, mimeType: "image/png" 
   return { run, permits, attempts: () => attempts };
 }
 
+/** A real PDF with `pages` blank pages (the page count is what the adapter checks). */
+async function pdfOf(pages: number): Promise<Uint8Array<ArrayBuffer>> {
+  const { PDFDocument } = await import("pdf-lib");
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < pages; i++) doc.addPage();
+  return new Uint8Array(await doc.save());
+}
+
 beforeEach(() => vi.spyOn(console, "error").mockImplementation(() => {}));
 afterEach(() => vi.restoreAllMocks());
 
@@ -92,14 +100,41 @@ describe("the request (D-122)", () => {
     expect(pages[0].words[1].box).toEqual([86 / 1000, 60 / 1400, (86 + 56) / 1000, 88 / 1400]);
   });
 
-  it("a PDF: files:annotate with at most 5 pages; each page's words keep its page number", async () => {
+  it("a PDF: files:annotate for exactly its pages; each page's words keep its page number; billed per page (D-137)", async () => {
     const answer = { responses: [{ totalPages: 2, responses: [{ fullTextAnnotation: { pages: [visionPage(SLIP.slice(0, 3), { normalised: true })] }, context: { pageNumber: 1 } }, { fullTextAnnotation: { pages: [visionPage(SLIP.slice(3), { normalised: true })] }, context: { pageNumber: 2 } }] }] };
     const { ocr, sent } = client([json(answer)]);
-    const pages = await (await readWith(ocr, PDF, "application/pdf")).run;
+    const r = await readWith(ocr, await pdfOf(2), "application/pdf");
+    const pages = await r.run;
     expect(sent[0].url).toBe("https://vision.googleapis.com/v1/files:annotate");
-    expect(JSON.parse(String(sent[0].init.body)).requests[0]).toMatchObject({ inputConfig: { mimeType: "application/pdf" }, pages: [1, 2, 3, 4, 5] });
+    expect(JSON.parse(String(sent[0].init.body)).requests[0]).toMatchObject({ inputConfig: { mimeType: "application/pdf" }, pages: [1, 2] });
     expect(pages.map((p) => p.page)).toEqual([1, 2]);
     expect(pages[1].words.map((w) => w.text).join(" ")).toBe("2) Patel Kirana Tata Salt 10 pcs");
+    expect(r.attempts().at(-1)).toMatchObject({ outcome: "answered", units: 2 });
+  });
+
+  it("D-137: a PDF over 5 pages is refused whole before anything is sent — never read in part", async () => {
+    const { ocr, sent } = client([]);
+    const error = await (await readWith(ocr, await pdfOf(6), "application/pdf")).run.catch((e) => e);
+    expect(error).toMatchObject({ category: "document_too_large" });
+    expect(error.message).toMatch(/6 pages; the backup reader \(Cloud Vision\) reads at most 5, so it was not read rather than read in part/);
+    expect(sent).toHaveLength(0);
+    // 5 pages is within the limit.
+    const ok = client([json({ responses: [{ responses: Array.from({ length: 5 }, (_, i) => ({ fullTextAnnotation: { pages: [visionPage(SLIP, { normalised: true })] }, context: { pageNumber: i + 1 } })) }] })]);
+    expect((await (await readWith(ok.ocr, await pdfOf(5), "application/pdf")).run).map((p) => p.page)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("D-137: an answer that covers fewer pages than the PDF has is refused (incomplete), never saved as the whole order", async () => {
+    const oneOfThree = { responses: [{ responses: [{ fullTextAnnotation: { pages: [visionPage(SLIP, { normalised: true })] }, context: { pageNumber: 1 } }] }] };
+    const { ocr } = client([json(oneOfThree)]);
+    const error = await (await readWith(ocr, await pdfOf(3), "application/pdf")).run.catch((e) => e);
+    expect(error).toMatchObject({ category: "incomplete_output" });
+    expect(error.message).toMatch(/returned 1 of this PDF's 3 pages, so nothing was saved/);
+  });
+
+  it("D-137: a file that only claims to be a PDF is refused before sending", async () => {
+    const { ocr, sent } = client([]);
+    expect(await (await readWith(ocr, PDF, "application/pdf")).run.catch((e) => e)).toMatchObject({ category: "invalid_request" });
+    expect(sent).toHaveLength(0);
   });
 });
 

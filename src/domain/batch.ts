@@ -108,8 +108,7 @@ export function markReadingStage(batch: Batch, stage: ReadingStage, now: Date, c
 }
 
 /**
- * A reading that is still going, on purpose (D-121: waiting for the delayed Gemini retry, or moving to the fallback
- * reader): its time is restarted so it is not counted as stuck (EXTRACTION_STALE_MS) while each part is within its limit.
+ * A reading that is still going, on purpose (moving on to the fallback reader, D-121/D-137): its time is restarted so it is not counted as stuck (EXTRACTION_STALE_MS) while each part is within its limit.
  */
 export function markReadingAlive(batch: Batch, now: Date, claimId?: string): Batch {
   requireStatus(batch, ["extracting"], "record a reading step");

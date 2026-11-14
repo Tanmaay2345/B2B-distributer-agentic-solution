@@ -7,7 +7,7 @@ import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import { unseenEvents, type ProgressEvent } from "@/domain/progress-events";
 import { JsonFileRepository, LocalDocumentStorage } from "../adapters/local";
 import { ExtractionError, readerFromExtractor, type Extractor } from "../ports";
-import { BatchService, FALLBACK_DELAY_MS } from "../service";
+import { BatchService } from "../service";
 
 /**
  * D-124 (voice agent V1): progress events come only from what is stored — the document and its reading job's steps —
@@ -132,19 +132,16 @@ describe("Gemini's path (D-124)", () => {
 });
 
 describe("retries and failures (D-124)", () => {
-  it("Gemini busy: a wait with its retry time, then the delayed read, then saved; never a failure in between", async () => {
-    const { s } = setup([fail("provider_unavailable"), SLIP], { fallback: [SLIP] }); // the delayed retry exists only with a fallback (D-121)
+  it("Gemini busy with a fallback configured: the switch is said at once, then the fallback's reading and the save; no wait (D-137)", async () => {
+    const { s } = setup([fail("provider_unavailable")], { fallback: [SLIP] });
     const b = await s.upload({ bytes: PNG(), originalName: "slip.png" });
     await (await s.startReading(b.id, { allowPaid: true })).finish();
-    const waiting = (await s.view(b.id)).progress;
-    expect(kinds(waiting)).toEqual(["received", "reading_started", "reading_waiting"]);
-    expect(waiting[2]).toMatchObject({ reason: "busy", retryAt: new Date(clock.getTime() + FALLBACK_DELAY_MS).toISOString() });
-    advance(FALLBACK_DELAY_MS);
-    await s.recoverJobs(b.id);
-    const after = (await s.view(b.id)).progress;
-    expect(kinds(after)).toEqual(["received", "reading_started", "reading_waiting", "reading_started", "document_read", "saving", "saved"]);
-    expect(after[3]).toMatchObject({ retry: true, reader: "primary" });
-    expectGrowsWithoutRepeats([waiting, after]);
+    const events = (await s.view(b.id)).progress;
+    expect(kinds(events)).not.toContain("reading_waiting");
+    expect(kinds(events)).toContain("fallback_started");
+    expect(kinds(events).at(-1)).toBe("saved");
+    expect(events.find((e) => e.kind === "document_read")).toMatchObject({ reader: "fallback" });
+    expectGrowsWithoutRepeats([events]);
   });
 
   it("a reading that fails: the failure, in plain words, and no saving or saved", async () => {

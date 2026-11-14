@@ -6,7 +6,7 @@ import type { ExtractionOutput } from "@/domain/extraction";
 import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import { JsonFileRepository, LocalDocumentStorage } from "../adapters/local";
 import { ExtractionError, readerFromExtractor, type Extractor } from "../ports";
-import { BatchService, FALLBACK_DELAY_MS, MAX_SECTION_AGENTS } from "../service";
+import { BatchService, MAX_SECTION_AGENTS } from "../service";
 import { DEFAULT_JOB_TIMINGS, MAX_STEPS_PER_RUN } from "./runner";
 
 /**
@@ -161,16 +161,12 @@ describe("very large documents (D-132)", () => {
 
 describe("Gemini failures at job level (D-132)", () => {
   const fail = (c: ExtractionFailureCategory) => new ExtractionError(`fake ${c}`, c);
-  it.each(["rate_limited", "provider_timeout", "provider_overloaded_timeout", "network"] as const)("%s: one delayed retry, then the fallback; never a loop", async (category) => {
+  it.each(["rate_limited", "provider_timeout", "provider_overloaded_timeout", "network"] as const)("%s: the fallback at once (D-137), in the same run; never a loop", async (category) => {
     const p = processOver([fail(category), fail(category)], { fallback: [sections(1)] });
     const b = await p.s.upload({ bytes: PNG(6), originalName: "slip.png" });
     await (await p.s.startReading(b.id, { allowPaid: true })).finish();
-    for (let i = 0; i < 5 && (await p.s.view(b.id)).batch.status === "extracting"; i++) {
-      advance(FALLBACK_DELAY_MS);
-      await p.service.dispatchJobs("scheduler");
-    }
     expect((await p.s.view(b.id)).batch.status).toBe("in_review");
-    expect(p.counts).toEqual({ gemini: 2, fallback: 1 });
+    expect(p.counts).toEqual({ gemini: 1, fallback: 1 });
     expect((await p.s.jobs(b.id))[0].path).toBe("fallback");
   });
 

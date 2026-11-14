@@ -1,5 +1,5 @@
 import type { DocumentJob, JobStep, JobStepName } from "./jobs";
-import { estimateCost } from "./provider-prices";
+import { estimateCost, estimateUnitCost } from "./provider-prices";
 
 /**
  * Operational metrics of the document job harness (D-133, orchestration harness M6), computed from what the jobs
@@ -73,7 +73,7 @@ interface ReadOutcomeLike {
   result?: { source?: { provider?: string; model?: string | null } } | null;
   failure?: { category?: string } | null;
   reader?: { provider?: string; model?: string | null };
-  attempts?: { outcome?: string; provider?: string; servedModel?: string | null; tokens?: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null }[];
+  attempts?: { outcome?: string; provider?: string; servedModel?: string | null; units?: number | null; tokens?: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null }[];
 }
 
 export function quantiles(values: readonly number[]): Quantiles {
@@ -146,6 +146,16 @@ export function jobMetrics(jobs: readonly { job: DocumentJob; steps: JobStep[] }
         if (a.outcome === "error") p.errors++;
         if (a.outcome === "timed_out") p.timeouts++;
       }
+      // D-137: a per-unit reader (Cloud Vision) is priced by its billed units, at list price.
+      for (const a of out.attempts ?? []) {
+        if (!a.units) continue;
+        const usd = estimateUnitCost(a.provider ?? name, a.units, window.to);
+        if (usd === null) documentUnpriced = true;
+        else {
+          documentUsd += usd;
+          documentPriced = true;
+        }
+      }
       const tokens = (out.attempts ?? []).map((a) => a.tokens ?? null).filter((t) => t !== null);
       if (tokens.length) {
         const model = (out.attempts ?? []).find((a) => a.servedModel)?.servedModel ?? out.result?.source?.model ?? out.reader?.model ?? null;
@@ -183,6 +193,9 @@ export function jobMetrics(jobs: readonly { job: DocumentJob; steps: JobStep[] }
   if (queueWait.count >= METRIC_ALERTS.minJobs && (queueWait.p95Ms ?? 0) > METRIC_ALERTS.queueWaitP95Ms) alerts.push(`queue: p95 wait ${Math.round((queueWait.p95Ms ?? 0) / 60000)} min`);
   const timeouts = Object.values(finalSteps).reduce((n, m) => n + (m?.timeouts ?? 0), 0);
   if (timeouts > 0) alerts.push(`steps: ${timeouts} timed out`);
+  // D-137: a configuration fault (credentials, model, setting) is never a matter of waiting: one is enough to alert.
+  const config = ["credentials", "model_unavailable", "not_configured"].reduce((n, c) => n + (reads.byCategory[c] ?? 0), 0);
+  if (config > 0) alerts.push(`provider config: ${config} reading(s) failed on credentials, model or configuration`);
 
   return {
     window: { from: window.from.toISOString(), to: window.to.toISOString() },

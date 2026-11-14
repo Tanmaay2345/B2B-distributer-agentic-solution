@@ -35,6 +35,21 @@ function decodedSize(lib: typeof import("pdf-lib"), stream: PDFRawStream, room: 
   return raw.length * 10; // another filter or a chain: counted conservatively rather than decoded
 }
 
+/**
+ * D-137: how many pages a PDF has — the page tree or the page markers, whichever is larger (the same count the limits
+ * use), or null when it cannot be opened. Used where a reader can take only so many pages (Cloud Vision: 5).
+ */
+export async function pdfPageCount(bytes: Uint8Array): Promise<number | null> {
+  const { PDFDocument } = await import("pdf-lib");
+  try {
+    const tree = (await PDFDocument.load(bytes, { updateMetadata: false })).getPageCount();
+    const markers = Buffer.from(bytes).toString("latin1").match(/\/Type\s*\/Page(?![a-zA-Z])/g)?.length ?? 0;
+    return Math.max(tree, markers);
+  } catch {
+    return null;
+  }
+}
+
 async function inspectPdf(bytes: Uint8Array, limits: DocumentLimits): Promise<DocumentRefusal | null> {
   const mb = (n: number) => `${Math.round((n / (1024 * 1024)) * 10) / 10} MB`;
   if (bytes.length > limits.maxPdfBytes) return { reason: "pdf_size", message: `This PDF is larger than the ${mb(limits.maxPdfBytes)} allowed for automatic reading, so it was not read.` };

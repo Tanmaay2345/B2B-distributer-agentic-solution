@@ -62,3 +62,27 @@ export function estimateCost(model: string | null, usages: readonly (TokenCounts
   const usd = (input * price.inputPerMillionUsd + output * price.outputPerMillionUsd) / 1_000_000;
   return { usd: Math.round(usd * 1_000_000) / 1_000_000, pricedAs: model, inputTokens: input, billedOutputTokens: output, source: price.source };
 }
+
+/**
+ * D-137: readers billed per unit rather than per token. Cloud Vision: one unit per image, one per PDF page, per feature
+ * (we use one, DOCUMENT_TEXT_DETECTION). Google lists the first 1,000 units a month free and $1.50 per 1,000 after that
+ * (up to 5 million); the monthly free allowance is NOT applied here (it depends on the whole month's use), so these are
+ * upper estimates at list price.
+ */
+export interface UnitPrice {
+  perThousandUsd: number;
+  freeUnitsPerMonth: number;
+  validUntil: string;
+  source: string;
+}
+
+export const UNIT_PRICES: Readonly<Record<string, UnitPrice>> = {
+  "google-cloud-vision": { perThousandUsd: 1.5, freeUnitsPerMonth: 1000, validUntil: "2026-12-31", source: "cloud.google.com/vision/pricing (read 2026-11-14)" },
+};
+
+/** The list price of `units` from a per-unit reader, or null when it is not listed (never guessed). */
+export function estimateUnitCost(provider: string, units: number, at: Date = new Date()): number | null {
+  const price = UNIT_PRICES[provider];
+  if (!price || at.toISOString().slice(0, 10) > price.validUntil) return null;
+  return Math.round(((units * price.perThousandUsd) / 1000) * 1_000_000) / 1_000_000;
+}

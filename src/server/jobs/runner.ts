@@ -54,7 +54,7 @@ export class StepTimeoutError extends Error {
 }
 
 /**
- * D-132: one run can finish the largest job graph there is — reads (the first, a delayed retry, the fallback), two
+ * D-132: one run can finish the largest job graph there is — reads (the first, the fallback), two
  * checks per section for up to MAX_SECTION_AGENTS (20) sections plus the lines without a retailer, consolidation and
  * the save: 3 + 2 × 20 + 1 + 2 = 46 (before: 40, so a 20-section slip stopped short of its save in the run that read it).
  */

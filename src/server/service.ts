@@ -20,7 +20,7 @@ import {
 } from "@/domain/batch";
 import { ExtractionRejectedError, toReviewState, type ExtractionRecord } from "@/domain/extraction";
 import { checkExtractionResult, type ExtractionResult } from "@/domain/extraction-result";
-import { estimateCost } from "@/domain/provider-prices";
+import { estimateCost, estimateUnitCost } from "@/domain/provider-prices";
 import { progressEvents, type ProgressEvent } from "@/domain/progress-events";
 import { answerProgressQuestion, classifyQuestion, type ProgressAnswer } from "@/domain/progress-questions";
 import { narrationLang } from "@/domain/narration";
@@ -187,8 +187,8 @@ const VOICE_LEASE_MS = 2 * 60 * 1000;
 export const READING_LEASE_MS = 5 * 60 * 1000;
 /** A reading's outcome is saved up to this many times (D-115), waiting in between: brief trouble, not an outage. */
 export const READING_SAVE_ATTEMPTS = 3;
-/** D-121: wait before the one delayed Gemini retry that precedes a fallback for a temporary failure. */
-export const FALLBACK_DELAY_MS = 4 * 60 * 1000;
+/** D-137: failures that are the setup's, not the provider's availability: never handed to the fallback; alerted. */
+export const CONFIGURATION_FAULTS: ReadonlySet<ExtractionFailureCategory> = new Set(["credentials", "model_unavailable", "not_configured"]);
 /** D-123: more retailer sections than this on one slip: saved as read, without the section agents. */
 export const MAX_SECTION_AGENTS = 20;
 /** D-131: how long one job's section checks share the organisation's records on one server. */
@@ -486,8 +486,6 @@ export interface ServiceDeps {
    * reader's only, as since D-123; "all" — Gemini's too (JOB_SECTION_CHECKS=all).
    */
   sectionChecks?: "fallback" | "all";
-  /** D-121: wait before the delayed Gemini retry (default 4 min: recoveries were seen after 4–9 min; under the 5-min stale limit). */
-  fallbackDelayMs?: number;
   /**
    * Which deployment this is, for document jobs (D-118): production, preview or development. Jobs are created with it and
    * runners claim only jobs with it, because Preview and Production share one database (D-070).
@@ -1084,9 +1082,9 @@ export class BatchService {
 
     if (step.step === "read_document" || step.step === "fallback_read") {
       // The first read uses the reservation made when the reading was started; every later read (a restart after a crash,
-      // the delayed retry, the fallback) reserves its own under the same limits.
+      // the fallback) reserves its own under the same limits.
       const first = step.step === "read_document" && step.stepKey === "" && step.attempt === 1 && step.input.queued !== true;
-      if (step.stepKey === "delayed" || step.step === "fallback_read") await this.keepReadingAlive(batch.id, job.batchClaimId);
+      if (step.step === "fallback_read") await this.keepReadingAlive(batch.id, job.batchClaimId);
       let reserved: string | null | ServiceError;
       if (first) reserved = (step.input.reservationId as string | null | undefined) ?? null;
       else {
@@ -1108,10 +1106,14 @@ export class BatchService {
           : await this.readDocument(batch, reserved, fallback);
       // D-122: whoever read it is named, a failed fallback read too (not the primary that failed before it).
       if (fallback) read = { ...read, reader: { provider: fallback.provider, model: fallback.model } };
-      if (fallback && read.result) {
+      const from = step.input.fallbackFrom as { provider: string; model: string | null; category: string } | undefined;
+      if (fallback && read.result && from) {
         // The fallback's answer says what it replaced and why (D-119 fallbackFrom), so the review warns about it.
-        const from = step.input.fallbackFrom as { provider: string; model: string | null; category: string };
         read = { ...read, result: { ...read.result, source: { ...read.result.source, fallbackFrom: from } } };
+      }
+      if (fallback && read.failure && from) {
+        // D-137: both readers failed. One message says so, naming both, so the person knows a retry later is the way on.
+        read = { ...read, failure: { ...read.failure, message: `${readerName(from.provider)} was not available (${from.category.replace(/_/g, " ")}) and the backup reader (${readerName(fallback.provider)}) could not read it either: ${read.failure.message}` } };
       }
       return this.afterRead(job, step, read);
     }
@@ -1123,15 +1125,25 @@ export class BatchService {
     const read = (await this.deps.repo.getJob(job.id))?.steps.find((s) => (fromStep ? s.id === fromStep : s.step === "read_document") && s.status === "succeeded")?.output as ReadOutcome | undefined;
     if (!read) return { status: "failed", errorCategory: "job_input_missing", errorMessage: "The reading's result is missing.", job: { status: "failed", failureCategory: "unknown" } };
     const context = read.result ? await this.integrationContextFor(batch) : null;
-    const saved = await this.saveReadOutcome(batch.id, job.orgId, job.batchClaimId, read, context);
+    // D-137: the saved audit of a fallback-path reading lists Gemini's failed requests first, then the fallback's, each
+    // with its provider, so attempts, durations and cost cover the whole reading. The step outputs stay as they were
+    // (the metrics count each request once, from its own step).
+    const steps = job.path === "fallback" || read.reader ? ((await this.deps.repo.getJob(job.id))?.steps ?? []) : [];
+    const fallbackStep = steps.find((s) => s.step === "fallback_read" && s.status === "succeeded");
+    const primary = steps.find((s) => s.id === (fallbackStep?.input.primaryStepId as string | undefined))?.output as ReadOutcome | undefined;
+    const earlier = (primary?.attempts ?? []).map((a) => ({ ...a, provider: a.provider ?? this.deps.extractor.provider }));
+    const whole = earlier.length ? { ...read, attempts: [...earlier, ...read.attempts.map((a) => ({ ...a, n: a.n + earlier.length, provider: a.provider ?? read.reader?.provider }))] } : read;
+    const saved = await this.saveReadOutcome(batch.id, job.orgId, job.batchClaimId, whole, context);
     return this.jobEndedFor(saved, job, read.failure?.category ?? null) ?? { status: "failed", errorCategory: "job_document_state", errorMessage: `The document is "${saved.status}" after saving.`, job: { status: "failed", failureCategory: "unknown" } };
   }
 
   /**
-   * What follows a read (D-121): saving it, or — only when a fallback reader is configured and Gemini's failure allows a
-   * fallback (FAILURE_POLICY) — one delayed Gemini retry for a temporary failure, then the fallback path. A used-up quota
-   * goes to the fallback at once (Gemini cannot recover that day). The switch to the fallback happens once, in the same
-   * write that records this step's end, so a late Gemini answer can no longer be saved (its claim is gone).
+   * What follows a read (D-121, D-137): saving it, or — only when a fallback reader is configured and Gemini's failure
+   * allows a fallback (FAILURE_POLICY: unavailable, overloaded, timed out, rate-limited after its Retry-After waits, out
+   * of quota, unreachable) — the fallback read, AT ONCE, in the same job (D-137 removed the 4-minute delayed Gemini retry:
+   * the distributor should not wait for it; Gemini's own bounded retries inside the read still run first, D-114). The
+   * switch happens once, in the same write that records this step's end, so a late Gemini answer can no longer be saved
+   * (its claim is gone), and only one reader's result is ever accepted.
    */
   private async afterRead(job: DocumentJob, step: JobStep, read: ReadOutcome): Promise<StepCompletion> {
     const at = this.now();
@@ -1140,20 +1152,19 @@ export class BatchService {
     // JOB_SECTION_CHECKS=all (D-131) Gemini's reading does too — the same graph for both readers.
     if (read.result && (step.step === "fallback_read" || this.deps.sectionChecks === "all")) return this.fanOutSections(job, step, read);
     const category = read.failure?.category;
+    // D-137: a configuration fault (credentials, model, setting) is never handed to another reader — it would only hide
+    // it — and is said at once, in a line a monitor can match. No key, no document: provider and category only.
+    if (category && CONFIGURATION_FAULTS.has(category)) console.error(`ALERT document-jobs provider_config ${read.reader?.provider ?? this.deps.extractor.provider} ${category}`);
     if (read.result || !category || !this.deps.fallbackDocumentReader || step.step === "fallback_read" || !FAILURE_POLICY[category].fallbackEligible) return save();
     // Moving on to another read: this one's reservation is given back now (still counted if it reached the provider).
     await this.settleReading(read.reservationId, read.providerCalled ? "failed" : "released");
     await this.keepReadingAlive(job.batchId, job.batchClaimId);
-    if (category !== "quota_exhausted" && step.stepKey !== "delayed") {
-      const delayed = newStep(job.id, job.orgId, "read_document", step.seq + 1, this.newId(), at, {}, { stepKey: "delayed", nextRunAt: new Date(at.getTime() + (this.deps.fallbackDelayMs ?? FALLBACK_DELAY_MS)) });
-      return { status: "succeeded", output: read, outputSchema: "read-outcome@1", next: delayed };
-    }
     const fallbackFrom = { provider: this.deps.extractor.provider, model: this.deps.extractor.model, category };
     return {
       status: "succeeded",
       output: read,
       outputSchema: "read-outcome@1",
-      next: newStep(job.id, job.orgId, "fallback_read", step.seq + 1, this.newId(), at, { fallbackFrom }),
+      next: newStep(job.id, job.orgId, "fallback_read", step.seq + 1, this.newId(), at, { fallbackFrom, primaryStepId: step.id }),
       job: { path: "fallback" },
     };
   }
@@ -3268,9 +3279,18 @@ function fieldErrorsOf(error: { issues: { path: PropertyKey[]; message: string; 
 function readingCost(attempts: ProviderAttemptRecord[], answeredModel: string | null, primary: Extractor, backup: Extractor | undefined, at: Date) {
   const byReader = new Map<string, ProviderAttemptRecord[]>();
   for (const a of attempts) byReader.set(a.provider ?? primary.provider, [...(byReader.get(a.provider ?? primary.provider) ?? []), a]);
-  if (byReader.size <= 1) return estimateCost(answeredModel, attempts.map((a) => a.tokens), at);
+  const perUnit = attempts.some((a) => a.units);
+  if (byReader.size <= 1 && !perUnit) return estimateCost(answeredModel, attempts.map((a) => a.tokens), at);
   let usd = 0;
   for (const [provider, list] of byReader) {
+    // D-137: a per-unit reader (Cloud Vision) by its billed units; a token reader by its tokens.
+    const units = list.reduce((n, a) => n + (a.units ?? 0), 0);
+    if (units > 0) {
+      const part = estimateUnitCost(provider, units, at);
+      if (part === null) return null;
+      usd += part;
+      continue;
+    }
     if (!list.some((a) => a.tokens)) continue;
     const model = list.find((a) => a.servedModel)?.servedModel ?? (provider === backup?.provider ? backup.model : primary.model);
     const part = estimateCost(model, list.map((a) => a.tokens), at);
@@ -3278,6 +3298,11 @@ function readingCost(attempts: ProviderAttemptRecord[], answeredModel: string | 
     usd += part.usd;
   }
   return { usd: Math.round(usd * 1_000_000) / 1_000_000, pricedAs: "per reader", inputTokens: 0, billedOutputTokens: 0, source: "list prices per reader" };
+}
+
+/** A reader's name as a person reads it (D-137 messages): never a key or a model setting. */
+function readerName(provider: string): string {
+  return provider === "gemini" ? "Gemini" : provider === "google-cloud-vision" ? "Cloud Vision" : provider;
 }
 
 /** The reservation id of a restarted read attempt: derived, so the next attempt can settle it without storing it. */

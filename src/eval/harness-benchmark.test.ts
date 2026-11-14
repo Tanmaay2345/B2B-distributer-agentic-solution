@@ -92,15 +92,16 @@ describe("offline harness benchmark (D-136)", { timeout: 30_000 }, () => {
     return { cases, extra, docs: [...cases, ...extra], faults };
   };
 
-  it("injected faults, a fallback reader configured: each temporary failure recovers through the delayed retry (one extra read); a malformed answer fails once", async () => {
+  it("injected faults, a fallback reader configured: each temporary failure goes to the fallback at once (D-137), Gemini is not asked again; a malformed answer fails once", async () => {
     const { cases, extra, docs, faults } = faultSet();
     const b = await bench(docs, faults, { fallback: true })();
     expect(b.stuck).toEqual([]);
     expect(b.failed).toBe(1);
     expect(b.results.find((r) => r.id === extra[0].id)).toMatchObject({ status: "extraction_failed", reads: 1, saves: 0 });
-    for (const c of cases) expect(b.results.find((r) => r.id === c.id)).toMatchObject({ status: "in_review", reads: 2, saves: 1, savedUnderWrongRetailer: 0 });
+    for (const c of cases) expect(b.results.find((r) => r.id === c.id)).toMatchObject({ status: "in_review", reads: 1, saves: 1, savedUnderWrongRetailer: 0 });
     expect(b.duplicates).toEqual({ extraSaves: 0, documentsSavedTwice: [], extraReadsBeyondFaults: 0 });
     expect(b.accuracy.associationAccuracy.value).toBe(1);
+    expect(b.metrics.jobs.fallbackPath).toBe(3);
   });
 
   it("injected faults, NO fallback reader (Cloud Vision off): there is no delayed retry either — each temporary failure that outlasts the reader's own retries ends that reading, once, stated", async () => {

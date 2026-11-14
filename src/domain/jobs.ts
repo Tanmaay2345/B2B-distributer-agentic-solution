@@ -19,8 +19,9 @@ export const STEP_STATUSES = ["pending", "running", "succeeded", "failed", "canc
 export type StepStatus = (typeof STEP_STATUSES)[number];
 
 /**
- * Steps (D-117, extended by D-121): the primary path reads with Gemini (`read_document`, possibly once more after a delay
- * under the same name with key `delayed`), the fallback path reads with the fallback reader (`fallback_read`), and both
+ * Steps (D-117, extended by D-121): the primary path reads with Gemini (`read_document`), the fallback path reads with
+ * the fallback reader (`fallback_read`, at once after an eligible Gemini failure, D-137 — the `delayed` Gemini retry of
+ * D-121 is no longer created; the progress timeline still reads one from an older job), and both
  * end in `save_reading`. `identify_retailer`, `recognise_products` and `consolidate` are the fallback's per-section
  * agents (P5.4); the graph already supports them.
  */

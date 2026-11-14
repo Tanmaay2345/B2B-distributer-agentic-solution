@@ -50,8 +50,8 @@ async function main() {
   faults[twoOrgs[1].id] = ["malformed_output"];
   const runs = [
     await scenario("clean, two distributors at once", twoOrgs, {}, false),
-    await scenario("faults, fallback reader configured (delayed retry on)", twoOrgs, faults, true),
-    await scenario("faults, no fallback reader (Cloud Vision off: no delayed retry)", twoOrgs, faults, false),
+    await scenario("faults, fallback reader configured (immediate switch, D-137)", twoOrgs, faults, true),
+    await scenario("faults, no fallback reader (Cloud Vision off)", twoOrgs, faults, false),
   ];
   const md = ["# Offline harness benchmark (D-136)", "", "Keyed fake reader, simulated clock, temporary local store. Measures the harness, not a provider.", ""];
   for (const r of runs) md.push(`### ${r.name} — ${r.benchmark.documents} documents, ${r.faults} with an injected fault`, "", renderHarnessBenchmark(r.benchmark, "offline"), "");

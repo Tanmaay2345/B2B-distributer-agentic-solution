@@ -1,6 +1,7 @@
 import type { ExtractionFailureCategory } from "@/domain/extraction-failure";
 import type { Box, OcrPage, OcrWord } from "@/domain/ocr-structure";
 import { causeCodes, isHardQuota, providerErrorFromBody, type ProviderErrorDetails } from "../extractors/gemini-errors";
+import { pdfPageCount } from "../document-limits";
 import { ExtractionError, type ExtractorInput, type ProviderAttemptRecord } from "../ports";
 
 /**
@@ -23,7 +24,8 @@ export const CLOUD_VISION_TIMEOUT_MS = 30_000;
 const ENDPOINT = "https://vision.googleapis.com/v1";
 const RETRY_WAIT_MS = 2_000;
 const MAX_PROVIDER_WAIT_S = 10;
-const PDF_PAGES = [1, 2, 3, 4, 5];
+/** D-137: Vision's synchronous PDF reading takes at most 5 pages. A longer PDF is refused whole, never read in part. */
+export const CLOUD_VISION_MAX_PDF_PAGES = 5;
 
 /** An OCR provider: words and positions per page, nothing structured. */
 export interface OcrReader {
@@ -54,6 +56,8 @@ interface Attempt {
   category: ExtractionFailureCategory | null;
   waitSeconds: number | null;
   stopReason: string | null;
+  /** Billed units on the answered request: 1 for an image, the page count for a PDF (D-137). */
+  units?: number | null;
 }
 
 export class CloudVisionOcr implements OcrReader {
@@ -82,6 +86,13 @@ export class CloudVisionOcr implements OcrReader {
 
   async read(input: ExtractorInput): Promise<OcrPage[]> {
     const pdf = input.mimeType === "application/pdf";
+    // D-137: a PDF is read whole or not at all. Counted before anything is sent (no request, nothing billed).
+    const pageCount = pdf ? await pdfPageCount(input.bytes) : 1;
+    if (pageCount === null) throw new ExtractionError("The backup reader (Cloud Vision) could not open this PDF, so it was not read. Retry later, or enter the order manually.", "invalid_request");
+    if (pageCount > CLOUD_VISION_MAX_PDF_PAGES) {
+      throw new ExtractionError(`This PDF has ${pageCount} pages; the backup reader (Cloud Vision) reads at most ${CLOUD_VISION_MAX_PDF_PAGES}, so it was not read rather than read in part. Retry later, when the main reader may be back, or upload at most ${CLOUD_VISION_MAX_PDF_PAGES} pages at a time.`, "document_too_large");
+    }
+    const PDF_PAGES = Array.from({ length: pageCount }, (_, i) => i + 1);
     const content = Buffer.from(input.bytes).toString("base64");
     const features = [{ type: CLOUD_VISION_FEATURE }];
     const imageContext = { languageHints: this.languageHints };
@@ -119,6 +130,14 @@ export class CloudVisionOcr implements OcrReader {
               attempt.category = pages.category;
               attempt.stopReason = "the answer could not be used";
               throw pages;
+            }
+            attempt.units = pageCount; // billed as answered, whatever its content
+            // D-137: an answer for fewer pages than the PDF has would be an order read in part: refused, never saved.
+            if (pdf && pages.length < pageCount) {
+              attempt.outcome = "error";
+              attempt.category = "incomplete_output";
+              attempt.stopReason = `answer covered ${pages.length} of ${pageCount} pages`;
+              throw new ExtractionError(`The backup reader (Cloud Vision) returned ${pages.length} of this PDF's ${pageCount} pages, so nothing was saved. Retry later, or enter the order manually.`, "incomplete_output");
             }
             return pages;
           }
@@ -208,6 +227,7 @@ function record(a: Attempt): ProviderAttemptRecord {
     stopReason: a.stopReason,
     servedModel: null,
     tokens: null,
+    units: a.units ?? null,
   };
 }
 

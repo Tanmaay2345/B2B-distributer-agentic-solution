@@ -222,6 +222,8 @@ export interface ProviderAttemptRecord {
   /** The model the provider said answered, when it says (it can differ from the one asked for, e.g. a retired alias). */
   servedModel: string | null;
   tokens: ProviderTokens | null;
+  /** D-137: billed units of a per-unit reader (Cloud Vision: one per image or PDF page), on the answered request. */
+  units?: number | null;
 }
 
 export interface Extractor {
