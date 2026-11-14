@@ -19,8 +19,8 @@
     "voice-codemix": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/voice-codemix-eval.ts",
     "voice-codemix-local": "node --conditions=react-server --import tsx scripts/voice-codemix-local.ts",
     "supabase:synthetic-accounts": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/supabase-synthetic-accounts.ts",
-    "check:supabase:preview": "node --env-file=.env.preview.local --conditions=react-server --import tsx scripts/check-supabase.ts",
-    "supabase:synthetic-accounts:preview": "SUPABASE_TEST_ENV_FILE=.env.supabase-preview-test.local node --env-file=.env.preview.local --conditions=react-server --import tsx scripts/supabase-synthetic-accounts.ts",
+    "check:supabase:preview": "node --env-file=.env.preview.local --conditions=react-server --import tsx scripts/check-supabase.ts --preview",
+    "supabase:synthetic-accounts:preview": "SUPABASE_TEST_ENV_FILE=.env.supabase-preview-test.local node --env-file=.env.preview.local --conditions=react-server --import tsx scripts/supabase-synthetic-accounts.ts --preview",
     "supabase:workflow": "node --env-file-if-exists=.env.local --env-file-if-exists=.env.supabase-test.local --conditions=react-server --import tsx scripts/supabase-workflow.ts",
     "supabase:latency": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/supabase-latency.ts"
   },

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ConfigurationError, supabaseConfig } from "./container";
-import { previewDatabaseProblem, supabaseProjectRef } from "./supabase-project";
+import { previewDatabaseProblem, previewTargetProblem, supabaseProjectRef } from "./supabase-project";
 
 /**
  * D-070: once Preview has its own Supabase project, a Preview deployment must never use the Production one, and its
@@ -54,6 +54,32 @@ describe("previewDatabaseProblem", () => {
   it("the message names refs only, never a password or key", () => {
     const msg = previewDatabaseProblem({ ...settings(PROD), VERCEL_ENV: "preview", PRODUCTION_SUPABASE_REF: PROD } as never)!;
     expect(msg).not.toMatch(/not-a-real-password|sb_secret|sb_publishable/);
+  });
+});
+
+describe("previewTargetProblem: the gate of the Preview setup scripts (M9, A2)", () => {
+  const env = (ref: string, extra: Record<string, string> = {}) => ({ ...settings(ref), PRODUCTION_SUPABASE_REF: PROD, ...extra }) as never;
+  it("the new project, named explicitly, with every setting on it: allowed", () => {
+    expect(previewTargetProblem(env(PREV), PREV)).toBeNull();
+    expect(previewTargetProblem(env(PREV), ` ${PREV.toUpperCase()} `)).toBeNull();
+  });
+  it("refused without PRODUCTION_SUPABASE_REF, without --expect-ref, or with a malformed one", () => {
+    expect(previewTargetProblem({ ...settings(PREV) } as never, PREV)).toMatch(/PRODUCTION_SUPABASE_REF is not set/);
+    expect(previewTargetProblem(env(PREV), undefined)).toMatch(/--expect-ref/);
+    expect(previewTargetProblem(env(PREV), "short")).toMatch(/--expect-ref/);
+  });
+  it("refused when the named project, or any setting, is Production", () => {
+    expect(previewTargetProblem(env(PROD), PROD)).toMatch(/--expect-ref is the Production project/);
+    expect(previewTargetProblem(env(PROD), PREV)).toMatch(/DATABASE_URL points to the Production project/);
+    expect(previewTargetProblem(env(PREV, { SUPABASE_URL: `https://${PROD}.supabase.co` }), PREV)).toMatch(/SUPABASE_URL points to the Production project/);
+    expect(previewTargetProblem(env(PREV, { NEXT_PUBLIC_SUPABASE_URL: `https://${PROD}.supabase.co` }), PREV)).toMatch(/NEXT_PUBLIC_SUPABASE_URL points to the Production project/);
+  });
+  it("refused when a setting points elsewhere (e.g. a value left in the shell) or is missing", () => {
+    expect(previewTargetProblem(env("otherprojectref000003"), PREV)).toMatch(/points to project otherprojectref000003, not the one named by --expect-ref/);
+    expect(previewTargetProblem(env(PREV, { DATABASE_URL: "postgresql://kirana:pw@localhost:5432/kirana" }), PREV)).toMatch(/DATABASE_URL is missing or is not a Supabase project URL/);
+  });
+  it("messages name refs only, never a password or key", () => {
+    expect(previewTargetProblem(env(PROD), PREV)).not.toMatch(/not-a-real-password|sb_secret|sb_publishable/);
   });
 });
 

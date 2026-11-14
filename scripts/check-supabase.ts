@@ -7,11 +7,16 @@
  *   3. SUPABASE_SECRET_KEY works for Storage and the private `documents` bucket exists;
  *   4. the publishable key reaches Supabase Auth, and cannot read application data on its own (RLS/grants);
  *   5. at least one distributor account with a member exists (otherwise nobody can sign in usefully).
+ *
+ * With --preview (M9): `npm run check:supabase:preview -- --expect-ref <new project ref>` first passes
+ * `previewTargetProblem` — PRODUCTION_SUPABASE_REF set, the target named explicitly, every setting on that project, and
+ * not Production — and STOPS before connecting if any of that fails. It then also checks the migrations document jobs
+ * need (reading reservations D-085, jobs D-117, runner ticks D-118) and reports whether the LIVE_DRAFTS tables exist.
  */
 import { createClient } from "@supabase/supabase-js";
 import postgres from "postgres";
 import { DOCUMENTS_BUCKET, persistenceMode, supabaseConfig } from "../src/server/container";
-import { supabaseProjectRef } from "../src/server/supabase-project";
+import { previewTargetProblem, supabaseProjectRef } from "../src/server/supabase-project";
 
 const TABLES = ["organizations", "memberships", "batches", "batch_edits", "extractions", "approvals", "draft_orders", "draft_order_lines", "transcriptions", "proposals", "clarifications", "audit_events"];
 let failures = 0;
@@ -22,7 +27,24 @@ const bad = (m: string) => {
 };
 const reason = (e: unknown) => (e as { code?: string }).code ?? (e instanceof Error ? e.message.split("\n")[0].slice(0, 160) : "unknown error");
 
+const argValue = (name: string) => {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+};
+const PREVIEW = process.argv.includes("--preview");
+const JOB_TABLES = ["reading_reservations", "reading_provider_calls", "reading_blocks", "document_jobs", "document_job_steps", "job_runner_ticks"];
+const LIVE_DRAFT_TABLES = ["retailers", "retailer_aliases", "products", "product_aliases"];
+
 async function main() {
+  if (PREVIEW) {
+    const problem = previewTargetProblem(process.env, argValue("--expect-ref"));
+    if (problem) {
+      console.log(`  ✗ Refused before connecting to anything: ${problem}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`0. Preview target: project ${argValue("--expect-ref")!.trim().toLowerCase()} — named explicitly, every setting on it, not Production`);
+  }
   console.log("1. Settings");
   let config;
   try {
@@ -74,6 +96,21 @@ async function main() {
     const [{ n: trigger }] = await sql`select count(*)::int as n from pg_trigger where tgname = 'audit_events_append_only'`;
     if (trigger !== 1) bad("audit trail append-only trigger is missing");
     else ok("audit trail is append-only");
+    if (PREVIEW) {
+      // M9: document jobs need the reservation, job and tick tables, each with Row Level Security on.
+      const jobRows = await sql`select tablename, rowsecurity from pg_tables where schemaname = 'public' and tablename = any(${JOB_TABLES})`;
+      const have = new Map(jobRows.map((r) => [String(r.tablename), Boolean(r.rowsecurity)]));
+      const absent = JOB_TABLES.filter((t) => !have.has(t));
+      if (absent.length) bad(`document-job tables missing: ${absent.join(", ")} — run the reading-reservations, document-jobs and job-runner-ticks migrations, in that order`);
+      else ok(`document-job tables present (${JOB_TABLES.length})`);
+      const off = JOB_TABLES.filter((t) => have.has(t) && !have.get(t));
+      if (off.length) bad(`Row Level Security is OFF on: ${off.join(", ")}`);
+      const [{ n: drafts }] = await sql`select count(*)::int as n from pg_tables where schemaname = 'public' and tablename = any(${LIVE_DRAFT_TABLES})`;
+      console.log(`  · LIVE_DRAFTS tables: ${drafts === 0 ? "not created (as planned: LIVE_DRAFTS stays off)" : `${drafts} of ${LIVE_DRAFT_TABLES.length} present (not needed; LIVE_DRAFTS stays off)`}`);
+      const [{ real, synthetic }] = await sql`select count(*) filter (where name not like 'SYNTHETIC TEST%')::int as real, count(*) filter (where name like 'SYNTHETIC TEST%')::int as synthetic from organizations`;
+      if (real > 0) bad(`${real} non-synthetic organisation(s) in this project: not an empty Preview project`);
+      else ok(`organisations: ${synthetic} synthetic, 0 other`);
+    }
     if (!missing.includes("memberships")) {
       const [{ orgs, members }] = await sql`select (select count(*)::int from organizations) as orgs, (select count(*)::int from memberships) as members`;
       if (members === 0) bad(`${orgs} distributor account(s), 0 members — add a user and a memberships row (see the setup checklist).`);

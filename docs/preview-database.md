@@ -1,6 +1,6 @@
 # Separate Preview database (D-070)
 
-**Status:** prepared, not carried out. Nothing below has been run. No data is moved, copied or deleted by any step.
+**Status:** prepared, not carried out (M9 additions at the end). Nothing below has been run. No data is moved, copied or deleted by any step.
 
 ## Why
 
@@ -80,3 +80,42 @@ server variables back to Production's values (or re-add Preview to the original 
 - Data already created by Preview in the Production project (test uploads, demo edits) stays where it is. Moving or
   deleting it is a separate decision.
 - Supabase branching (a paid feature) would be an alternative to step 1–2; not needed for this plan.
+
+## M9: document jobs and the immediate fallback in Preview (D-137, D-138)
+
+The steps above, extended for M9. **Nothing here has been run.** Each write step needs the go-ahead.
+
+**Schema of the NEW project** (SQL editor of the new project, after checking its name; each file in one
+transaction; run its `supabase/checks/before-<timestamp>.sql` first where one exists — every row must show `ok`):
+
+1. `20261022120000_initial_schema.sql`
+2. `20261023090000_agent_tasks_value_check.sql`
+3. `20261105120000_reading_reservations.sql`
+4. `20261113120000_document_jobs.sql`
+5. `20261114090000_job_runner_ticks.sql`
+
+Not `20261114120000_live_drafts.sql` (`LIVE_DRAFTS` stays off). Then run part 1 of
+`supabase/checks/preview-m9-verify.sql` in the same editor: every row `ok`.
+
+**Local checks, with the new project named explicitly** (`<ref>` = the new project's ref):
+
+- `npm run check:supabase:preview -- --expect-ref <ref>` — read-only. It refuses *before connecting* unless
+  `PRODUCTION_SUPABASE_REF` is set, `<ref>` is not Production, and `DATABASE_URL`, `SUPABASE_URL` and
+  `NEXT_PUBLIC_SUPABASE_URL` all point to `<ref>` (a value left in your shell overrides `.env.preview.local`, so it
+  is caught here). It then also checks the reservation, job and tick tables and their RLS, reports whether the
+  LIVE_DRAFTS tables exist, and fails on any non-synthetic organisation.
+- `npm run supabase:synthetic-accounts:preview -- --allow-write --expect-ref <ref>` — **writes** two SYNTHETIC TEST
+  organisations and users to `<ref>` only. Same gate before connecting; refuses if any non-synthetic organisation
+  exists; refuses to write the Production sign-in file; sign-ins go to `.env.supabase-preview-test.local`
+  (git-ignored, mode 600, passwords never printed). Re-running it re-uses the same accounts.
+- Then part 2 of `preview-m9-verify.sql` (two synthetic organisations, one owner each), and the check again.
+
+**After the tests:** part 3 of `preview-m9-verify.sql` — one row per document: 1 job, 1 save, at most 1 fallback
+read, 0 delayed steps, 1 extraction, 1 `document_understood`, 0 draft orders (unless a person approved), 0 rows in
+another organisation.
+
+**Cleanup.** No script deletes anything: the audit trail is append-only by design, and deleting rows one by one is
+where mistakes happen. Cleanup is at the project level, in this order: remove the Preview branch variables in
+Vercel (Preview stops using the project at its next deployment); redeploy Preview; then delete the Preview Supabase
+project in its dashboard (Settings → General → Delete project), after checking its name. Locally, delete
+`.env.preview.local` and `.env.supabase-preview-test.local`. Production is not involved in any step.

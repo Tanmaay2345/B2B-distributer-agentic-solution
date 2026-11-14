@@ -45,3 +45,30 @@ export function previewDatabaseProblem(env: NodeJS.ProcessEnv): string | null {
   }
   return null;
 }
+
+/**
+ * M9 (A2): the gate the Preview setup scripts pass before they connect to anything. Null when safe; otherwise why not.
+ * Stricter than `previewDatabaseProblem`, because these scripts write test accounts and run outside Vercel:
+ *   - PRODUCTION_SUPABASE_REF must be set (without it, "not Production" cannot be checked);
+ *   - the person must name the target project (`expectedRef`, from the new project's dashboard), so a stray
+ *     DATABASE_URL left in the shell — which `node --env-file` does not override — cannot silently become the target;
+ *   - DATABASE_URL, SUPABASE_URL and NEXT_PUBLIC_SUPABASE_URL must all be that one project, and it must not be Production.
+ */
+export function previewTargetProblem(env: NodeJS.ProcessEnv, expectedRef: string | undefined): string | null {
+  const production = env.PRODUCTION_SUPABASE_REF?.trim().toLowerCase();
+  if (!production) return "PRODUCTION_SUPABASE_REF is not set, so this cannot prove the target is not Production. Add the Production project ref to .env.preview.local.";
+  const expected = expectedRef?.trim().toLowerCase();
+  if (!expected || !/^[a-z0-9]{15,30}$/.test(expected)) return "Name the NEW Preview project explicitly: add --expect-ref <project ref> (Project Settings → General → Project ID).";
+  if (expected === production) return `--expect-ref is the Production project (${production}). The Preview setup only runs against a different project.`;
+  const refs = {
+    DATABASE_URL: supabaseProjectRef(env.DATABASE_URL),
+    SUPABASE_URL: supabaseProjectRef(env.SUPABASE_URL),
+    NEXT_PUBLIC_SUPABASE_URL: supabaseProjectRef(env.NEXT_PUBLIC_SUPABASE_URL),
+  };
+  for (const [key, ref] of Object.entries(refs)) {
+    if (!ref) return `${key} is missing or is not a Supabase project URL.`;
+    if (ref === production) return `${key} points to the Production project (${production}). Refused.`;
+    if (ref !== expected) return `${key} points to project ${ref}, not the one named by --expect-ref (${expected}). Check for a value left in your shell, which overrides .env.preview.local.`;
+  }
+  return null;
+}

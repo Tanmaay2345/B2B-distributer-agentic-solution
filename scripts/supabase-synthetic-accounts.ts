@@ -9,12 +9,17 @@
  * Each account = one Supabase Auth user (admin API, email confirmed, no email sent) + one organisation +
  * one membership. The generated passwords are written only to .env.supabase-test.local (git-ignored,
  * mode 600) and are never printed.
+ *
+ * With --preview (M9): `npm run supabase:synthetic-accounts:preview -- --allow-write --expect-ref <new project ref>`
+ * first passes `previewTargetProblem` (PRODUCTION_SUPABASE_REF set, the target named explicitly, every setting on that
+ * project, not Production) and refuses to write the Production sign-in file; only then does it connect.
  */
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createClient } from "@supabase/supabase-js";
 import postgres from "postgres";
 import { supabaseConfig } from "../src/server/container";
+import { previewTargetProblem } from "../src/server/supabase-project";
 
 export const SYNTHETIC_PREFIX = "SYNTHETIC TEST";
 const ACCOUNTS = [
@@ -38,6 +43,18 @@ async function main(): Promise<number> {
   if (!process.argv.includes("--allow-write")) {
     console.error("Writes synthetic users/organisations to the Supabase project. Re-run with --allow-write.");
     return 2;
+  }
+  if (process.argv.includes("--preview")) {
+    const i = process.argv.indexOf("--expect-ref");
+    const problem = previewTargetProblem(process.env, i >= 0 ? process.argv[i + 1] : undefined);
+    if (problem) {
+      console.error(`Refused before connecting to anything: ${problem}`);
+      return 4;
+    }
+    if (ENV_FILE === ".env.supabase-test.local") {
+      console.error("Refused: --preview must write its own sign-in file (SUPABASE_TEST_ENV_FILE), never the Production one.");
+      return 4;
+    }
   }
   const config = supabaseConfig();
   const sql = postgres(config.databaseUrl, { max: 1, prepare: false, connect_timeout: 10, onnotice: () => {} });
