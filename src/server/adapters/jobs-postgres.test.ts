@@ -332,6 +332,55 @@ describe.skipIf(!hasPostgres)("document jobs on PostgreSQL (D-117)", () => {
     expect(understood).toBe(1);
   });
 
+  it("D-132: the save transaction fails part-way (at its audit event): nothing of it is kept; the retry saves once", async () => {
+    clock = new Date("2026-11-09T09:00:00.000Z"); // its own day (shared database)
+    // Test-only: make inserting this reading's 'document_understood' audit event fail, inside the save's transaction.
+    await db.sql.unsafe(`create table if not exists test_fail_save (batch_id uuid primary key)`);
+    await db.sql.unsafe(`create or replace function test_fail_save_fn() returns trigger language plpgsql as $$ begin
+      if new.action = 'document_understood' and exists (select 1 from test_fail_save where batch_id = new.batch_id) then raise exception 'simulated failure inside the save'; end if;
+      return new; end $$`);
+    await db.sql.unsafe(`drop trigger if exists test_fail_save_trg on audit_events`);
+    await db.sql.unsafe(`create trigger test_fail_save_trg before insert on audit_events for each row execute function test_fail_save_fn()`);
+    try {
+      let reads = 0;
+      const make = (repo: PostgresRepository) => {
+        const extractor: Extractor = { provider: "test-reader", model: "t-1", demo: false, extract: async () => (reads++, SLIP) };
+        const readingLimits = { ...DEFAULT_READING_LIMITS, global: { perDay: 500, perMinute: 100, concurrent: 50 }, organisation: { perDay: 500, perMinute: 100, concurrent: 50 }, user: { perDay: 500, perMinute: 100 }, provider: { perDay: 5000, perMinute: 5000, tokensPerDay: 1_000_000_000 } };
+        return new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor, now: () => clock, sleep: async () => {}, documentJobs: true, readingLimits, jobScope: "d132-tx" });
+      };
+      const s = make(pool()).forActor(a);
+      const doc = await s.upload({ bytes: PNG(++n), originalName: `tx-${n}.png` });
+      await db.sql`insert into test_fail_save (batch_id) values (${doc.id}::uuid)`;
+      const before = (await s.view(doc.id)).batch;
+      await (await s.startReading(doc.id, { allowPaid: true })).finish();
+      // Nothing of the failed save is kept: the document still being read, no extraction record, no audit event of it.
+      const mid = await s.view(doc.id);
+      expect(mid.batch.status).toBe("extracting");
+      expect(mid.batch.review).toBeFalsy();
+      expect(mid.batch.revision).toBeGreaterThanOrEqual(before.revision);
+      const [{ n: extractions }] = await db.sql`select count(*)::int as n from extractions where batch_id = ${doc.id}::uuid`;
+      expect(extractions).toBe(0);
+      const [{ n: understoodMid }] = await db.sql`select count(*)::int as n from audit_events where batch_id = ${doc.id}::uuid and action = 'document_understood'`;
+      expect(understoodMid).toBe(0);
+      const [save] = (await s.jobs(doc.id))[0].steps.filter((x) => x.step === "save_reading");
+      expect(save).toMatchObject({ status: "pending", errorCategory: "step_error" });
+      // The trouble passes; the retry saves the stored reading once (it is not read again).
+      await db.sql`delete from test_fail_save where batch_id = ${doc.id}::uuid`;
+      clock = new Date(clock.getTime() + 60_000);
+      await make(pool()).dispatchJobs("scheduler");
+      expect((await s.view(doc.id)).batch.status).toBe("in_review");
+      expect(reads).toBe(1);
+      const [{ n: after }] = await db.sql`select count(*)::int as n from extractions where batch_id = ${doc.id}::uuid`;
+      expect(after).toBe(1);
+      const [{ n: understood }] = await db.sql`select count(*)::int as n from audit_events where batch_id = ${doc.id}::uuid and action = 'document_understood'`;
+      expect(understood).toBe(1);
+    } finally {
+      await db.sql.unsafe(`drop trigger if exists test_fail_save_trg on audit_events`);
+      await db.sql.unsafe(`drop function if exists test_fail_save_fn()`);
+      await db.sql.unsafe(`drop table if exists test_fail_save`);
+    }
+  });
+
   it("end to end: a request stops while saving; another server resumes it; one read, one save, the review as before", async () => {
     let reads = 0;
     const read = async () => (reads++, SLIP);

@@ -53,7 +53,13 @@ export class StepTimeoutError extends Error {
   }
 }
 
-export const DEFAULT_JOB_TIMINGS: JobRunnerTimings = { leaseMs: 3 * 60 * 1000, heartbeatMs: 30 * 1000, maxStepsPerRun: 40, parallelSteps: 4 };
+/**
+ * D-132: one run can finish the largest job graph there is — reads (the first, a delayed retry, the fallback), two
+ * checks per section for up to MAX_SECTION_AGENTS (20) sections plus the lines without a retailer, consolidation and
+ * the save: 3 + 2 × 20 + 1 + 2 = 46 (before: 40, so a 20-section slip stopped short of its save in the run that read it).
+ */
+export const MAX_STEPS_PER_RUN = 64;
+export const DEFAULT_JOB_TIMINGS: JobRunnerTimings = { leaseMs: 3 * 60 * 1000, heartbeatMs: 30 * 1000, maxStepsPerRun: MAX_STEPS_PER_RUN, parallelSteps: 4 };
 
 export class JobRunner {
   private timings: JobRunnerTimings;
