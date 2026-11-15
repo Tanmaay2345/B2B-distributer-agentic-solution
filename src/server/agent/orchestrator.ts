@@ -19,7 +19,7 @@ import { nextQuestion } from "@/domain/integration";
 import type { ProgressEvent } from "@/domain/progress-events";
 import type { Actor, AuditEvent, Batch, Issue, IssueCode } from "@/domain/types";
 import type { BatchRepository } from "../ports";
-import { ServiceError, type ActionOutcome, type BatchService, type BatchView, type ProposalDecision } from "../service";
+import { PROGRESS_WINDOW_MS, ServiceError, type ActionOutcome, type BatchService, type BatchView, type ProposalDecision } from "../service";
 import { readNumber } from "../voice/offline";
 import type { CommandInterpreter } from "../voice/ports";
 import { callTool, ToolRejectedError, type ActorApi } from "./tools";
@@ -420,13 +420,21 @@ export class AgentService {
     if (TERMINAL_STATES.has(task.state)) return view;
     // D-143: the backend's own progress events for the documents still being worked on (read-only).
     const api = this.deps.batches.forActor(actor);
-    const active = task.documents.filter((d) => d.status === "reading" || d.status === "pending").slice(0, 20);
-    const progress = await Promise.all(
-      active.map(async (d) => {
-        const v = await api.view(d.batchId).catch(() => null);
-        return { batchId: d.batchId, name: d.name, jobId: d.jobId ?? null, events: v?.progress ?? [] };
-      }),
-    );
+    // Production voice test 2026-11-15: a reading that finished within seconds (the document now "ready") vanished
+    // from the view before the panel's next look, so nothing it found was ever said. A document read moments ago keeps
+    // its events while they are recent (PROGRESS_WINDOW_MS); the listener says each event once.
+    const recent = (events: ProgressEvent[]) => events.some((e) => this.now().getTime() - Date.parse(e.at) <= PROGRESS_WINDOW_MS);
+    const active = task.documents.filter((d) => d.status === "reading" || d.status === "pending" || (d.status === "ready" && d.jobId)).slice(0, 20);
+    const progress = (
+      await Promise.all(
+        active.map(async (d) => {
+          const v = await api.view(d.batchId).catch(() => null);
+          return { batchId: d.batchId, name: d.name, jobId: d.jobId ?? null, events: v?.progress ?? [], ready: d.status === "ready" };
+        }),
+      )
+    )
+      .filter((p) => !p.ready || recent(p.events))
+      .map(({ ready: _ready, ...p }) => p);
     return { ...view, progress };
   }
 

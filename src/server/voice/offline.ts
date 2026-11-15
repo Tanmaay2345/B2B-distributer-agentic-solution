@@ -311,6 +311,16 @@ export class RuleBasedInterpreter implements CommandInterpreter {
     ) {
       return { kind: "task", task: "process_documents", day: "today" };
     }
+    // The same task in Hinglish / Hindi word order, verb last (Production voice test 2026-11-15: "Aaj ke documents
+    // process karo" was answered "unsupported" and never reached the orchestrator). Today only: any other day word
+    // ("kal" is yesterday or tomorrow) is not this task. Money words never start it.
+    if (
+      /(?:\b(?:slips?|documents?|docs?|uploads?|parchi(?:yan|yaan|yon)?|draft orders?)\b|डॉक्यूमेंट|दस्तावेज़?|पर्ची)/iu.test(t) &&
+      /(?:\b(?:process|handle|prepare|taiyar|tayyar)\b\s*(?:kar(?:o|do|dijiye|iye|ein|na|ke)?|kijiye|karna|kar\s+do|kar\s+dijiye)?\b|प्रोसेस\s*कर|तैयार\s*कर)/iu.test(t) &&
+      !/\b(?:yesterday|tomorrow|last|next|week|month|kal|parso|pichhle|pichle|agle|invoice|payment|bill|paisa)\b|कल|परसों|पिछले|अगले/iu.test(t)
+    ) {
+      return { kind: "task", task: "process_documents", day: "today" };
+    }
     // Conversational read-only questions in English, Hindi, Punjabi or mixed (D-067), romanised or in their own script:
     // "Kitna maal kis retailer ne order kiya hai?" → quantities per retailer; "Is document ka saara data table mein
     // dikha do" → every retailer's lines. Asked before the change rules; they never change data.

@@ -30,7 +30,7 @@ export type NarrationLine =
   | { kind: "combining"; ids: string[] }
   | { kind: "combined_saving"; ids: string[]; adopted: number; notes: number; lookAlikes: number }
   | { kind: "step_again"; ids: string[] }
-  | { kind: "saved"; ids: string[]; retailers: number; lines: number; needsAttention: number; drafts: number | null; fallback: boolean; lookAlikes: number }
+  | { kind: "saved"; ids: string[]; retailers: number; lines: number; needsAttention: number; drafts: number | null; fallback: boolean; lookAlikes: number; found?: ReadFound }
   | { kind: "failed"; ids: string[]; reason: FailureReason; canRetry: boolean }
   | { kind: "cancelled"; ids: string[] };
 
@@ -49,7 +49,9 @@ export function planNarration(events: readonly ProgressEvent[], said: ReadonlySe
   if (end) {
     const lines: NarrationLine[] = [];
     if (end.kind === "saved") {
-      lines.push({ kind: "saved", ids: all, retailers: end.retailers, lines: end.lines, needsAttention: end.needsAttention, drafts: end.draftsSaved, fallback: end.reader === "fallback", lookAlikes });
+      // What was found is said with the ending when it was not said on its own yet (a reading done within seconds).
+      const unsaidRead = of("document_read").find((e) => e.found?.retailers.length);
+      lines.push({ kind: "saved", ids: all, retailers: end.retailers, lines: end.lines, needsAttention: end.needsAttention, drafts: end.draftsSaved, fallback: end.reader === "fallback", lookAlikes, ...(unsaidRead?.found ? { found: unsaidRead.found } : {}) });
     } else if (end.kind === "failed") lines.push({ kind: "failed", ids: all, reason: end.reason, canRetry: end.canRetry });
     else lines.push({ kind: "cancelled", ids: all });
     return lines;
@@ -166,6 +168,18 @@ const REASON: Record<NarrationLang, Record<FailureReason, string>> = {
   en: { busy: "is very busy right now", quota: "has used up today's limit", not_readable: "couldn't read this file properly", not_a_sales_document: "doesn't see this as a sales slip", limits: "has reached today's reading limit", interrupted: "was interrupted", other: "stopped for a reason I couldn't confirm" },
 };
 
+/** The saved line without what was found (shared by the ending with and without names). */
+function savedText(line: Extract<NarrationLine, { kind: "saved" }>, lang: NarrationLang): string {
+  const h = lang === "hi";
+  const en = lang === "en";
+  const drafts = line.drafts ?? line.retailers;
+  const attention = line.needsAttention;
+  const by = line.fallback ? (en ? " I read this one another way, so please check every value." : h ? " इसे दूसरे तरीके से पढ़ा है, इसलिए हर वैल्यू जाँच लीजिए।" : " Ise doosre tareeke se padha hai, isliye har value check kar lijiye.") : "";
+  if (en) return `${line.drafts !== null ? `Your ${plural(drafts, "draft order is", "draft orders are")} saved` : `Saved: ${plural(line.retailers, "shop", "shops")} and ${plural(line.lines, "line", "lines")}`}. ${attention ? `${plural(attention, "detail needs", "details need")} your attention.` : "Everything needed was found."} You can review before approving.${by}`;
+  if (h) return `${line.drafts !== null ? `आपके ${drafts} ड्राफ़्ट ऑर्डर सेव हो गए हैं` : `सेव हो गया: ${line.retailers} दुकानें और ${line.lines} लाइनें`}। ${attention ? `${attention === 1 ? "1 बात" : `${attention} बातों`} पर आपका ध्यान चाहिए।` : "ज़रूरी सब कुछ मिल गया।"} मंज़ूरी से पहले आप इन्हें देख सकते हैं।${by}`;
+  return `${line.drafts !== null ? `Aapke ${drafts} draft orders save ho gaye hain` : `Save ho gaya: ${line.retailers} dukaan aur ${line.lines} lines`}. ${attention ? `${attention === 1 ? "1 cheez" : `${attention} cheezon`} par aapka dhyaan chahiye.` : "Zaroori sab kuch mil gaya."} Approve karne se pehle aap inhe review kar sakte hain.${by}`;
+}
+
 export function narrationText(line: NarrationLine, lang: NarrationLang): string {
   const key = line.ids.join("|");
   const h = lang === "hi";
@@ -223,12 +237,8 @@ export function narrationText(line: NarrationLine, lang: NarrationLang): string 
     case "step_again":
       return en ? "One step was interrupted, so I'm doing it again. Nothing is lost." : h ? "एक कदम बीच में रुक गया था, उसे फिर कर रहे हैं। कुछ खोया नहीं है।" : "Ek step beech mein ruk gaya tha, use phir kar rahe hain. Kuch khoya nahi hai.";
     case "saved": {
-      const drafts = line.drafts ?? line.retailers;
-      const attention = line.needsAttention;
-      const by = line.fallback ? (en ? " I read this one another way, so please check every value." : h ? " इसे दूसरे तरीके से पढ़ा है, इसलिए हर वैल्यू जाँच लीजिए।" : " Ise doosre tareeke se padha hai, isliye har value check kar lijiye.") : "";
-      if (en) return `${line.drafts !== null ? `Your ${plural(drafts, "draft order is", "draft orders are")} saved` : `Saved: ${plural(line.retailers, "shop", "shops")} and ${plural(line.lines, "line", "lines")}`}. ${attention ? `${plural(attention, "detail needs", "details need")} your attention.` : "Everything needed was found."} You can review before approving.${by}`;
-      if (h) return `${line.drafts !== null ? `आपके ${drafts} ड्राफ़्ट ऑर्डर सेव हो गए हैं` : `सेव हो गया: ${line.retailers} दुकानें और ${line.lines} लाइनें`}। ${attention ? `${attention === 1 ? "1 बात" : `${attention} बातों`} पर आपका ध्यान चाहिए।` : "ज़रूरी सब कुछ मिल गया।"} मंज़ूरी से पहले आप इन्हें देख सकते हैं।${by}`;
-      return `${line.drafts !== null ? `Aapke ${drafts} draft orders save ho gaye hain` : `Save ho gaya: ${line.retailers} dukaan aur ${line.lines} lines`}. ${attention ? `${attention === 1 ? "1 cheez" : `${attention} cheezon`} par aapka dhyaan chahiye.` : "Zaroori sab kuch mil gaya."} Approve karne se pehle aap inhe review kar sakte hain.${by}`;
+      const said = line.found ? foundText({ sections: line.retailers, lines: line.lines, found: line.found }, lang) : "";
+      return said + savedText(line, lang);
     }
     case "failed":
       return en

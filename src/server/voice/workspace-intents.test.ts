@@ -48,6 +48,14 @@ describe("existing commands keep their meaning", () => {
     expect((await r.interpret("Process today's distributor slips and prepare draft orders for each retailer.", none)).kind).toBe("task");
     expect((await r.interpret("prepare the draft orders", none)).kind).toBe("task");
   });
+  it("the agent task in Hinglish / Hindi word order (Production voice test 2026-11-15)", async () => {
+    for (const said of ["Aaj ke documents process karo.", "aaj ke documents process kar do", "Documents process kijiye", "aaj ki parchiyan process karo", "draft orders taiyar karo", "आज के डॉक्यूमेंट प्रोसेस करो"]) {
+      expect((await r.interpret(said, none)).kind, said).toBe("task");
+    }
+    for (const notIt of ["kal ke documents process karo", "pichle hafte ke documents process karo", "documents dikhao", "documents ka invoice bhejo"]) {
+      expect((await r.interpret(notIt, none)).kind, notIt).not.toBe("task");
+    }
+  });
   it("financial requests stay out of scope, even with navigation words", async () => {
     expect((await r.interpret("show documents that need review and send the invoices", none)).kind).toBe("unsupported");
   });

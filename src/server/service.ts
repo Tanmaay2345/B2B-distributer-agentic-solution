@@ -2897,19 +2897,25 @@ export class BatchService {
    * Reads one of the assistant's replies aloud with the configured speech service (D-076). Only short reply text is
    * accepted; nothing is stored. Rate-limited per user like voice input. FEATURE_DISABLED → the page uses the browser.
    */
-  private async speak(actor: Actor, text: string, language?: ReplyLanguage): Promise<{ audio: Uint8Array; mimeType: string; spokenAs?: { language: string; voice: string }; fallback?: boolean }> {
+  private async speak(actor: Actor, text: string, language?: ReplyLanguage): Promise<{ audio: Uint8Array; mimeType: string; spokenAs?: { language: string; voice: string }; fallback?: boolean; timings?: { quotaMs: number; providerMs: number; settleMs: number } }> {
     const tts = this.deps.speechOutput;
     if (!tts) throw new ServiceError("FEATURE_DISABLED", "Spoken replies use the browser's voice on this installation.");
     const clean = text.replace(/\s+/g, " ").trim();
     if (!clean) throw new ServiceError("VALIDATION_FAILED", "Nothing to read aloud.");
     if (clean.length > MAX_SPEECH_TEXT) throw new ServiceError("VALIDATION_FAILED", `Replies read aloud are limited to ${MAX_SPEECH_TEXT} characters.`);
     if (!this.limiter.take(`tts:${actor.orgId}:${actor.userId}`)) throw new ServiceError("RATE_LIMITED", "Too many spoken replies. Wait a minute and try again.");
+    // Where the time goes (Production voice test 2026-11-15: some replies took 11.5 s): the quota reservation, the
+    // provider, and settling the reservation, each measured; sent back as a Server-Timing header (numbers only).
+    const clock = () => performance.now();
+    const t0 = clock();
     const gate = await this.beginVoice(actor, "speak", tts);
     try {
       if (!tts.gatesRequests) await gate.beforeRequest();
+      const t1 = clock();
       const spoken = await tts.synthesize({ text: clean, ...(language ? { language } : {}), beforeRequest: gate.beforeRequest });
+      const t2 = clock();
       await gate.settle(true);
-      return spoken;
+      return { ...spoken, timings: { quotaMs: Math.round(t1 - t0), providerMs: Math.round(t2 - t1), settleMs: Math.round(clock() - t2) } };
     } catch (error) {
       await gate.settle(false);
       if (error instanceof ServiceError) throw error;

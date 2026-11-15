@@ -91,6 +91,12 @@ describe("the agent reads through the job system (D-143)", () => {
     }
     // Approval is still the person's: nothing was approved and no draft order exists.
     expect(t.documents.every((d) => d.status === "ready" && d.orderIds.length === 0)).toBe(true);
+    // Production voice test 2026-11-15: readings done within seconds stay in the view while recent, so the voice can
+    // still say what was found (each listener says an event once).
+    const view = await a.get(t.id);
+    expect(view.progress?.map((p) => p.name).sort()).toEqual(["one.png", "two.png"]);
+    for (const p of view.progress ?? []) expect(p.events.map((e) => e.kind)).toEqual(expect.arrayContaining(["document_read", "saved"]));
+    expect(view.progress?.flatMap((p) => p.events).find((e) => e.kind === "document_read" && e.found?.retailers.includes("Raju General Store"))).toBeTruthy();
   });
 
   it("a reading that outlasts the request is followed, not interrupted; the backend's progress comes with it; the scheduler finishes it", async () => {

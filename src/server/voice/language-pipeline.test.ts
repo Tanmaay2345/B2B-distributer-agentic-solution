@@ -83,6 +83,8 @@ describe("the full pipeline answers in the language of the command", () => {
     // Spoken by Gnani in that language, with the text exactly as shown.
     const spoken = await a.speak(o.reply!.text, o.reply!.language);
     expect(spoken.fallback).toBe(false);
+    // Where the time went, measured per part (numbers only), for the Server-Timing header.
+    expect(spoken.timings).toEqual({ quotaMs: expect.any(Number), providerMs: expect.any(Number), settleMs: expect.any(Number) });
     expect((fetchFn.mock.calls.at(-1) as unknown as [string])[0]).toBe(GNANI_TTS_URL);
     expect(sent(fetchFn)).toMatchObject({ text, language: GNANI_REPLY_VOICE[language].language, voice: GNANI_REPLY_VOICE[language].voice });
   });

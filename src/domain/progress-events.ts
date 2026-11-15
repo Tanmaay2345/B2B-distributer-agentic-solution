@@ -44,7 +44,7 @@ export type ProgressEventKind = ProgressEvent["kind"];
 /**
  * What the reading found, by name, so the voice agent can say it as soon as the read is done (Release Step 4,
  * 2026-11-15: "I found Sharma General Store … Parle-G, Tata Salt and Maggi"): the first retailer names and product
- * names as read, before any check. The organisation's own document, shown only to its own users; never a guess.
+ * names as read (with the quantity and unit when both were read), before any check. The organisation's own document, shown only to its own users; never a guess.
  */
 export interface ReadFound {
   retailers: string[];
@@ -55,7 +55,15 @@ const FOUND_PRODUCTS = 5;
 
 function foundIn(groups: { retailer_name?: { value?: string | null }; rows?: unknown[] }[]): ReadFound {
   const named = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 60) : null);
-  const productOf = (r: unknown) => named((r as { product_name?: { value?: unknown } } | null)?.product_name?.value);
+  // "Parle-G Biscuits 10 packet": the name with the quantity and unit as read, when both are there (never a guess).
+  const productOf = (r: unknown) => {
+    const row = r as { product_name?: { value?: unknown }; quantity?: { status?: string; value?: unknown }; unit?: { status?: string; value?: unknown } } | null;
+    const name = named(row?.product_name?.value);
+    if (!name) return null;
+    const qty = row?.quantity?.status === "present" && (typeof row.quantity.value === "string" || typeof row.quantity.value === "number") ? String(row.quantity.value).trim() : "";
+    const unit = row?.unit?.status === "present" && typeof row.unit.value === "string" ? row.unit.value.trim() : "";
+    return qty ? `${name} ${qty}${unit ? ` ${unit}` : ""}`.slice(0, 80) : name;
+  };
   return {
     retailers: groups.map((g) => named(g.retailer_name?.value)).filter((n): n is string => n !== null).slice(0, FOUND_RETAILERS),
     products: groups.flatMap((g) => (g.rows ?? []).map(productOf)).filter((n): n is string => n !== null).slice(0, FOUND_PRODUCTS),

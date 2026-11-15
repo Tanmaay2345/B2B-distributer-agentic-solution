@@ -43,6 +43,16 @@ describe("what was found, by name (Release Step 4, 2026-11-15)", () => {
     expect(text).toMatch(/^I found A Store, B Store and C Store and 1 more, with 9 products: P1, P2, P3, P4 and P5 and 4 more\. Now I'm matching/);
   });
 
+  it("a reading done within seconds (first seen with its save): the ending says what was found, then that it is saved", () => {
+    const fast = [received, ev("fallback_started", { reason: "busy" }), ev("document_read", { reader: "fallback", sections: 1, lines: 3, found: { retailers: ["Sharma General Store"], products: ["Parle-G Biscuits 10 packet", "Tata Salt 5 packet", "Maggi Noodles 12 packet"] } }), ev("saved", { retailers: 1, lines: 3, needsAttention: 0, draftsSaved: null, reader: "fallback" })];
+    const [line] = planNarration(fast, new Set());
+    expect(line.kind).toBe("saved");
+    expect(narrationText(line, "en")).toBe("I found Sharma General Store, with 3 products: Parle-G Biscuits 10 packet, Tata Salt 5 packet and Maggi Noodles 12 packet. Saved: 1 shop and 3 lines. Everything needed was found. You can review before approving. I read this one another way, so please check every value.");
+    // Said once: the read was already said on its own → the ending does not repeat the names.
+    const said = new Set(planNarration(fast.slice(0, 3), new Set()).flatMap((l) => l.ids));
+    expect(narrationText(planNarration(fast, said)[0], "en")).toMatch(/^Saved: 1 shop/);
+  });
+
   it("without names (an older event) the counts are said as before", () => {
     const [line] = planNarration([ev("document_read", { reader: "fallback", sections: 2, lines: 3 })], new Set());
     expect(narrationText(line, "en")).toBe("I've read 2 shop sections with 3 lines.");

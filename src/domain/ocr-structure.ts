@@ -72,6 +72,11 @@ const SCHEME = new RegExp(String.raw`^\(?\s*(?:${NUMBER}\s*(?:\+\s*${NUMBER}\s*)
 const DELIVERY = /^(?:deliver(?:y|ed)?\b|by\b|before\b|kal\b|aaj\b|tomorrow\b|today\b|urgent\b|delivery\s*:)/iu;
 const PHONE = /(?:\+?91[\s-]*)?(?:\d[\s-]*){10,}/u;
 /** A document's own title or date line, never a store: "Order list", "Invoice", "Date: 12/11". */
+/**
+ * A form's label in front of the store's name ("Retailer: Sharma General Store", "Shop name - …", "Dukaan: …"):
+ * dropped from the name (the text as read stays in `raw`). Found in the Production fallback test, 2026-11-15.
+ */
+const NAME_LABEL = /^(?:retailer|shop|store|party|customer|outlet|dukaan|dukan|shop\s*name|store\s*name|retailer\s*name|party\s*name|customer\s*name)\s*(?:name)?\s*[:\-–]\s*/iu;
 const TITLE = /^(?:order(?:s|\s+list|\s+form)?|list|invoice|bill|estimate|challan|date|dated|page\s*\d*)\b/iu;
 
 export function structureOcr(pages: readonly OcrPage[], opts: StructureOptions = { minConfidence: DEFAULT_OCR_MIN_CONFIDENCE }): StructureOutcome {
@@ -139,7 +144,8 @@ export function structureOcr(pages: readonly OcrPage[], opts: StructureOptions =
       }
     }
     const g = groups.length;
-    groups.push({ retailer_name: field(line.words, line.page, `/retailer_groups/${g}/retailer_name`), delivery_date_or_instructions: missing, rows: [] });
+    const labelled = text.replace(NAME_LABEL, "").trim();
+    groups.push({ retailer_name: field(line.words, line.page, `/retailer_groups/${g}/retailer_name`, labelled && labelled !== text ? labelled : null), delivery_date_or_instructions: missing, rows: [] });
   }
 
   if (productLines === 0) return { ok: false, reason: "no_product_lines" };
@@ -274,7 +280,24 @@ function looksLikeHeading(text: string): boolean {
   return LIST_MARKER.test(text) || /\b(?:store|stores|kirana|general|mart|traders|provision|provisions|enterprises|agency|agencies|bhandar|dukan|shop|supermarket|emporium)\b/iu.test(text) || /:\s*$/.test(text);
 }
 
-const join = (words: OcrWord[]) => words.map((w) => w.text).join(" ").replace(/\s+/g, " ").trim();
+/**
+ * Words back into text. Cloud Vision splits "Parle-G" into "Parle", "-", "G" with touching boxes; a hyphen, slash or
+ * apostrophe that touches both neighbours is joined without spaces (Production fallback test 2026-11-15 read
+ * "Parle - G Biscuits"). A dash printed with real gaps around it ("Shop - name") keeps its spaces.
+ */
+const JOINER = /^[-‐‑–/'’]$/u;
+const touching = (a: OcrWord, b: OcrWord) => b.box[0] - a.box[2] <= 0.2 * Math.max(a.box[3] - a.box[1], b.box[3] - b.box[1]);
+const join = (words: OcrWord[]) =>
+  words
+    .reduce((text, w, i) => {
+      if (i === 0) return w.text;
+      const prev = words[i - 1];
+      const next = words[i + 1];
+      const glueToPrev = (JOINER.test(w.text) && touching(prev, w) && next !== undefined && touching(w, next)) || (JOINER.test(prev.text) && i >= 2 && touching(words[i - 2], prev) && touching(prev, w));
+      return glueToPrev ? text + w.text : `${text} ${w.text}`;
+    }, "")
+    .replace(/\s+/g, " ")
+    .trim();
 const stripMarker = (s: string) => s.replace(LIST_MARKER, "").trim();
 const isNumber = (s: string) => new RegExp(`^${NUMBER}$`, "u").test(s.trim());
 const mid = (w: OcrWord) => (w.box[1] + w.box[3]) / 2;

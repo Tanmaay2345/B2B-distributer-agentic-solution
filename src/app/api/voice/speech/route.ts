@@ -16,7 +16,7 @@ export async function POST(request: Request) {
     if (typeof body?.text !== "string") throw new ServiceError("VALIDATION_FAILED", "Send the reply as 'text'.");
     // The reply's language (D-082) picks the voice; anything else is ignored rather than passed on.
     const language = typeof body.language === "string" && (REPLY_LANGUAGES as readonly string[]).includes(body.language) ? (body.language as ReplyLanguage) : undefined;
-    const { audio, mimeType, spokenAs, fallback } = await service.speak(body.text, language);
+    const { audio, mimeType, spokenAs, fallback, timings } = await service.speak(body.text, language);
     return new Response(Buffer.from(audio), {
       headers: {
         "Content-Type": mimeType,
@@ -25,6 +25,8 @@ export async function POST(request: Request) {
         // Which language code and voice actually spoke it, and whether that was a fallback (never pretended).
         ...(spokenAs ? { "X-Speech-Language": spokenAs.language, "X-Speech-Voice": spokenAs.voice } : {}),
         ...(fallback ? { "X-Speech-Fallback": "1" } : {}),
+        // Durations only (ms): quota reservation, provider, settling (measuring the 2026-11-15 slow replies).
+        ...(timings ? { "Server-Timing": `quota;dur=${timings.quotaMs}, provider;dur=${timings.providerMs}, settle;dur=${timings.settleMs}` } : {}),
       },
     });
   } catch (error) {

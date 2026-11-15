@@ -31,6 +31,29 @@ const ok = (r: ReturnType<typeof structureOcr>) => {
 const rows = (r: ReturnType<typeof ok>, g: number) => r.output.retailer_groups[g].rows.map((x) => [value(x.product_name), value(x.quantity), value(x.unit)]);
 
 describe("OCR structuring rules (D-122)", () => {
+  it("\"Parle-G\" split by the OCR into Parle / - / G with touching boxes is read back as Parle-G; a spaced dash stays spaced", () => {
+    const h = 0.02;
+    const w = (text: string, x0: number, x1: number, y = 0.2) => ({ text, box: [x0, y, x1, y + h] as [number, number, number, number], confidence: 0.98 });
+    const r = ok(structureOcr([{ page: 1, words: [
+      w("Sharma", 0.1, 0.2, 0.1), w("General", 0.21, 0.33, 0.1), w("Store", 0.34, 0.42, 0.1),
+      w("Parle", 0.1, 0.18), w("-", 0.18, 0.19), w("G", 0.19, 0.21), w("Biscuits", 0.225, 0.35), w("10", 0.4, 0.43), w("packet", 0.44, 0.55),
+      w("Good", 0.1, 0.17, 0.3), w("-", 0.2, 0.21, 0.3), w("Day", 0.24, 0.3, 0.3), w("4", 0.35, 0.37, 0.3), w("box", 0.38, 0.44, 0.3),
+    ] }], { minConfidence: 0.85 }));
+    expect(rows(r, 0)).toEqual([["Parle-G Biscuits", "10", "packet"], ["Good - Day", "4", "box"]]);
+  });
+
+  it("an order form's label is not part of the store's name: \"Retailer: Sharma General Store\" (Production test 2026-11-15)", () => {
+    const r = ok(structureOcr([page(["ORDER FORM", "Retailer: Sharma General Store", "Parle-G Biscuits 10 packet", "Tata Salt 5 packet", "Maggi Noodles 12 packet"])], { minConfidence: 0.85 }));
+    expect(r.output.retailer_groups).toHaveLength(1);
+    expect(r.output.retailer_groups[0].retailer_name).toMatchObject({ status: "present", value: "Sharma General Store", raw: "Retailer: Sharma General Store" });
+    expect(rows(r, 0)).toEqual([["Parle-G Biscuits", "10", "packet"], ["Tata Salt", "5", "packet"], ["Maggi Noodles", "12", "packet"]]);
+    for (const named of ["Shop name - Gupta Kirana", "Dukaan: Gupta Kirana", "Party Name: Gupta Kirana"]) {
+      expect(ok(structureOcr([page([named, "Maggi 4 pcs"])], { minConfidence: 0.85 })).output.retailer_groups[0].retailer_name.value).toBe("Gupta Kirana");
+    }
+    // A store whose real name starts with such a word, without a colon or dash, is kept as written.
+    expect(ok(structureOcr([page(["Store Kirana Bhandar", "Maggi 4 pcs"])], { minConfidence: 0.85 })).output.retailer_groups[0].retailer_name.value).toBe("Store Kirana Bhandar");
+  });
+
   it("a slip with three stores: one section per store, their lines under them, numbering removed from products", () => {
     const r = ok(
       structureOcr([
