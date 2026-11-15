@@ -463,6 +463,12 @@ export interface ServiceDeps {
    * before. Needs the document_jobs migration.
    */
   documentJobs?: boolean;
+  /**
+   * D-146: with document jobs on, the organisations whose readings use them (DOCUMENT_JOBS_ORGS). Unset: every
+   * organisation (D-117). Set: only these; every other organisation reads inline exactly as with jobs off, so jobs can
+   * be turned on in Production for a synthetic organisation first. The scheduler, health and metrics stay on.
+   */
+  documentJobsOrgs?: ReadonlySet<string> | null;
   jobTimings?: Partial<JobRunnerTimings>;
   /** How much one scheduler run may take on (D-118). */
   dispatchLimits?: Partial<DispatchLimits>;
@@ -487,8 +493,13 @@ export interface ServiceDeps {
    * reader's only, as since D-123; "all" — Gemini's too (JOB_SECTION_CHECKS=all).
    */
   sectionChecks?: "fallback" | "all";
-  /** D-138: READER_TEST_FAULTS (Preview verification only; never on in Production, see `readerTestFaults`). */
+  /** D-138: READER_TEST_FAULTS (test verification; in Production only with READER_TEST_FAULTS_ORGS, D-146). */
   readerTestFaults?: boolean;
+  /**
+   * D-146: the organisations test faults may act on (READER_TEST_FAULTS_ORGS); unset: every organisation (outside
+   * Production only — in Production `readerTestFaults` is on only with this list, see test-faults.ts).
+   */
+  readerTestFaultOrgs?: ReadonlySet<string> | null;
   /**
    * Which deployment this is, for document jobs (D-118): production, preview or development. Jobs are created with it and
    * runners claim only jobs with it, because Preview and Production share one database (D-070).
@@ -691,6 +702,13 @@ export class BatchService {
     return this.deps.documentJobs === true;
   }
 
+  /** D-146: whether this organisation's readings run as durable jobs (jobs on, and the organisation listed if a list is set). */
+  jobsEnabledFor(orgId: string): boolean {
+    if (this.deps.documentJobs !== true) return false;
+    const orgs = this.deps.documentJobsOrgs;
+    return !orgs || orgs.has(orgId);
+  }
+
   /** D-144: this deployment's job scope (D-118): its scheduler advances only jobs and agent tasks of this scope. */
   get jobScopeName(): string {
     return this.deps.jobScope ?? "default";
@@ -702,7 +720,7 @@ export class BatchService {
       upload: (input: { bytes: Uint8Array; originalName: string }) => this.upload(actor, input),
       runExtraction: async (batchId: string) => {
         await this.requireBatch(actor, batchId);
-        if (this.deps.documentJobs) {
+        if (this.jobsEnabledFor(actor.orgId)) {
           const { job } = await this.enqueueReading(actor, batchId);
           await this.runner.runJob(job.id);
           return this.requireBatch(actor, batchId);
@@ -727,7 +745,7 @@ export class BatchService {
         if (info.external && opts.allowPaid !== true) {
           throw new ServiceError("PAID_CONFIRMATION_REQUIRED", `Reading this document sends it to a paid external service (${info.provider}). Confirm before it is read.`, { provider: info.provider });
         }
-        if (this.deps.documentJobs) {
+        if (this.jobsEnabledFor(actor.orgId)) {
           // D-117: the reading becomes a durable job; `finish` works through its steps, and anyone can resume it later.
           const { started, job } = await this.enqueueReading(actor, batchId);
           return { batch: started, finish: async () => (await this.runner.runJob(job.id), (await this.deps.repo.getBatch(batchId))!) };
@@ -745,7 +763,7 @@ export class BatchService {
        * is nothing to do; safe to call from many requests at once (every step is claimed atomically).
        */
       recoverJobs: async (batchId: string): Promise<number> => {
-        if (!this.deps.documentJobs) return 0; // jobs off: nothing to resume, and no extra read on every status check
+        if (!this.jobsEnabledFor(actor.orgId)) return 0; // jobs off: nothing to resume, and no extra read on every status check
         await this.requireBatch(actor, batchId);
         return this.runner.recover({ batchId });
       },
@@ -1373,9 +1391,9 @@ export class BatchService {
       // Unreachable by the routes above; it keeps this the one place a paid provider is called, and only with a reservation.
       if (this.extractionInfo().external && !reservationId) throw new Error("paid reading without a reservation");
       const bytes = await this.deps.storage.get(started.document.storageKey);
-      // D-138: in Preview verification only, a file name may ask the PRIMARY reader to fail on purpose (never the fallback).
-      const injected = !readerOverride && this.deps.readerTestFaults ? testFaultFor(started.document.originalName) : null;
-      const reader = readerOverride ?? this.reader(injected);
+      // D-138/D-146: for test organisations only, a file name may ask the PRIMARY reader to fail on purpose (never the fallback).
+      const injected = !readerOverride && this.testFaultsFor(orgOf(started)) ? testFaultFor(started.document.originalName) : null;
+      const reader = readerOverride ?? this.reader(injected, orgOf(started));
       if (!reader.gatesRequests) await beforeRequest(1);
       // A reader that needs no permission (offline, synthetic) is sent the document here.
       if (!reservationId) await this.recordReadingStage(batchId, "reading", claimId);
@@ -1602,7 +1620,7 @@ export class BatchService {
     if (current.status === "cancelled") return { batch: current, alreadyCancelled: true };
     try {
       const batch = await this.mutate(actor, batchId, (b) => cancelBatch(b, this.now()), { userId: actor.userId, via: "manual" });
-      if (this.deps.documentJobs) await this.endActiveJobs(actor.orgId, batchId, "cancelled");
+      if (this.jobsEnabledFor(actor.orgId)) await this.endActiveJobs(actor.orgId, batchId, "cancelled");
       return { batch, alreadyCancelled: false };
     } catch (error) {
       // Lost a race with another cancel of the same upload: report the same success.
@@ -2791,7 +2809,7 @@ export class BatchService {
     const org = orgOf(batch);
     let job: { job: DocumentJob; steps: JobStep[] } | null = null;
     let draftsSaved: number | null = null;
-    if (live && batch.extraction?.claimId && this.deps.documentJobs) {
+    if (live && batch.extraction?.claimId && this.jobsEnabledFor(org)) {
       job = await this.deps.repo
         .listJobs(org, batch.id)
         .then((jobs) => jobs.find((j) => j.job.batchClaimId === batch.extraction?.claimId) ?? null)
@@ -2984,11 +3002,19 @@ export class BatchService {
    * unused there). With document jobs the fallback is the job's own `fallback_read` step instead, never both.
    * `injected` (D-138, Preview only) makes the PRIMARY fail on purpose; the backup still reads for real.
    */
-  private reader(injected?: ExtractionFailureCategory | null): DocumentReader {
+  private reader(injected: ExtractionFailureCategory | null | undefined, orgId: string): DocumentReader {
     const real = readerFromExtractor(this.deps.extractor);
     const primary = injected ? injectedFaultReader(real, injected) : real;
-    const backup = this.deps.fallbackExtractor ? readerFromExtractor(this.deps.fallbackExtractor) : !this.deps.documentJobs ? this.deps.fallbackDocumentReader : undefined;
+    // D-146: an organisation reading inline gets the inline fallback even while other organisations use jobs.
+    const backup = this.deps.fallbackExtractor ? readerFromExtractor(this.deps.fallbackExtractor) : !this.jobsEnabledFor(orgId) ? this.deps.fallbackDocumentReader : undefined;
     return backup ? fallbackReader(primary, backup) : primary;
+  }
+
+  /** D-138/D-146: whether test-fault markers may act on this organisation's documents. */
+  private testFaultsFor(orgId: string): boolean {
+    if (this.deps.readerTestFaults !== true) return false;
+    const orgs = this.deps.readerTestFaultOrgs;
+    return !orgs || orgs.has(orgId);
   }
 
   list(actor: Actor) {

@@ -5,8 +5,8 @@ import { ExtractionError, type DocumentReader, type ProviderAttemptRecord } from
  * D-138 (M9, Preview verification): a TEST-ONLY switch that makes the primary reader fail on purpose, so the immediate
  * fallback (D-137) can be verified against the real Cloud Vision service without waiting for Gemini to fail by itself.
  *
- *   * On only with READER_TEST_FAULTS=on, and NEVER in Production: with VERCEL_ENV=production the setting is ignored and
- *     a warning is logged (`readerTestFaults`).
+ *   * On only with READER_TEST_FAULTS=on. In Production (D-146) only together with READER_TEST_FAULTS_ORGS, and then
+ *     only for those organisations' documents; without the list the setting is ignored and a warning is logged.
  *   * Acts only on a document whose file name carries a marker (`TEST_FAULT_MARKERS`); every other document is read
  *     normally, so success and failure can be tested on one deployment.
  *   * Replaces the primary read only (never the fallback reader). Gemini is NOT called: no request, no reservation used,
@@ -20,7 +20,7 @@ export const TEST_FAULT_MARKERS: Readonly<Record<string, ExtractionFailureCatego
   __fail_gemini_auth__: "credentials",
 };
 
-export const INJECTED_STOP_REASON = "injected test fault (Preview only): the primary reader was not called";
+export const INJECTED_STOP_REASON = "injected test fault (test organisations only): the primary reader was not called";
 
 /** The category a file name asks for, or null. */
 export function testFaultFor(fileName: string): ExtractionFailureCategory | null {
@@ -29,11 +29,26 @@ export function testFaultFor(fileName: string): ExtractionFailureCategory | null
   return null;
 }
 
-/** Whether the switch is on: READER_TEST_FAULTS=on outside Production. In Production it is refused, loudly. */
+/** D-146: an organisation list from a comma-separated setting; null when unset or empty (meaning "every organisation"). */
+export function orgList(value: string | undefined): ReadonlySet<string> | null {
+  const ids = (value ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+  return ids.length ? new Set(ids) : null;
+}
+
+/** D-146: the organisations test faults may act on (READER_TEST_FAULTS_ORGS); null = every organisation. */
+export function readerTestFaultOrgs(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> | null {
+  return orgList(env.READER_TEST_FAULTS_ORGS);
+}
+
+/**
+ * Whether the switch is on: READER_TEST_FAULTS=on. Outside Production that is enough (D-138). In Production (D-146) it
+ * is on only together with READER_TEST_FAULTS_ORGS, so markers act on the listed (synthetic) organisations' documents
+ * and on nobody else's; without the list it is refused, loudly.
+ */
 export function readerTestFaults(env: NodeJS.ProcessEnv = process.env): boolean {
   if (env.READER_TEST_FAULTS?.trim().toLowerCase() !== "on") return false;
-  if (env.VERCEL_ENV === "production") {
-    console.error("READER_TEST_FAULTS is ignored in Production; no test faults are injected.");
+  if (env.VERCEL_ENV === "production" && !readerTestFaultOrgs(env)) {
+    console.error("READER_TEST_FAULTS is ignored in Production without READER_TEST_FAULTS_ORGS; no test faults are injected.");
     return false;
   }
   return true;
@@ -67,7 +82,7 @@ export function injectedFaultReader(primary: DocumentReader, category: Extractio
         tokens: null,
       };
       input.onAttempts?.([attempt]);
-      throw new ExtractionError(`Injected test failure (${category.replace(/_/g, " ")}): ${primary.provider} was not called. Preview verification only.`, category);
+      throw new ExtractionError(`Injected test failure (${category.replace(/_/g, " ")}): ${primary.provider} was not called. Test verification only.`, category);
     },
   };
 }

@@ -909,7 +909,7 @@ export class AgentService {
       if (doc.needsReading) await this.readDocument(run, doc.batchId, allowPaid);
       else if (doc.batchStatus === "extracting") await this.waitForReading(run, doc.batchId);
     }
-    if (this.jobsOn) {
+    if (this.jobsOn(run)) {
       // D-143: the readings this request started run together, each within the job runner's own budget; whatever is
       // still running afterwards is followed by the scheduler (D-144) instead of holding this request.
       await Promise.allSettled(run.finishers.splice(0).map((f) => f()));
@@ -937,7 +937,7 @@ export class AgentService {
     }
     run.updateDoc(batchId, { status: "reading", message: `Reading with the ${info.provider} reader…` });
     await run.save(); // the document shows "reading" while it runs
-    if (this.jobsOn) {
+    if (this.jobsOn(run)) {
       // D-143: through the job system — the backend creates the job, runs it, falls back, recovers. The agent keeps the
       // job id and follows it; it does not read the document itself.
       const started = await run.tool("start_reading", { batchId });
@@ -978,7 +978,7 @@ export class AgentService {
   private async waitForReading(run: Run, batchId: string) {
     run.updateDoc(batchId, { status: "reading", message: "Being read by another operation; waiting for it (not reading it twice)." });
     await run.save();
-    if (this.jobsOn) {
+    if (this.jobsOn(run)) {
       // D-143: follow the job already reading it, by its id, instead of polling for a fixed time.
       run.updateDoc(batchId, { jobId: await this.jobIdOf(run, batchId) });
       await run.save();
@@ -1042,8 +1042,9 @@ export class AgentService {
   }
 
   /** Asks the next answerable question, or moves on to approval. */
-  private get jobsOn(): boolean {
-    return this.deps.batches.documentJobsEnabled;
+  /** D-146: whether this task's organisation reads through document jobs (DOCUMENT_JOBS_ORGS may limit it). */
+  private jobsOn(run: Run): boolean {
+    return this.deps.batches.jobsEnabledFor(run.task.orgId);
   }
 
   /** The document's current job (the newest), read through the org-scoped service; null without one. */

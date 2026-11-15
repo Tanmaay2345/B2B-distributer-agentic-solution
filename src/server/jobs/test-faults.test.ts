@@ -73,7 +73,7 @@ describe("the setting (D-138)", () => {
     expect(readerTestFaults(env({ READER_TEST_FAULTS: "on" }))).toBe(true); // local development
     expect(readerTestFaults(env({ READER_TEST_FAULTS: "on", VERCEL_ENV: "preview" }))).toBe(true);
     expect(readerTestFaults(env({ READER_TEST_FAULTS: "on", VERCEL_ENV: "production" }))).toBe(false);
-    expect(errors.mock.calls.map((c: unknown[]) => String(c[0]))).toEqual(["READER_TEST_FAULTS is ignored in Production; no test faults are injected."]);
+    expect(errors.mock.calls.map((c: unknown[]) => String(c[0]))).toEqual(["READER_TEST_FAULTS is ignored in Production without READER_TEST_FAULTS_ORGS; no test faults are injected."]);
   });
 
   it("markers in the file name, case-insensitive; anything else is no fault", () => {

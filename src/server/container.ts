@@ -10,7 +10,7 @@ import { ClaudeExtractor } from "./extractors/claude";
 import { DisabledExtractor, MisconfiguredExtractor } from "./extractors/disabled";
 import { FixtureExtractor } from "./extractors/fixture";
 import { GeminiExtractor } from "./extractors/gemini";
-import { readerTestFaults } from "./extractors/test-faults";
+import { orgList, readerTestFaultOrgs, readerTestFaults } from "./extractors/test-faults";
 import { SyntheticExtractor } from "./extractors/synthetic";
 import { CloudVisionOcr } from "./ocr/cloud-vision";
 import { ocrDocumentReader } from "./ocr/ocr-reader";
@@ -280,6 +280,8 @@ export function getService(): BatchService {
       orgLimits: orgLimits(),
       // D-117: durable document jobs, only when explicitly turned on (needs the document_jobs migration).
       documentJobs: process.env.DOCUMENT_JOBS?.trim() === "on",
+      // D-146: with jobs on, only these organisations read through them (unset: all); others read inline as before.
+      documentJobsOrgs: orgList(process.env.DOCUMENT_JOBS_ORGS),
       // D-118: Preview and Production share one database; each deployment's runners work only on its own jobs.
       jobScope: jobScope(),
       // D-129: how much one scheduler run takes on (steps in all, at the same time). Defaults in dispatcher.ts.
@@ -294,6 +296,8 @@ export function getService(): BatchService {
       liveDrafts: process.env.LIVE_DRAFTS?.trim() === "on",
       // D-138: injected primary-reader failures for Preview verification; refused in Production.
       readerTestFaults: readerTestFaults(),
+      // D-146: the organisations test faults may act on (required in Production).
+      readerTestFaultOrgs: readerTestFaultOrgs(),
     });
   }
   return globalForService.batchService;
