@@ -1,6 +1,8 @@
 # Scheduler activation (Phase 3) — D-118, D-144
 
-**Status: prepared, not configured anywhere.** Nothing here has been run.
+**Status: Production scheduled on 2026-11-15 (Phase 3 Step 7) with `DOCUMENT_JOBS` still off** — one
+`document-jobs-tick` job, runs `succeeded`, ticks answer 202 `{"jobs":false}`, health answers 200. Preview: not
+configured (shared database, D-070).
 
 Since D-144 the backend moves on by itself only through its scheduler: every minute Supabase pg_cron (with pg_net)
 POSTs to `/api/internal/jobs/tick`, which (1) runs the job steps that are due — readings, the Cloud Vision fallback,
@@ -17,7 +19,7 @@ comes. So the scheduler is required before `DOCUMENT_JOBS` is turned on anywhere
 |---|---|---|
 | Migrations D-117 (`document_jobs`) and D-118 (`job_runner_ticks`) | The environment's database | Pre-checks in `supabase/checks/`, rollbacks in `supabase/manual/`; with approval |
 | `DOCUMENT_JOBS=on` | Vercel env of that environment | Turns on jobs and the job tick |
-| `JOB_RUNNER_SECRET` | Vercel env (Sensitive), **and** Supabase Vault (by the schedule script) | Random, at least 32 characters (e.g. `openssl rand -base64 48`); the same value in both; never in chat |
+| `JOB_RUNNER_SECRET` | Vercel env (Sensitive), **and** Supabase Vault as `job_runner_secret` (added on the dashboard's Vault page) | Random, at least 32 characters (e.g. `openssl rand -base64 48`); the same value in both; never in chat or in any SQL text. Vercel cannot show a Sensitive value again, so keep it until it is in Vault |
 | pg_cron and pg_net | The Supabase project | Rows 4–5 of `supabase/checks/before-20261114090000.sql` must be `ok` |
 | The app's address | The schedule script | Production: `https://b2-b-distributer-agentic-solution.vercel.app`; Preview: its address plus a Protection Bypass for Automation secret (Vercel → Settings → Deployment Protection), never by turning protection off |
 
@@ -26,11 +28,14 @@ Vercel Cron is not used: on the Hobby plan it runs at most once a day, and it se
 ## Steps (each with approval, in Phase 3)
 
 1. Apply the migrations to the target database (pre-check first; one transaction each).
-2. Set `JOB_RUNNER_SECRET` (Sensitive) and `DOCUMENT_JOBS=on` in that environment; deploy.
+2. Set `JOB_RUNNER_SECRET` (Sensitive) in that environment; deploy. `DOCUMENT_JOBS=on` may come later (Production:
+   Phase 4); with it off each tick answers 202 `{"jobs":false}` and does nothing.
 3. Check the endpoint is reachable and protected: a POST to `/api/internal/jobs/tick` **without** the secret must
    answer `401` (a `404` means the secret is not set there).
-4. In the target project's SQL editor (check the project name), run `supabase/manual/schedule-document-jobs.sql` with
-   its two placeholders replaced: the address, and the secret (stored in Vault, not in the schedule's text).
+4. Add the same value to Supabase Vault as `job_runner_secret` on the dashboard's Vault page (never in SQL). Then, in
+   the target project's SQL editor (check the project ref), run `supabase/manual/schedule-document-jobs.sql` with its
+   one placeholder, the address, replaced. It refuses if the secret is missing or short or another job already calls
+   the tick, and is safe to run again (one job, never two).
 5. Verify (read-only), after two or three minutes:
    - `select status, return_message, start_time from cron.job_run_details order by start_time desc limit 5;` — `succeeded`;
    - `select status_code, created from net._http_response order by created desc limit 5;` — `202`;
@@ -46,6 +51,7 @@ a Preview tick never reads or moves a Production document or task. Separate data
 
 ## Rollback
 
-`supabase/manual/unschedule-document-jobs.sql` stops the schedule and removes the secrets from Vault. Jobs and tasks
+Pause: `select cron.alter_job(jobid, active := false) from cron.job where jobname = 'document-jobs-tick';`.
+`supabase/manual/unschedule-document-jobs.sql` stops the schedule and removes the secrets from Vault (safe to rerun). Jobs and tasks
 stay as they are; readings started afterwards still run in their own request. Turning `DOCUMENT_JOBS` off returns
 readings to the inline path (D-139: the Cloud Vision fallback works there too).

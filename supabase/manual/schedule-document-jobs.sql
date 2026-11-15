@@ -1,35 +1,59 @@
--- D-118: the document job scheduler on Supabase (pg_cron + pg_net). NOT a migration and NOT applied automatically.
--- Run it yourself, once per environment, after:
---   1. supabase/checks/before-20261114090000.sql shows ok (rows 4–5: pg_cron and pg_net available);
+-- D-118 / D-129: the document job scheduler on Supabase (pg_cron + pg_net). NOT a migration and NOT applied
+-- automatically. Run once per environment, in that project's SQL editor (check the project ref first), after:
+--   1. supabase/checks/before-20261114090000.sql shows ok (rows 4-5: pg_cron and pg_net available);
 --   2. the D-117 and D-118 migrations are applied;
---   3. the app has JOB_RUNNER_SECRET (a random value of at least 32 characters) and DOCUMENT_JOBS=on in that
---      environment, and is deployed with D-118.
--- Replace the two placeholders below before running. The secret is stored in Supabase Vault, so it never appears in the
--- schedule's text (cron.job). Correction (D-129 review, Supabase docs "Scheduling Edge Functions", read 2026-11-14):
--- pg_net writes the decrypted header into net.http_request_queue until the request is sent, and any database role that
--- can log in can read it there for that moment; keep log-in roles to the project's own, and rotate the secret if one
--- is ever shared. The address must be the environment's own (Production domain, or a Preview address with a protection
--- bypass, see DESIGN.md D-118).
+--   3. the app has JOB_RUNNER_SECRET (random, at least 32 characters, Sensitive) in that environment and is deployed;
+--   4. the SAME value is stored in Supabase Vault as job_runner_secret, added through the dashboard's Vault page
+--      (Integrations -> Vault). Never type the secret into this script or any SQL: the SQL editor keeps its history,
+--      and statement logging may record it.
+-- DOCUMENT_JOBS may be off: each tick then answers 202 {"jobs":false} and runs and records nothing (Phase 3, D-144).
 --
--- What runs: every minute, one HTTPS POST to /api/internal/jobs/tick with the secret. The endpoint answers at once
--- (202) and works through at most a few due job steps in the background; with nothing due it does one small query.
+-- Replace the ONE placeholder, REPLACE_WITH_APP_ORIGIN (Production: https://b2-b-distributer-agentic-solution.vercel.app).
+-- Safe to run more than once: it leaves exactly one job named document-jobs-tick, and refuses before scheduling
+-- anything if the secret is missing or short, or if another job already calls the tick endpoint.
+--
+-- The secret is read from Vault at each run, so it never appears in cron.job or cron.job_run_details. Correction
+-- (D-129 review, Supabase docs "Scheduling Edge Functions", read 2026-11-14): pg_net holds the built header in
+-- net.http_request_queue until the request is sent, readable for that moment by any role that can log in; keep
+-- log-in roles to the project's own, and rotate the secret if one is ever shared.
+--
+-- Preview only (Vercel Deployment Protection is on for previews): also add the project's "Protection Bypass for
+-- Automation" secret to Vault as vercel_protection_bypass (dashboard) and uncomment the header line below. Never turn
+-- protection off. Preview and Production share one database today (D-070): schedule ONE environment at a time.
+--
+-- Used for Production on 2026-11-15 (Phase 3 Step 7): first runs succeeded, 202 {"jobs":false}.
 
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
 
--- ⚠ Preview and Production share this Supabase database (D-070). Everything below is installed once per DATABASE, not
--- per deployment: schedule ONE environment at a time. Its runners claim only their own jobs (runner_scope), so a
--- Preview schedule never reads a Production document, but the tick request goes to exactly one address.
+-- Guards: stop before scheduling anything if the secret is missing or too short, or if another job already
+-- calls the tick endpoint under a different name.
+do $guard$
+declare
+  secret_len int;
+  others text;
+begin
+  select length(decrypted_secret) into secret_len from vault.decrypted_secrets where name = 'job_runner_secret';
+  if secret_len is null then
+    raise exception 'Vault secret job_runner_secret is missing. Add it on the Vault page first. Nothing scheduled.';
+  elsif secret_len < 32 then
+    raise exception 'Vault secret job_runner_secret is shorter than 32 characters (the app would answer 401). Nothing scheduled.';
+  end if;
+  select string_agg(jobname || ' (id ' || jobid || ')', ', ') into others
+    from cron.job where command ilike '%/api/internal/jobs/tick%' and jobname is distinct from 'document-jobs-tick';
+  if others is not null then
+    raise exception 'Another cron job already calls the tick endpoint: %. Nothing scheduled.', others;
+  end if;
+end
+$guard$;
 
-select vault.create_secret('REPLACE_WITH_JOB_RUNNER_SECRET', 'job_runner_secret', 'D-118: bearer secret for /api/internal/jobs/tick');
--- Preview only (Vercel Deployment Protection is on for previews): also store the project's "Protection Bypass for
--- Automation" secret, and uncomment the x-vercel-protection-bypass header below.
--- select vault.create_secret('REPLACE_WITH_VERCEL_BYPASS_SECRET', 'vercel_protection_bypass', 'D-118: Preview only');
+-- Replace, never duplicate: drop any earlier job of this name, then create it.
+select cron.unschedule(jobid) from cron.job where jobname = 'document-jobs-tick';
 
 select cron.schedule(
   'document-jobs-tick',
   '* * * * *',
-  $$
+  $cmd$
   select net.http_post(
     url := 'REPLACE_WITH_APP_ORIGIN/api/internal/jobs/tick',
     headers := jsonb_build_object(
@@ -40,14 +64,17 @@ select cron.schedule(
     body := '{"trigger":"scheduler"}'::jsonb,
     timeout_milliseconds := 10000
   );
-  $$
+  $cmd$
 );
 
--- Monitoring (D-129): POST <app>/api/internal/jobs/health with the same bearer secret answers 200 when the scheduler
--- keeps up and 503 when it has stopped or work is backing up (an uptime monitor can watch it); every run that finds a
--- backlog also logs a line starting "ALERT document-jobs".
--- Afterwards, to see it working (read-only):
---   select jobid, schedule, active from cron.job where jobname = 'document-jobs-tick';
---   select status, return_message, start_time from cron.job_run_details order by start_time desc limit 10;
---   select status_code, created from net._http_response order by created desc limit 10;
---   select trigger, started_at, claimed, outcome, error_category from public.job_runner_ticks order by started_at desc limit 10;
+-- Result: exactly one row is expected.
+select jobid, jobname, schedule, active from cron.job where command ilike '%/api/internal/jobs/tick%';
+
+-- Afterwards (read-only, after 2-3 minutes):
+--   select status, return_message, start_time from cron.job_run_details order by start_time desc limit 5;  -- succeeded
+--   select status_code, content, created from net._http_response order by created desc limit 5;         -- 202
+--   select trigger, started_at, claimed, outcome from public.job_runner_ticks order by started_at desc limit 5;
+--     (one per minute with DOCUMENT_JOBS=on; empty while it is off)
+-- Pause without removing: select cron.alter_job(jobid, active := false) from cron.job where jobname = 'document-jobs-tick';
+-- Monitoring (D-129): POST <app>/api/internal/jobs/health with the bearer secret answers 200 when the scheduler keeps
+-- up and 503 when it has stopped or work is backing up; a run that finds a backlog logs "ALERT document-jobs".
