@@ -267,7 +267,12 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
         await withDemoPass(() => postJson(`${base}/extract`, allowPaid ? { allowPaid: true } : {}));
         setPaidAsk(null);
       } catch (e) {
-        if ((e as ApiError).code !== "PAID_CONFIRMATION_REQUIRED") throw e;
+        if ((e as ApiError).code !== "PAID_CONFIRMATION_REQUIRED") {
+          // A confirmed read that is refused (e.g. tried too often today) closes the question: the refusal is shown on
+          // the page, not behind a dialog still asking (Production, 2026-11-15).
+          setPaidAsk(null);
+          throw e;
+        }
         setPaidAsk((e as ApiError).message); // nothing was read
       }
       return api<BatchView>(base);

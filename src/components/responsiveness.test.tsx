@@ -74,6 +74,27 @@ describe("a document's screen", () => {
     return { view: { batch, ...reviewSummary(batch as unknown as Batch), orders: [], metrics: { corrections: 0, reviewSeconds: null, totalSeconds: null, ordersCreated: 0 }, canRetryExtraction: false }, proposals: [], closed: [], events: [] } as unknown as WorkspaceData;
   };
 
+  it("a confirmed paid re-read that is refused (tried too often today) closes the question and shows why (Production 2026-11-15)", async () => {
+    const failed = workspace();
+    Object.assign(failed.view.batch, { status: "extraction_failed", review: null, extraction: { error: "Gemini was not available.", provider: "gemini", demo: false, completedAt: "2026-11-15T05:00:00.000Z" } });
+    Object.assign(failed.view, { canRetryExtraction: true });
+    const refuse = (status: number, code: string, message: string) => new Response(JSON.stringify({ ok: false, error: { code, message } }), { status, headers: { "content-type": "application/json" } });
+    let posts = 0;
+    answer = async (url, method) =>
+      method === "POST" && url.endsWith("/extract")
+        ? ++posts === 1
+          ? refuse(409, "PAID_CONFIRMATION_REQUIRED", "Reading this document sends it to a paid external service (gemini).")
+          : refuse(429, "RATE_LIMITED", "This document has been tried several times, so it will not be read again for now.")
+        : ok(url.endsWith("/b1") ? failed.view : { proposals: [], closed: [], events: [] });
+    const user = userEvent.setup();
+    render(<DocumentWorkspace id="b1" initial={failed} />);
+    await user.click(await screen.findByRole("button", { name: "Retry extraction" }));
+    await user.click(await screen.findByRole("button", { name: "Read with paid service" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByText(/tried several times/)).toBeTruthy();
+    expect(posts).toBe(2);
+  });
+
   it("opens from what it was given: no second round of requests", async () => {
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     await new Promise((r) => setTimeout(r, 20));
