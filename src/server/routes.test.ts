@@ -414,4 +414,19 @@ describe("upload stores the document and starts reading it (D-083)", () => {
     expect(listed.data.batches).toEqual([expect.objectContaining({ id: json.data.batchId, status: "in_review", originalName: "slip.png" })]);
     expect((await call(batchesRoute.GET as Handler, {}, undefined, BHARAT)).data.batches).toEqual([]);
   });
+
+  it("read=later stores the document without reading it, for the assistant to start (no reader call, status uploaded)", async () => {
+    const extract = vi.fn(async (_input: ExtractorInput) => new FixtureExtractor(SLIP).extract());
+    core = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo: new JsonFileRepository(path.join(dir, "db.json")), extractor: { provider: "spy", model: null, demo: true, extract }, interpreter: new RuleBasedInterpreter(), now: () => clock });
+    g.batchService = core;
+    const form = new FormData();
+    form.append("file", new Blob([PNG(8)], { type: "image/png" }), "later.png");
+    form.append("read", "later");
+    const res = await batchesRoute.POST(new Request("http://localhost/api/batches", { method: "POST", body: form, headers: { "x-dev-user-id": ANITA.userId, "x-dev-org-id": ANITA.orgId } }));
+    const json = await res.json();
+    expect(json.data).toMatchObject({ status: "uploaded", readDeferred: true });
+    while (background.length) await background.shift()!();
+    expect(extract).not.toHaveBeenCalled();
+    expect((await view(json.data.batchId)).data.batch.status).toBe("uploaded");
+  });
 });
