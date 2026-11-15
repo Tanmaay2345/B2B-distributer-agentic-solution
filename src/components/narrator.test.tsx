@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProgressEvent } from "@/domain/progress-events";
-import { LANGUAGE_KEY, NARRATION_KEY, NARRATION_SETTLE_MS, NarrationControl, serviceSpeaker, useAsk, useNarration, type AskDeps, type Speaker } from "./narrator";
+import { LANGUAGE_KEY, NARRATION_KEY, NARRATION_SETTLE_MS, NarrationControl, StreamNotStarted, serviceSpeaker, useAsk, useNarration, type AskDeps, type Speaker } from "./narrator";
 import type { StartRecording } from "./voice-assistant";
 
 /** D-125: the voice control — opt-in, remembered, each update once, stoppable, captioned. A fake voice; no audio. */
@@ -131,6 +131,54 @@ describe("the voice control (D-125)", () => {
     expect(speaker.said).toEqual([]);
     expect(screen.getByRole("status").textContent).toMatch(/^(आपका डॉक्यूमेंट मिल गया|डॉक्यूमेंट आ गया है)/);
     expect(screen.getByText("This browser has no voice: updates are shown here only.")).toBeTruthy();
+  });
+});
+
+describe("streamed narration (2026-11-15: first sound ~0.7 s instead of ~2.5 s in Production)", () => {
+  beforeEach(() => vi.useRealTimers());
+  const streamed = () => new Response(new ReadableStream({ start: (c) => (c.enqueue(new Uint8Array([1, 2])), c.close()) }), { status: 200, headers: { "content-type": "audio/mpeg" } });
+  const refused = (status: number, code: string) => new Response(JSON.stringify({ ok: false, error: { code, message: "x" } }), { status, headers: { "content-type": "application/json" } });
+  const whole = () => new Response(new Blob([new Uint8Array([9])], { type: "audio/mpeg" }), { status: 200 });
+  function setup(route: (url: string) => Response, player: (r: Response) => Promise<Blob>) {
+    const said: string[] = [];
+    const fallback: Speaker & { said: string[] } = { available: true, said, speak: async (text) => void said.push(text), stop: () => {} };
+    const urls: string[] = [];
+    const fetchFn = vi.fn(async (url: RequestInfo) => (urls.push(String(url)), route(String(url))));
+    const played: string[] = [];
+    const speaker = serviceSpeaker({ fallback, fetchFn, play: async () => void played.push("whole"), playStream: async (r) => (played.push("stream"), player(r)) });
+    return { speaker, fallback, urls, played };
+  }
+
+  it("uses the streamed route and plays while it arrives; the same line again comes from memory, not the server", async () => {
+    const { speaker, urls, played, fallback } = setup(() => streamed(), async (r) => new Blob([await r.arrayBuffer()]));
+    await speaker.speak("Mujhe Shree Ganesh Kirana mila.", "hinglish");
+    await speaker.speak("Mujhe Shree Ganesh Kirana mila.", "hinglish");
+    expect(urls).toEqual(["/api/voice/speech/stream"]);
+    expect(played).toEqual(["stream", "whole"]);
+    expect(fallback.said).toEqual([]);
+    expect(speaker.served).toBe(2);
+  });
+
+  it("streaming not switched on (FEATURE_DISABLED): the whole-file route, and the stream is not asked again", async () => {
+    const { speaker, urls, played } = setup((url) => (url.endsWith("/stream") ? refused(404, "FEATURE_DISABLED") : whole()), async () => new Blob());
+    await speaker.speak("Line one.", "en");
+    await speaker.speak("Line two.", "en");
+    expect(urls).toEqual(["/api/voice/speech/stream", "/api/voice/speech", "/api/voice/speech"]);
+    expect(played).toEqual(["whole", "whole"]);
+  });
+
+  it("the browser will not start the stream: the browser's voice says it (nothing heard twice, no second paid request)", async () => {
+    const { speaker, urls, fallback } = setup(() => streamed(), async () => { throw new StreamNotStarted("blocked"); });
+    await speaker.speak("Line.", "en");
+    expect(urls).toEqual(["/api/voice/speech/stream"]);
+    expect(fallback.said).toEqual(["Line."]);
+  });
+
+  it("a browser without a stream player keeps the whole-file route", async () => {
+    const urls: string[] = [];
+    const speaker = serviceSpeaker({ fallback: { available: false, speak: async () => {}, stop: () => {} }, fetchFn: async (u) => (urls.push(String(u)), whole()), play: async () => {}, playStream: null });
+    await speaker.speak("Line.", "en");
+    expect(urls).toEqual(["/api/voice/speech"]);
   });
 });
 

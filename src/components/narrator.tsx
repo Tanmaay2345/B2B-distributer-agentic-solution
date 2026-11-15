@@ -85,9 +85,13 @@ type ServerAnswer = { audio: Blob } | { refused: "off" | "busy" | "failed" };
  * same words, the same language) is played from memory, not requested again. When the server says spoken replies are
  * off on this installation, it is not asked again this session.
  */
-export function serviceSpeaker({ fallback = browserSpeaker(), fetchFn = (input: RequestInfo, init?: RequestInit) => fetch(input, init), play = playBlob }: { fallback?: Speaker; fetchFn?: (input: RequestInfo, init?: RequestInit) => Promise<Response>; play?: (audio: Blob, signal: AbortSignal) => Promise<void> } = {}): Speaker & { readonly served: number; readonly fellBack: number } {
+export function serviceSpeaker({ fallback = browserSpeaker(), fetchFn = (input: RequestInfo, init?: RequestInit) => fetch(input, init), play = playBlob, playStream = streamPlayer() }: { fallback?: Speaker; fetchFn?: (input: RequestInfo, init?: RequestInit) => Promise<Response>; play?: (audio: Blob, signal: AbortSignal) => Promise<void>; playStream?: StreamPlayer | null } = {}): Speaker & { readonly served: number; readonly fellBack: number } {
   const cache = new Map<string, Blob>();
   let off = false;
+  // Streamed speech (D-126 server route, player 2026-11-15): first sound after ~0.7 s instead of the whole file
+  // (~2.5 s for 140 characters, measured in Production). Off when the browser cannot play a stream or the server says
+  // streaming is not switched on; the whole-file request is used then, exactly as before.
+  let streamOff = !playStream;
   let current: AbortController | null = null;
   const stats = { served: 0, fellBack: 0 };
   const ask = async (text: string, lang: NarrationLang, signal: AbortSignal): Promise<ServerAnswer> => {
@@ -121,6 +125,18 @@ export function serviceSpeaker({ fallback = browserSpeaker(), fetchFn = (input: 
     async speak(text: string, lang: NarrationLang) {
       const control = new AbortController();
       current = control;
+      const key = `${lang}|${text}`;
+      if (!off && !streamOff && playStream && !cache.has(key)) {
+        const streamed = await speakStreamed(text, lang, key, control.signal);
+        if (streamed === "played" || control.signal.aborted) return;
+        if (streamed === "not_played") {
+          // The stream arrived but the browser would not play it (e.g. no permission to play sound yet).
+          stats.fellBack++;
+          if (fallback.available) await fallback.speak(text, lang);
+          return;
+        }
+        // "unavailable": the whole-file request below, as before.
+      }
       const answer: ServerAnswer = off ? { refused: "off" } : await ask(text, lang, control.signal);
       if (control.signal.aborted) return;
       if ("audio" in answer) {
@@ -142,7 +158,97 @@ export function serviceSpeaker({ fallback = browserSpeaker(), fetchFn = (input: 
       fallback.stop();
     },
   };
+  /** One line through the streamed route: "played", "not_played" (the browser refused to start it) or "unavailable". */
+  async function speakStreamed(text: string, lang: NarrationLang, key: string, signal: AbortSignal): Promise<"played" | "not_played" | "unavailable"> {
+    let r: Response;
+    try {
+      r = await fetchFn("/api/voice/speech/stream", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, language: lang }), signal });
+    } catch {
+      return "unavailable";
+    }
+    if (!r.ok || !r.body) {
+      const err = (await r.json().catch(() => null)) as { error?: { code?: string } } | null;
+      if (err?.error?.code === "FEATURE_DISABLED") streamOff = true;
+      return "unavailable";
+    }
+    try {
+      const audio = await playStream!(r, signal);
+      if (cache.size > 50) cache.delete(cache.keys().next().value!);
+      cache.set(key, audio);
+      stats.served++;
+      return "played";
+    } catch (e) {
+      // Started and then broke: what was heard is not said again; never started: say it another way.
+      return e instanceof StreamNotStarted ? "not_played" : "played";
+    }
+  }
   return speaker;
+}
+
+/** Plays an audio/mpeg response while it arrives; resolves with the whole audio (for replay from memory). */
+export type StreamPlayer = (response: Response, signal: AbortSignal) => Promise<Blob>;
+/** The browser would not start the stream (unsupported, or no permission to play sound yet): nothing was heard. */
+export class StreamNotStarted extends Error {}
+
+/** A MediaSource player for MP3 streams, or null where the browser cannot play one (the whole-file path is used). */
+export function streamPlayer(): StreamPlayer | null {
+  if (typeof window === "undefined" || typeof MediaSource === "undefined" || !MediaSource.isTypeSupported?.("audio/mpeg")) return null;
+  return async (response, signal) => {
+    const source = new MediaSource();
+    const url = URL.createObjectURL(source);
+    const audio = new Audio(url);
+    const chunks: Uint8Array[] = [];
+    let started = false;
+    const reader = response.body!.getReader();
+    const stopAll = () => {
+      audio.pause();
+      void reader.cancel().catch(() => undefined);
+    };
+    signal.addEventListener("abort", stopAll, { once: true });
+    try {
+      await new Promise<void>((resolve) => source.addEventListener("sourceopen", () => resolve(), { once: true }));
+      const buffer = source.addSourceBuffer("audio/mpeg");
+      const append = (chunk: Uint8Array) =>
+        new Promise<void>((resolve, reject) => {
+          buffer.addEventListener("updateend", () => resolve(), { once: true });
+          buffer.addEventListener("error", () => reject(new Error("audio stream could not be decoded")), { once: true });
+          buffer.appendBuffer(chunk as BufferSource);
+        });
+      // Playback starts as soon as the browser has enough audio; appending must go on meanwhile (awaiting play() here
+      // before the next chunk deadlocks: found in a real Chrome run against Production, 2026-11-15).
+      let playing: Promise<void> | null = null;
+      let refused = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done || signal.aborted || refused) break;
+        if (!value?.length) continue;
+        chunks.push(value);
+        await append(value);
+        playing ??= audio.play().then(
+          () => void (started = true),
+          () => void (refused = true),
+        );
+      }
+      if (source.readyState === "open" && !refused) source.endOfStream();
+      if (playing) await playing;
+      if (refused || !started) throw new StreamNotStarted(refused ? "the browser would not start the audio" : "no audio arrived");
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve();
+        const limit = setTimeout(resolve, 30_000);
+        const end = () => (clearTimeout(limit), resolve());
+        audio.onended = end;
+        audio.onerror = end;
+        signal.addEventListener("abort", end, { once: true });
+      });
+      return new Blob(chunks as BlobPart[], { type: "audio/mpeg" });
+    } catch (e) {
+      stopAll();
+      throw e;
+    } finally {
+      signal.removeEventListener("abort", stopAll);
+      URL.revokeObjectURL(url);
+    }
+  };
 }
 
 /** Plays audio until it ends, fails or is stopped. A file that never reports its end is cut after a while. */
