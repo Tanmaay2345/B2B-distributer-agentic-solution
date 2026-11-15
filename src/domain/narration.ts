@@ -1,4 +1,4 @@
-import type { FailureReason, ProgressEvent } from "./progress-events";
+import type { FailureReason, ProgressEvent, ReadFound } from "./progress-events";
 
 /**
  * Narration (D-125, voice agent V2): what the assistant says while a document is processed, planned ONLY from the
@@ -24,8 +24,8 @@ export type NarrationLine =
   | { kind: "waiting"; ids: string[]; retryAt: string; reason: FailureReason }
   | { kind: "retry_reading"; ids: string[] }
   | { kind: "fallback"; ids: string[]; reason: FailureReason }
-  | { kind: "read_saving"; ids: string[]; sections: number | null; lines: number | null }
-  | { kind: "read"; ids: string[]; sections: number | null; lines: number | null }
+  | { kind: "read_saving"; ids: string[]; sections: number | null; lines: number | null; found?: ReadFound }
+  | { kind: "read"; ids: string[]; sections: number | null; lines: number | null; found?: ReadFound }
   | { kind: "checks"; ids: string[]; sections: number }
   | { kind: "combining"; ids: string[] }
   | { kind: "combined_saving"; ids: string[]; adopted: number; notes: number; lookAlikes: number }
@@ -81,12 +81,12 @@ export function planNarration(events: readonly ProgressEvent[], said: ReadonlySe
   const read = of("document_read")[0];
   const saving = of("saving")[0];
   if (read && (!saving || !saving.combined)) {
-    lines.push({ kind: "read", ids: [read.id], sections: read.sections, lines: read.lines });
+    lines.push({ kind: "read", ids: [read.id], sections: read.sections, lines: read.lines, found: read.found });
     take([read.id]);
   } else if (saving?.combined) {
     // Gemini's path: the read and the one save that places, checks and saves, as one update.
     const covered = ids([...(read ? [read] : []), saving]);
-    lines.push({ kind: "read_saving", ids: covered, sections: read?.sections ?? null, lines: read?.lines ?? null });
+    lines.push({ kind: "read_saving", ids: covered, sections: read?.sections ?? null, lines: read?.lines ?? null, found: read?.found });
     take(covered);
   }
 
@@ -134,6 +134,25 @@ export function planNarration(events: readonly ProgressEvent[], said: ReadonlySe
 // built from the line's facts only.
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** "A, B and C" (or "A, B aur C"). */
+const joined = (names: string[], and: string) => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} ${and} ${names[names.length - 1]}`);
+
+/**
+ * The retailer and products the reading found, by name, from the document_read event (never invented): "I found
+ * Sharma General Store, with 3 products: Parle-G Biscuits, Tata Salt and Maggi Noodles."
+ */
+function foundText(line: { sections: number | null; lines: number | null; found?: ReadFound }, lang: NarrationLang): string {
+  const f = line.found!;
+  const shops = line.sections ?? f.retailers.length;
+  const total = line.lines ?? f.products.length;
+  const more = (shown: number, all: number, en: string, hi: string, hinglish: string) => (all > shown ? (lang === "en" ? en : lang === "hi" ? hi : hinglish).replace("{n}", String(all - shown)) : "");
+  const shopNames = joined(f.retailers, lang === "en" ? "and" : lang === "hi" ? "और" : "aur") + more(f.retailers.length, shops, " and {n} more", " और {n} और", " aur {n} aur");
+  const products = f.products.length ? joined(f.products, lang === "en" ? "and" : lang === "hi" ? "और" : "aur") + more(f.products.length, total, " and {n} more", " और {n} और", " aur {n} aur") : "";
+  if (lang === "en") return `I found ${shopNames}${products ? `, with ${plural(total, "product", "products")}: ${products}` : ""}. `;
+  if (lang === "hi") return `मुझे ${shopNames} मिला${products ? `, ${total} प्रोडक्ट के साथ: ${products}` : ""}। `;
+  return `Mujhe ${shopNames} mila${products ? `, ${total} products ke saath: ${products}` : ""}. `;
+}
 const pick = (key: string, options: string[]) => {
   let h = 0;
   for (const c of key) h = (h * 31 + c.charCodeAt(0)) >>> 0;
@@ -173,7 +192,7 @@ export function narrationText(line: NarrationLine, lang: NarrationLang): string 
           ? `मुख्य रीडर ${REASON.hi[line.reason]}, इसलिए आपकी स्लिप दूसरे तरीके से पढ़ रहे हैं। मंज़ूरी से पहले आप हर वैल्यू जाँचेंगे।`
           : `Mukhya reader ${REASON.hinglish[line.reason]}, isliye aapki slip doosre tareeke se padh rahe hain. Approve karne se pehle aap har value check karenge.`;
     case "read_saving": {
-      const found = line.sections !== null ? (en ? `I found ${plural(line.sections, "shop", "shops")} and ${plural(line.lines ?? 0, "line", "lines")}. ` : h ? `${line.sections} दुकानें और ${line.lines ?? 0} लाइनें मिलीं। ` : `${line.sections} dukaan aur ${line.lines ?? 0} lines mili hain. `) : "";
+      const found = line.found && line.found.retailers.length ? foundText(line, lang) : line.sections !== null ? (en ? `I found ${plural(line.sections, "shop", "shops")} and ${plural(line.lines ?? 0, "line", "lines")}. ` : h ? `${line.sections} दुकानें और ${line.lines ?? 0} लाइनें मिलीं। ` : `${line.sections} dukaan aur ${line.lines ?? 0} lines mili hain. `) : "";
       return en
         ? `${found}Now I'm matching the shops and products with your records and saving them as drafts.`
         : h
@@ -181,6 +200,7 @@ export function narrationText(line: NarrationLine, lang: NarrationLang): string 
           : `${found}Ab dukaan aur products aapke records se mila ke draft ke roop mein save kar rahe hain.`;
     }
     case "read":
+      if (line.found && line.found.retailers.length) return foundText(line, lang).trim();
       return line.sections === null
         ? en ? "I've read the slip." : h ? "स्लिप पढ़ ली है।" : "Slip padh li hai."
         : en ? `I've read ${plural(line.sections, "shop section", "shop sections")} with ${plural(line.lines ?? 0, "line", "lines")}.` : h ? `${line.sections} दुकानों के हिस्से और ${line.lines ?? 0} लाइनें पढ़ ली हैं।` : `${line.sections} dukaanon ke section aur ${line.lines ?? 0} lines padh li hain.`;

@@ -361,7 +361,15 @@ export function fallbackDocumentReaderConfig(env: NodeJS.ProcessEnv = process.en
     console.error("OCR_MIN_CONFIDENCE must be a number above 0 and at most 1; no fallback reader is used.");
     return {};
   }
-  return { fallbackDocumentReader: ocrDocumentReader(new CloudVisionOcr({ apiKey: env.GOOGLE_CLOUD_VISION_API_KEY }), { minConfidence }) };
+  // Cost-controlled tests (2026-11-15): CLOUD_VISION_MAX_ATTEMPTS=1 turns off the adapter's one retry after a 429/5xx,
+  // so a reading sends Cloud Vision at most one request. Unset: the default (2). Anything but 1-3 is refused.
+  const attemptsRaw = env.CLOUD_VISION_MAX_ATTEMPTS?.trim();
+  const maxAttempts = attemptsRaw ? Number(attemptsRaw) : undefined;
+  if (maxAttempts !== undefined && !(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 3)) {
+    console.error("CLOUD_VISION_MAX_ATTEMPTS must be 1, 2 or 3; no fallback reader is used.");
+    return {};
+  }
+  return { fallbackDocumentReader: ocrDocumentReader(new CloudVisionOcr({ apiKey: env.GOOGLE_CLOUD_VISION_API_KEY, maxAttempts }), { minConfidence }) };
 }
 
 /** D-129: JOB_DISPATCH_MAX_STEPS (1–40) and JOB_DISPATCH_PARALLEL (1–8); anything else keeps the default. */

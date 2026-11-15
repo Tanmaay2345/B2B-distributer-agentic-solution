@@ -100,6 +100,8 @@ describe("Gemini's path (D-124)", () => {
     const after = (await s.view(b.id)).progress;
     expect(kinds(after)).toEqual(["received", "reading_started", "document_read", "saving", "saved"]);
     expect(after.find((e) => e.kind === "document_read")).toMatchObject({ reader: "primary", sections: 2, lines: 3 });
+    // Release Step 4: the names as read, for the voice agent to say as soon as the read is done.
+    expect(after.find((e) => e.kind === "document_read")).toMatchObject({ found: { retailers: ["Raju General Store", "Patel Kirana Store"], products: ["Maggi Masala 70g", "Parle-G 100g", "Tata Salt 1kg"] } });
     expect(after.find((e) => e.kind === "saving")).toMatchObject({ combined: true });
     expect(after.find((e) => e.kind === "saved")).toMatchObject({ retailers: 2, lines: 3, reader: "primary", draftsSaved: null });
     expect(kinds(after)).not.toContain("retailer_checked"); // no invented agent activity on this path

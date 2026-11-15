@@ -27,7 +27,7 @@ export type ProgressEvent =
   | (Base<"reading_started"> & { reader: Reader; retry: boolean })
   | (Base<"reading_waiting"> & { retryAt: string; reason: FailureReason })
   | (Base<"fallback_started"> & { reason: FailureReason })
-  | (Base<"document_read"> & { reader: Reader; sections: number | null; lines: number | null })
+  | (Base<"document_read"> & { reader: Reader; sections: number | null; lines: number | null; found?: ReadFound })
   | (Base<"checks_started"> & { sections: number })
   | (Base<"retailer_checked"> & { section: number; name: string | null; outcome: CheckOutcome })
   | (Base<"products_checked"> & { section: number | "unassigned"; lines: number; matched: number; lookAlike: number; outcome: "done" | "skipped" })
@@ -40,6 +40,27 @@ export type ProgressEvent =
   | Base<"cancelled">;
 
 export type ProgressEventKind = ProgressEvent["kind"];
+
+/**
+ * What the reading found, by name, so the voice agent can say it as soon as the read is done (Release Step 4,
+ * 2026-11-15: "I found Sharma General Store … Parle-G, Tata Salt and Maggi"): the first retailer names and product
+ * names as read, before any check. The organisation's own document, shown only to its own users; never a guess.
+ */
+export interface ReadFound {
+  retailers: string[];
+  products: string[];
+}
+const FOUND_RETAILERS = 3;
+const FOUND_PRODUCTS = 5;
+
+function foundIn(groups: { retailer_name?: { value?: string | null }; rows?: unknown[] }[]): ReadFound {
+  const named = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 60) : null);
+  const productOf = (r: unknown) => named((r as { product_name?: { value?: unknown } } | null)?.product_name?.value);
+  return {
+    retailers: groups.map((g) => named(g.retailer_name?.value)).filter((n): n is string => n !== null).slice(0, FOUND_RETAILERS),
+    products: groups.flatMap((g) => (g.rows ?? []).map(productOf)).filter((n): n is string => n !== null).slice(0, FOUND_PRODUCTS),
+  };
+}
 interface Base<K extends string> {
   id: string;
   kind: K;
@@ -152,7 +173,7 @@ function jobEvents(job: { job: DocumentJob; steps: JobStep[] }, id: (...p: (stri
       const groups = out?.result?.output?.retailer_groups;
       if (out?.result && s.finishedAt) {
         const lines = (groups ?? []).reduce((n, g) => n + (g.rows?.length ?? 0), 0) + (out.result.output?.unassigned_rows?.length ?? 0);
-        add({ id: id(s.id, "done"), kind: "document_read", at: s.finishedAt, reader, sections: groups?.length ?? null, lines });
+        add({ id: id(s.id, "done"), kind: "document_read", at: s.finishedAt, reader, sections: groups?.length ?? null, lines, found: foundIn(groups ?? []) });
       }
       continue;
     }

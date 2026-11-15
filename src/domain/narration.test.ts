@@ -25,6 +25,30 @@ const read = ev("document_read", { reader: "primary", sections: 2, lines: 3 });
 const saving = ev("saving", { combined: true });
 const saved = ev("saved", { retailers: 2, lines: 3, needsAttention: 1, draftsSaved: 2, reader: "primary" });
 
+describe("what was found, by name (Release Step 4, 2026-11-15)", () => {
+  const found = { retailers: ["Sharma General Store"], products: ["Parle-G Biscuits", "Tata Salt", "Maggi Noodles"] };
+  it("the read names the retailer and its products, from the event, in each language", () => {
+    const fb = ev("document_read", { reader: "fallback", sections: 1, lines: 3, found });
+    const [line] = planNarration([fb], new Set());
+    expect(line.kind).toBe("read");
+    expect(narrationText(line, "en")).toBe("I found Sharma General Store, with 3 products: Parle-G Biscuits, Tata Salt and Maggi Noodles.");
+    expect(narrationText(line, "hinglish")).toBe("Mujhe Sharma General Store mila, 3 products ke saath: Parle-G Biscuits, Tata Salt aur Maggi Noodles.");
+    expect(narrationText(line, "hi")).toContain("Sharma General Store");
+  });
+
+  it("Gemini's path says the names before 'matching and saving'; more than shown is counted, never invented", () => {
+    const many = ev("document_read", { reader: "primary", sections: 4, lines: 9, found: { retailers: ["A Store", "B Store", "C Store"], products: ["P1", "P2", "P3", "P4", "P5"] } });
+    const lines = planNarration([received, reading, many, saving], new Set());
+    const text = narrationText(lines.find((l) => l.kind === "read_saving")!, "en");
+    expect(text).toMatch(/^I found A Store, B Store and C Store and 1 more, with 9 products: P1, P2, P3, P4 and P5 and 4 more\. Now I'm matching/);
+  });
+
+  it("without names (an older event) the counts are said as before", () => {
+    const [line] = planNarration([ev("document_read", { reader: "fallback", sections: 2, lines: 3 })], new Set());
+    expect(narrationText(line, "en")).toBe("I've read 2 shop sections with 3 lines.");
+  });
+});
+
 describe("planning (D-125)", () => {
   it("Gemini's path: the start, then reading-checking-saving as ONE update, then saved", () => {
     expect(listen([[received, reading], [read, saving], [saved]])).toEqual([["start"], ["read_saving"], ["saved"]]);

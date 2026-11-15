@@ -259,6 +259,24 @@ describe("configuration (D-122)", () => {
     expect(on.fallbackDocumentReader).toMatchObject({ kind: "ocr", provider: "google-cloud-vision" });
     expect(JSON.stringify((console.error as unknown as { mock: { calls: unknown[] } }).mock.calls)).not.toContain(KEY);
   });
+
+  it("CLOUD_VISION_MAX_ATTEMPTS=1: a 503 is not retried — exactly one request per reading (cost-controlled test)", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => (calls++, json(googleError(503, "UNAVAILABLE"), 503))));
+    try {
+      const base = { FALLBACK_READER: "cloud-vision", GOOGLE_CLOUD_VISION_API_KEY: KEY };
+      for (const bad of ["0", "4", "1.5", "one"]) expect(fallbackDocumentReaderConfig(env({ ...base, CLOUD_VISION_MAX_ATTEMPTS: bad }))).toEqual({});
+      const one = fallbackDocumentReaderConfig(env({ ...base, CLOUD_VISION_MAX_ATTEMPTS: "1" })).fallbackDocumentReader!;
+      await expect(one.read({ bytes: PNG, mimeType: "image/png", beforeRequest: async () => {} })).rejects.toMatchObject({ category: "provider_unavailable" });
+      expect(calls).toBe(1);
+      calls = 0;
+      const dflt = fallbackDocumentReaderConfig(env(base)).fallbackDocumentReader!;
+      await expect(dflt.read({ bytes: PNG, mimeType: "image/png", beforeRequest: async () => {} })).rejects.toMatchObject({ category: "provider_unavailable" });
+      expect(calls).toBe(2); // unset: the default one retry
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }, 20_000);
 });
 
 describe("end to end in a document job (D-121 + D-122)", () => {
