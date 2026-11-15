@@ -5,6 +5,7 @@ import { compareLine, doneMessage, integrationCounts, nextQuestion, understandDo
 import { productNamesAlike, retailerNamesAlike } from "./names";
 import { summariseRetailers } from "./retailers";
 import type { Batch } from "./types";
+import { settleUnderstanding } from "./review";
 import { validateReview } from "./validation";
 
 let n = 0;
@@ -52,6 +53,18 @@ describe("where a retailer section belongs", () => {
     const q = nextQuestion(r)!;
     expect(q.text).toContain("“Raju Store” the same store as “Raju General Store”");
     expect(q.options.map((o) => o.choice)).toEqual([{ kind: "known", name: "Raju General Store" }, { kind: "new" }]);
+  });
+
+  it("an answered look-alike counts as a new retailer only when the answer was \"a different store\" (Production E2E 2026-11-15)", () => {
+    const r = understood(output([[f("present", "Raju Store"), [row("Maggi")]], [f("present", "Om Sai Traders"), [row("Colgate")]]]), context(["Raju General Store"]));
+    expect(integrationCounts(r).newRetailers).toBe(1); // only Om Sai Traders before the answer
+    const answer = (name: string) => {
+      const groupId = r.groups[0].id;
+      const named = { ...r, groups: r.groups.map((g) => (g.id === groupId ? { ...g, retailerName: { ...g.retailerName, status: "present" as const, value: name, raw: name } } : g)) };
+      return settleUnderstanding(named, { op: "set_group_field", groupId, field: "retailerName", status: "present", value: name } as Parameters<typeof settleUnderstanding>[1]);
+    };
+    expect(integrationCounts(answer("Raju Store")).newRetailers).toBe(2); // "No, it's a different store"
+    expect(integrationCounts(answer("Raju General Store")).newRetailers).toBe(1); // "Yes, Raju General Store"
   });
 
   it("an unclear or missing name asks, and offers the stores on record", () => {

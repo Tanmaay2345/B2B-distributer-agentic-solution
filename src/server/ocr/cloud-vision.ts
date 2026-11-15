@@ -179,9 +179,9 @@ export class CloudVisionOcr implements OcrReader {
 
   /** What the person sees. Never the key; Google's own text only for a 400 (it names what was wrong). */
   private toError(d: ProviderErrorDetails, category: ExtractionFailureCategory): ExtractionError {
-    console.error("cloud vision error:", JSON.stringify({ httpStatus: d.httpStatus, status: d.status, bodyKind: d.bodyKind, errorName: d.errorName, causeCodes: d.causeCodes, retryAfterSeconds: d.retryAfterSeconds }));
+    console.error("cloud vision error:", JSON.stringify({ httpStatus: d.httpStatus, status: d.status, reasons: d.reasons ?? [], bodyKind: d.bodyKind, errorName: d.errorName, causeCodes: d.causeCodes, retryAfterSeconds: d.retryAfterSeconds }));
     const s = d.httpStatus;
-    if (s === 401 || s === 403) return new ExtractionError("The fallback reader (Cloud Vision) rejected the server's credentials. Check GOOGLE_CLOUD_VISION_API_KEY and that the Vision API is enabled. Enter the order manually meanwhile.", category);
+    if (s === 401 || s === 403) return new ExtractionError(`The fallback reader (Cloud Vision) rejected the server's credentials${d.reasons?.length ? ` (Google: ${d.reasons.join(", ")})` : ""}. Check GOOGLE_CLOUD_VISION_API_KEY and that the Vision API is enabled. Enter the order manually meanwhile.`, category);
     if (s === 429) return new ExtractionError(category === "quota_exhausted" ? "The fallback reader's (Cloud Vision) quota is used up. Enter the order manually." : "The fallback reader (Cloud Vision) is rate-limited. Retry in a few minutes, or enter the order manually.", category);
     if (s === 400) return new ExtractionError(`The fallback reader (Cloud Vision) could not process this file: ${(d.message ?? "invalid request").slice(0, 200)}`, category);
     if (s !== null && s >= 500) return new ExtractionError(`The fallback reader (Cloud Vision) is temporarily unavailable (${s}). Retry later, or enter the order manually.`, category);

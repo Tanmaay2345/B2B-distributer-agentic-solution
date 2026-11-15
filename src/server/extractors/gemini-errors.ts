@@ -34,6 +34,12 @@ export interface ProviderErrorDetails {
    * JSON, an HTML page, plain text, or nothing. Tells a model-capacity 503 from one sent by a proxy or front end.
    */
   bodyKind: ErrorBodyKind | null;
+  /**
+   * Google's machine-readable reasons from google.rpc.ErrorInfo details (e.g. SERVICE_DISABLED, BILLING_DISABLED,
+   * API_KEY_SERVICE_BLOCKED, API_KEY_IP_ADDRESS_BLOCKED): upper-case codes only, never the key or the message
+   * (Production E2E 2026-11-15: a Cloud Vision 403 said only PERMISSION_DENIED, which has several causes).
+   */
+  reasons?: string[];
 }
 
 export type ErrorBodyKind = "google_error" | "json_other" | "html" | "text" | "empty";
@@ -81,11 +87,14 @@ export function providerErrorFromBody(body: unknown, httpStatus: number | null, 
   const parsed = typeof body === "string" ? safeJson(body) : body;
   const e = envelope(parsed);
   const quota: QuotaViolation[] = [];
+  const reasons: string[] = [];
   let retryDelay: number | null = null;
   for (const d of Array.isArray(e?.details) ? e!.details : []) {
     const detail = obj(d);
     const type = str(detail?.["@type"]) ?? "";
     if (type.endsWith("google.rpc.RetryInfo")) retryDelay = durationSeconds(detail?.retryDelay);
+    const reason = type.endsWith("google.rpc.ErrorInfo") ? str(detail?.reason) : null;
+    if (reason && /^[A-Z][A-Z0-9_]{2,60}$/.test(reason) && reasons.length < 3) reasons.push(reason);
     if (type.endsWith("google.rpc.QuotaFailure") && Array.isArray(detail?.violations)) {
       for (const v of detail.violations) {
         const viol = obj(v);
@@ -111,6 +120,7 @@ export function providerErrorFromBody(body: unknown, httpStatus: number | null, 
     errorName: null,
     causeCodes: [],
     bodyKind: bodyKindOf(body, parsed, e !== null),
+    ...(reasons.length ? { reasons } : {}),
   };
 }
 

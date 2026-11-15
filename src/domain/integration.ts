@@ -259,5 +259,17 @@ export function doneMessage(review: ReviewState): string {
 export function integrationCounts(review: ReviewState) {
   const all = Object.values(review.understanding?.comparisons ?? {});
   const count = (k: LineComparison["kind"]) => all.filter((c) => c.kind === k).length;
-  return { added: count("new"), changed: count("differs"), same: count("same"), similar: count("similar"), newRetailers: (review.understanding?.placements ?? []).filter((p) => p.decision === "new").length };
+  return { added: count("new"), changed: count("differs"), same: count("same"), similar: count("similar"), newRetailers: (review.understanding?.placements ?? []).filter((p) => isNewRetailer(review, p)).length };
+}
+
+/**
+ * A retailer the document adds: read as new, or asked about and answered with a name that is none of the look-alikes
+ * on record ("No, it's a different store"). Answering "Yes, <name on record>" renames the section to that name, so it
+ * is not counted (found in Production E2E 2026-11-15: an answered "different store" was left out of the count).
+ */
+function isNewRetailer(review: ReviewState, p: RetailerPlacement): boolean {
+  if (p.decision === "new") return true;
+  if (p.decision !== "needs_choice" || !p.answered) return false;
+  const name = review.groups.find((g) => g.id === p.groupId)?.retailerName.value;
+  return Boolean(name) && !p.candidates.some((c) => retailerKey(c) === retailerKey(name!));
 }

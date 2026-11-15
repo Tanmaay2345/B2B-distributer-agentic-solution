@@ -169,6 +169,18 @@ describe("failures and retries (D-122)", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("a 403 names Google's reason (ErrorInfo) in the message and the log, never the key (Production E2E 2026-11-15)", async () => {
+    const body = { error: { code: 403, status: "PERMISSION_DENIED", message: "Cloud Vision API has not been used in project 123 before or it is disabled.", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "SERVICE_DISABLED", domain: "googleapis.com", metadata: { consumer: "projects/123", service: "vision.googleapis.com" } }] } };
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void logged.push(a.map(String).join(" ")));
+    const { ocr, sent } = client([json(body, 403)]);
+    await expect((await readWith(ocr)).run).rejects.toMatchObject({ category: "credentials", message: expect.stringContaining("(Google: SERVICE_DISABLED)") });
+    expect(sent).toHaveLength(1);
+    expect(logged.join("\n")).toContain('"reasons":["SERVICE_DISABLED"]');
+    expect(logged.join("\n")).not.toContain("fake");
+    spy.mockRestore();
+  });
+
   it("no answer in time: the request is cancelled, retried once, then provider_timeout", async () => {
     const { ocr, sent } = client(["hang"], { timeoutMs: 20 });
     const r = await readWith(ocr);
