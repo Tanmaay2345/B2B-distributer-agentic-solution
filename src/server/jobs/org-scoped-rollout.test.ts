@@ -81,6 +81,18 @@ describe("DOCUMENT_JOBS_ORGS (D-146)", () => {
     expect(gemini.calls).toBe(2);
   });
 
+  it("starting a reading returns its job id for the Retailer page (null on the inline path) (2026-11-15)", async () => {
+    const { service } = setup({ jobOrgs: ["org-synthetic"] });
+    for (const [org, expectJob] of [["org-synthetic", true], ["org-customer", false]] as const) {
+      const s = service.forActor({ userId: `u-${org}`, orgId: org });
+      const b = await s.upload({ bytes: PNG(org.length + 40), originalName: "slip.png" });
+      const started = await s.startReading(b.id, { allowPaid: true });
+      if (expectJob) expect(started.jobId).toBe((await s.jobs(b.id))[0].id);
+      else expect(started.jobId).toBeNull();
+      await started.finish();
+    }
+  });
+
   it("an organisation reading inline still gets the immediate Cloud Vision fallback (D-139) while others use jobs", async () => {
     const { read, gemini, vision } = setup({ jobOrgs: ["org-synthetic"], faultOrgs: ["org-customer-test"] });
     const r = await read("org-customer-test", "s02__fail_gemini_503__.png", 3);

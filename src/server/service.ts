@@ -748,10 +748,11 @@ export class BatchService {
         if (this.jobsEnabledFor(actor.orgId)) {
           // D-117: the reading becomes a durable job; `finish` works through its steps, and anyone can resume it later.
           const { started, job } = await this.enqueueReading(actor, batchId);
-          return { batch: started, finish: async () => (await this.runner.runJob(job.id), (await this.deps.repo.getBatch(batchId))!) };
+          // The job id travels with the document to the Retailer page (`&job=`), so the page follows this job.
+          return { batch: started, jobId: job.id as string | null, finish: async () => (await this.runner.runJob(job.id), (await this.deps.repo.getBatch(batchId))!) };
         }
         const { started, reservationId } = await this.beginReading(actor, batchId);
-        return { batch: started, finish: () => this.finishExtraction(started, reservationId) };
+        return { batch: started, jobId: null as string | null, finish: () => this.finishExtraction(started, reservationId) };
       },
       /** The document's reading jobs, newest first (D-117): states and attempts only, no claim ids. */
       jobs: async (batchId: string): Promise<JobSummary[]> => {

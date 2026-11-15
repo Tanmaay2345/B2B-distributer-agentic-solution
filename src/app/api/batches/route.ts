@@ -34,7 +34,7 @@ export async function POST(request: Request) {
     try {
       const started = await service.startReading(batch.id, { allowPaid: true });
       after(() => started.finish().catch((err) => console.error("background extraction", err instanceof Error ? err.message : "unknown")));
-      return { batchId: batch.id, status: started.batch.status };
+      return { batchId: batch.id, status: started.batch.status, ...(started.jobId ? { jobId: started.jobId } : {}) };
     } catch (e) {
       if (!(e instanceof ServiceError)) console.error("reading not started", e instanceof Error ? e.message : "unknown");
       const refused = e instanceof ServiceError ? { code: e.code, message: e.message, ...(e.details?.retryAt ? { retryAt: e.details.retryAt } : {}) } : { code: "READ_NOT_STARTED", message: "Reading could not be started." };

@@ -76,7 +76,7 @@ export function UploadPanel({
   onUploaded?: (batchId: string | null) => void;
   pollMs?: number;
   /** The server started reading the upload (D-083): the page moves to where the document is shown being organised. */
-  onReadingStarted?: (batchId: string) => void;
+  onReadingStarted?: (batchId: string, jobId?: string | null) => void;
 }) {
   const [state, setState] = useState<State>(initialBatchId ? { step: "tracking", batchId: initialBatchId, doc: null, pollError: null } : { step: "empty" });
   const [over, setOver] = useState(false);
@@ -108,14 +108,14 @@ export function UploadPanel({
     try {
       const data = (await deps.upload(file, (f) =>
         setState((s) => (s.step === "uploading" && s.file === file ? { ...s, progress: f } : s)),
-      )) as { batchId?: unknown; status?: unknown; readRefused?: { code?: string; message: string } } | null;
+      )) as { batchId?: unknown; status?: unknown; jobId?: unknown; readRefused?: { code?: string; message: string } } | null;
       if (!data || typeof data.batchId !== "string" || !data.batchId) {
         // The server answered, but not with a document id: the file may or may not have been stored.
         setState({ step: "upload_failed", file, error: { code: "MALFORMED", message: "The server's reply could not be understood. The file may already be saved — check Documents before uploading it again." } });
         return;
       }
       setState({ step: "tracking", batchId: data.batchId, doc: null, pollError: null, refused: data.readRefused });
-      if (data.status === "extracting" && onReadingStarted) onReadingStarted(data.batchId);
+      if (data.status === "extracting" && onReadingStarted) onReadingStarted(data.batchId, typeof data.jobId === "string" ? data.jobId : null);
       else onUploaded?.(data.batchId);
     } catch (e) {
       const err = e as ApiError;

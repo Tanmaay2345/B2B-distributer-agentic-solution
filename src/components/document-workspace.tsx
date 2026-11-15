@@ -15,6 +15,7 @@ import { feedbackCells, type FeedbackCell, type FeedbackCells } from "@/componen
 import { RELOAD_CODES } from "@/components/workflow";
 import { navigationHref } from "@/components/workspace-command";
 import { placedRetailers } from "@/domain/integration";
+import { AgentActivity } from "@/components/agent-activity";
 import { AgentApplying, AgentReading, AgentReviewing, AgentStopped, AgentTitle } from "@/components/agent-table";
 import { VoiceStage } from "@/components/voice-stage";
 import { IDLE_SCENE, type VoiceScene } from "@/components/voice-scene";
@@ -46,14 +47,15 @@ const readingSince = (batch: Batch) => batch.extraction?.progress?.since ?? batc
  * every other part — proposals, confirmation, approval, undo, activity — is the same code.
  * `integrating` (D-083, right after an upload) shows the document being understood and organised into these tables.
  */
-export function DocumentWorkspace({ id, mode = "review", integrating = false, initial }: { id: string; mode?: "review" | "conversation"; integrating?: boolean; initial?: WorkspaceData }) {
+export function DocumentWorkspace({ id, mode = "review", integrating = false, jobId = null, initial }: { id: string; mode?: "review" | "conversation"; integrating?: boolean; jobId?: string | null; initial?: WorkspaceData }) {
   const router = useRouter();
   const base = `/api/batches/${id}`;
   const [view, setView] = useState<BatchView | null>(initial?.view ?? null);
   // D-125: spoken progress from the server's events; it keeps running when the page moves on, to say the ending once.
   // D-126: the assistant's voice when the server has one (Gnani), the browser's otherwise.
   const [speaker] = useState(() => serviceSpeaker());
-  const narration = useNarration({ documentId: id, events: view?.progress ?? NO_EVENTS, speaker });
+  // Right after an upload the Retailer page is where the reading is followed: the voice starts by itself (see autoStart).
+  const narration = useNarration({ documentId: id, events: view?.progress ?? NO_EVENTS, speaker, autoStart: integrating });
   // D-127: questions while it is processed — transcribed like a command, answered from the stored progress (read-only).
   const asking = useAsk(narration, {
     transcribe: async (audio) => {
@@ -620,6 +622,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
       {flow.phase === "reading" ? (
         <>
           <AgentReading key={readingSince(batch)} fileName={batch.document.originalName} startedAt={readingSince(batch)} unreachable={unreachable} stage={batch.extraction?.progress?.stage} events={view?.progress} />
+          <AgentActivity events={view?.progress ?? NO_EVENTS} jobId={jobId} />
           {connection?.lost && (
             <p className="agent-status" data-poll-state="lost">
               Still no answer from the server. Nothing has changed on your document.{" "}
@@ -628,7 +631,11 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, in
           )}
         </>
       ) : flow.phase === "processed" ? (
-        <AgentReading fileName={batch.document.originalName} startedAt={batch.updatedAt} unreachable={false} stage="done" />
+        <>
+          <AgentReading fileName={batch.document.originalName} startedAt={batch.updatedAt} unreachable={false} stage="done" />
+          {/* A reading done within seconds still shows what each agent did (2026-11-15). */}
+          <AgentActivity events={view?.progress ?? NO_EVENTS} jobId={jobId} />
+        </>
       ) : flow.phase === "reviewing" && batch.review ? (
         <AgentReviewing review={batch.review} issues={issues} step={flow.reviewStep} />
       ) : flow.phase === "failed" ? (

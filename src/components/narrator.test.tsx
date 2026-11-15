@@ -31,8 +31,8 @@ function fakeSpeaker(available = true) {
   };
   return speaker;
 }
-function Harness({ events, speaker, id = "b" }: { events: ProgressEvent[]; speaker: Speaker; id?: string }) {
-  const narration = useNarration({ documentId: id, events, speaker });
+function Harness({ events, speaker, id = "b", autoStart = false }: { events: ProgressEvent[]; speaker: Speaker; id?: string; autoStart?: boolean }) {
+  const narration = useNarration({ documentId: id, events, speaker, autoStart });
   return <NarrationControl narration={narration} />;
 }
 const settle = async () => act(async () => void vi.advanceTimersByTime(NARRATION_SETTLE_MS + 10));
@@ -48,6 +48,21 @@ afterEach(() => {
 });
 
 describe("the voice control (D-125)", () => {
+  it("right after an upload (autoStart) it speaks without a click; not remembered as a choice; an earlier 'off' wins (2026-11-15)", async () => {
+    const speaker = fakeSpeaker();
+    render(<Harness events={[received, reading]} speaker={speaker} autoStart />);
+    await settle();
+    expect(speaker.said).toHaveLength(1);
+    expect(localStorage.getItem(NARRATION_KEY)).toBeNull();
+    expect(screen.getByRole("button", { name: "Voice updates: on" })).toBeTruthy();
+    cleanup();
+    localStorage.setItem(NARRATION_KEY, "off");
+    const quiet = fakeSpeaker();
+    render(<Harness events={[received, reading]} speaker={quiet} id="b3" autoStart />);
+    await settle();
+    expect(quiet.said).toEqual([]);
+  });
+
   it("off until turned on; the choice is remembered on this device", async () => {
     const speaker = fakeSpeaker();
     render(<Harness events={[received, reading]} speaker={speaker} />);

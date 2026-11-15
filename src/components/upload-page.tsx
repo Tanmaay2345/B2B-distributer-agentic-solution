@@ -29,7 +29,7 @@ export function UploadPage({ doc }: { doc: string | null }) {
       deps={deps}
       initialBatchId={doc}
       onUploaded={(id) => router.replace(id ? `/?doc=${encodeURIComponent(id)}` : UPLOAD_HREF, { scroll: false })}
-      onReadingStarted={(id) => router.push(integrateHref(id))}
+      onReadingStarted={(id, jobId) => router.push(integrateHref(id, jobId))}
       onReadDone={(id) => router.push(integrateHref(id))}
     />
   );

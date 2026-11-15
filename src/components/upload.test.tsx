@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { integrateHref } from "./opening";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -185,8 +186,20 @@ describe("upload screen", () => {
     const { input, user } = setup(deps, { onReadingStarted });
     await user.upload(input, file("slip.jpg", "image/jpeg"));
     await user.click(screen.getByRole("button", { name: "Upload" }));
-    await waitFor(() => expect(onReadingStarted).toHaveBeenCalledWith("b9"));
+    await waitFor(() => expect(onReadingStarted).toHaveBeenCalledWith("b9", null));
     expect(deps.read).not.toHaveBeenCalled(); // no click, and no second read
+  });
+
+  it("hands the job id to the Retailer page with the document id (2026-11-15)", async () => {
+    const deps = fakeDeps();
+    deps.upload.mockResolvedValueOnce({ batchId: "b10", status: "extracting", jobId: "job-81" });
+    const onReadingStarted = vi.fn();
+    const { input, user } = setup(deps, { onReadingStarted });
+    await user.upload(input, file("slip.jpg", "image/jpeg"));
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    await waitFor(() => expect(onReadingStarted).toHaveBeenCalledWith("b10", "job-81"));
+    expect(integrateHref("b10", "job-81")).toBe("/retailers/documents/b10?integrate=1&job=job-81");
+    expect(integrateHref("b10")).toBe("/retailers/documents/b10?integrate=1");
   });
 
   it("at the reading limit it says so with when to retry, never a success, and leaves manual entry open", async () => {

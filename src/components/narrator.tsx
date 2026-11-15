@@ -190,10 +190,15 @@ export interface Narration {
   say(text: string, lang: NarrationLang): Promise<void>;
 }
 
-export function useNarration({ documentId, events, speaker, settleMs = NARRATION_SETTLE_MS }: { documentId: string; events: readonly ProgressEvent[]; speaker: Speaker; settleMs?: number }): Narration {
+/**
+ * `autoStart` (Retailer page right after an upload, 2026-11-15): with no choice remembered on this device, the voice
+ * starts by itself, since the upload click was the person's own action; it is not remembered as their choice, and an
+ * earlier "off" always wins.
+ */
+export function useNarration({ documentId, events, speaker, settleMs = NARRATION_SETTLE_MS, autoStart = false }: { documentId: string; events: readonly ProgressEvent[]; speaker: Speaker; settleMs?: number; autoStart?: boolean }): Narration {
   const [choice, setChoice] = useState<"on" | "off" | null>(() => {
     const v = read("local", NARRATION_KEY);
-    return v === "on" || v === "off" ? v : null;
+    return v === "on" || v === "off" ? v : autoStart ? "on" : null;
   });
   const on = choice === "on";
   const [held, setHeld] = useState(false);
