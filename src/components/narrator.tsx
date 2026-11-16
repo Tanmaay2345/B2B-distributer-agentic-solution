@@ -296,6 +296,11 @@ export interface Narration {
   say(text: string, lang: NarrationLang): Promise<void>;
 }
 
+/** The narration's language on this device (the assistant's language choice; Hinglish by default). */
+export function narrationLanguage(): NarrationLang {
+  return narrationLang(read("local", LANGUAGE_KEY));
+}
+
 /**
  * `autoStart` (Retailer page right after an upload, 2026-11-15): with no choice remembered on this device, the voice
  * starts by itself, since the upload click was the person's own action; it is not remembered as their choice, and an

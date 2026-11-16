@@ -255,3 +255,19 @@ export function narrationText(line: NarrationLine, lang: NarrationLang): string 
 export function narrationLang(reply: string | null | undefined): NarrationLang {
   return reply === "en" ? "en" : reply === "hi" ? "hi" : "hinglish";
 }
+
+/**
+ * Said once when the Retailer page is opened for a file that was already stored (D-149, 2026-11-16): the same words
+ * as the page's notice, in the narration's language. Nothing was read again; no job was created.
+ */
+export function existingDocumentNotice(reason: "duplicate" | "lost_answer", lang: NarrationLang): string {
+  if (reason === "duplicate") {
+    if (lang === "en") return "This file was uploaded before, so I did not read it or add it again. This is that document.";
+    if (lang === "hi") return "यह फ़ाइल पहले ही अपलोड हो चुकी है, इसलिए मैंने इसे दोबारा नहीं पढ़ा। यह वही दस्तावेज़ है।";
+    return "Yeh file pehle hi upload ho chuki hai, isliye maine ise dobara nahi padha. Yeh wahi document hai.";
+  }
+  if (lang === "en") return "Your earlier upload had already arrived, so nothing was uploaded twice. This is that document.";
+  if (lang === "hi") return "आपका पिछला अपलोड पहले ही पहुँच गया था, इसलिए कुछ भी दो बार अपलोड नहीं हुआ। यह वही दस्तावेज़ है।";
+  return "Aapka pichhla upload pehle hi pahunch gaya tha, isliye kuch bhi do baar upload nahi hua. Yeh wahi document hai.";
+}
+

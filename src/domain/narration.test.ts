@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_LINES, narrationLang, narrationText, planNarration, type NarrationLine } from "./narration";
+import { MAX_LINES, existingDocumentNotice, narrationLang, narrationText, planNarration, type NarrationLine } from "./narration";
 import type { ProgressEvent } from "./progress-events";
 
 /** D-125: narration planned from progress events only, each event said once, as few combined updates. */
@@ -146,3 +146,13 @@ describe("wording (D-125)", () => {
     expect(narrationText({ kind: "waiting", ids: ["w"], retryAt: "2026-11-13T09:04:00.000Z", reason: "busy" }, "en")).toMatch(/^The reader is very busy right now\. I'll try again at .+, and if it's still busy I'll read it another way\.$/);
   });
 });
+
+describe("the already-uploaded notice (D-149)", () => {
+  it("says the file was not read again, in each language", () => {
+    expect(existingDocumentNotice("duplicate", "en")).toBe("This file was uploaded before, so I did not read it or add it again. This is that document.");
+    expect(existingDocumentNotice("duplicate", "hinglish")).toMatch(/pehle hi upload ho chuki hai.*dobara nahi padha/);
+    expect(existingDocumentNotice("duplicate", "hi")).toMatch(/पहले ही अपलोड/);
+    expect(existingDocumentNotice("lost_answer", "en")).toMatch(/nothing was uploaded twice/);
+  });
+});
+

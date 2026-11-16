@@ -32,7 +32,8 @@ import { ConversationPanel, type HeardLanguage, type LanguageExtra } from "@/com
 import { openMicrophoneFromClick } from "@/components/microphone-permission";
 import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversation-text";
 import { fieldAnchor } from "@/components/review";
-import { NarrationControl, serviceSpeaker, useAsk, useNarration } from "@/components/narrator";
+import { NarrationControl, narrationLanguage, serviceSpeaker, useAsk, useNarration } from "@/components/narrator";
+import { existingDocumentNotice } from "@/domain/narration";
 
 const NO_EVENTS: never[] = [];
 /** Refresh while the document is being read. An "uploaded" document is not being read (uploads do not start reading). */
@@ -58,6 +59,20 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
   const [speaker] = useState(() => serviceSpeaker());
   // Right after an upload the Retailer page is where the reading is followed: the voice starts by itself (see autoStart).
   const narration = useNarration({ documentId: id, events: view?.progress ?? NO_EVENTS, speaker, autoStart: integrating });
+  // D-149: opened for a file already stored, the voice says so once (this tab), before anything else it says.
+  useEffect(() => {
+    if (!arrivedExisting || !narration.on) return;
+    const key = `existing-notice:${id}`;
+    try {
+      if (window.sessionStorage.getItem(key) === "1") return;
+      window.sessionStorage.setItem(key, "1");
+    } catch {
+      // blocked storage: at worst said again after a reload
+    }
+    const lang = narrationLanguage();
+    void narration.say(existingDocumentNotice(arrivedExisting, lang), lang);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per arrival: `say` changes identity with the speaker only
+  }, [arrivedExisting, narration.on, id]);
   // D-127: questions while it is processed — transcribed like a command, answered from the stored progress (read-only).
   const asking = useAsk(narration, {
     transcribe: async (audio) => {

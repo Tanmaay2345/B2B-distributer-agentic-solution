@@ -102,6 +102,30 @@ describe("a document's screen", () => {
     expect(calls.filter((c) => c.method === "POST")).toEqual([]);
   });
 
+  it("arriving from a duplicate upload, the voice says the notice once, through the speech service, and reads nothing", async () => {
+    const spoken: string[] = [];
+    answer = async (url, method) => {
+      if (url.startsWith("/api/voice/speech")) return new Response(new Blob([new Uint8Array([1])], { type: "audio/mpeg" }), { status: 200 });
+      return ok(method === "GET" && url.endsWith("/b1") ? workspace().view : { proposals: [], closed: [], events: [] });
+    };
+    const realFetch = globalThis.fetch as unknown as (u: string, i?: RequestInit) => Promise<Response>;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).startsWith("/api/voice/speech")) spoken.push(JSON.parse(String(init?.body)).text);
+      return realFetch(url, init);
+    }));
+    sessionStorage.clear();
+    const { unmount } = render(<DocumentWorkspace id="b1" initial={workspace()} integrating existing="duplicate" />);
+    await waitFor(() => expect(spoken.some((t) => /pehle hi upload ho chuki hai|uploaded before/.test(t))).toBe(true));
+    expect(calls.filter((c) => c.method === "POST" && !c.url.startsWith("/api/voice/")).length).toBe(0);
+    unmount();
+    // Said once in this tab: opening it again does not repeat it.
+    const before = spoken.length;
+    render(<DocumentWorkspace id="b1" initial={workspace()} integrating existing="duplicate" />);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(spoken.filter((t) => /pehle hi upload ho chuki hai|uploaded before/.test(t)).length).toBe(1);
+    expect(spoken.length).toBe(before);
+  });
+
   it("opens from what it was given: no second round of requests", async () => {
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     await new Promise((r) => setTimeout(r, 20));
