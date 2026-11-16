@@ -30,6 +30,7 @@ export function UploadPage({ doc }: { doc: string | null }) {
       initialBatchId={doc}
       onUploaded={(id) => router.replace(id ? `/?doc=${encodeURIComponent(id)}` : UPLOAD_HREF, { scroll: false })}
       onReadingStarted={(id, jobId) => router.push(integrateHref(id, jobId))}
+      onExisting={(id, reason) => router.push(integrateHref(id, null, reason))}
       onReadDone={(id) => router.push(integrateHref(id))}
     />
   );

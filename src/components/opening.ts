@@ -28,6 +28,7 @@ export const DOCUMENTS_HREF = "/documents";
 export const documentHref = (batchId: string) => `${RETAILERS_HREF}/documents/${encodeURIComponent(batchId)}`;
 /** The same tables, right after an upload: the document is shown being understood and organised (D-083). */
 /** Right after an upload: the Retailer page shows the reading; `jobId` (when the reading is a job) keeps the page on that job across a refresh. */
-export const integrateHref = (batchId: string, jobId?: string | null) => `${documentHref(batchId)}?integrate=1${jobId ? `&job=${encodeURIComponent(jobId)}` : ""}`;
+export const integrateHref = (batchId: string, jobId?: string | null, existing?: "duplicate" | "lost_answer") =>
+  `${documentHref(batchId)}?integrate=1${jobId ? `&job=${encodeURIComponent(jobId)}` : ""}${existing ? `&existing=${existing}` : ""}`;
 /** The conversational workspace for one document (D-075): the assistant beside its retailer tables. */
 export const conversationHref = (batchId: string) => `/assistant/documents/${encodeURIComponent(batchId)}`;

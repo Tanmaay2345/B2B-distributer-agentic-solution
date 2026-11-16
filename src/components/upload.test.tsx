@@ -166,6 +166,21 @@ describe("upload screen", () => {
     expect(deps.status).toHaveBeenCalledWith("b1");
   });
 
+  it("on the Upload page a duplicate goes on to the existing document's Retailer page (2026-11-16 regression): no read, no second document", async () => {
+    const deps = fakeDeps();
+    deps.upload.mockRejectedValueOnce(new ApiError("DUPLICATE_DOCUMENT", "This exact document has already been uploaded.", { batchId: "old-7" }));
+    const onExisting = vi.fn();
+    const onReadingStarted = vi.fn();
+    const { input, user, onUploaded } = setup(deps, { onExisting, onReadingStarted });
+    await user.upload(input, file("slip.jpg", "image/jpeg"));
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    await waitFor(() => expect(onExisting).toHaveBeenCalledWith("old-7", "duplicate"));
+    expect(onUploaded).not.toHaveBeenCalled();
+    expect(onReadingStarted).not.toHaveBeenCalled();
+    expect(deps.read).not.toHaveBeenCalled();
+    expect(integrateHref("old-7", null, "duplicate")).toBe("/retailers/documents/old-7?integrate=1&existing=duplicate");
+  });
+
   it("a duplicate file follows the existing document: nothing is read or added again, and no retry is offered", async () => {
     const deps = fakeDeps();
     deps.upload.mockRejectedValueOnce(new ApiError("DUPLICATE_DOCUMENT", "This exact document has already been uploaded.", { batchId: "old-1" }));

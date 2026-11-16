@@ -47,9 +47,11 @@ const readingSince = (batch: Batch) => batch.extraction?.progress?.since ?? batc
  * every other part — proposals, confirmation, approval, undo, activity — is the same code.
  * `integrating` (D-083, right after an upload) shows the document being understood and organised into these tables.
  */
-export function DocumentWorkspace({ id, mode = "review", integrating = false, jobId = null, initial }: { id: string; mode?: "review" | "conversation"; integrating?: boolean; jobId?: string | null; initial?: WorkspaceData }) {
+export function DocumentWorkspace({ id, mode = "review", integrating = false, jobId = null, existing = null, initial }: { id: string; mode?: "review" | "conversation"; integrating?: boolean; jobId?: string | null; existing?: "duplicate" | "lost_answer" | null; initial?: WorkspaceData }) {
   const router = useRouter();
   const base = `/api/batches/${id}`;
+  // Kept from the first render: the page drops its URL parameters once the steps have played (onDone below).
+  const [arrivedExisting] = useState(existing);
   const [view, setView] = useState<BatchView | null>(initial?.view ?? null);
   // D-125: spoken progress from the server's events; it keeps running when the page moves on, to say the ending once.
   // D-126: the assistant's voice when the server has one (Gnani), the browser's otherwise.
@@ -614,6 +616,14 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
       {!reviewing && !agentProcessing && docHeader(true)}
       {reviewing && <h1 className="visually-hidden">Review {batch.document.originalName}</h1>}
 
+      {/* Opened from an upload of a file already stored (2026-11-16): say so once; nothing was read again. */}
+      {arrivedExisting && (
+        <p className="banner info" role="status">
+          {arrivedExisting === "duplicate"
+            ? "This file was uploaded before, so it was not read or added again. This is that document."
+            : "Your earlier upload had already arrived, so nothing was uploaded twice. This is that document."}
+        </p>
+      )}
       {error && <ErrorNote error={error} />}
       {closedProposals.length > 0 && (
         <WaitingProposals proposals={[]} closed={closedProposals} busy={busy} onDecide={() => {}} onDismissClosed={() => setClosedProposals([])} />

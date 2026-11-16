@@ -67,6 +67,7 @@ export function UploadPanel({
   pollMs = 1500,
   onReadDone,
   onReadingStarted,
+  onExisting,
 }: {
   deps: UploadDeps;
   /** Reading finished while this card watched it (→ in review): the page moves on to the retailer tables (D-083). */
@@ -77,6 +78,12 @@ export function UploadPanel({
   pollMs?: number;
   /** The server started reading the upload (D-083): the page moves to where the document is shown being organised. */
   onReadingStarted?: (batchId: string, jobId?: string | null) => void;
+  /**
+   * The file was already stored (a duplicate, or an earlier attempt whose answer was lost): the page moves on to that
+   * document on the Retailer page (2026-11-16: it used to stay here, so no animation and no voice). Nothing is read
+   * again and no job is created. Without it, the card tracks the document here as before.
+   */
+  onExisting?: (batchId: string, reason: "duplicate" | "lost_answer") => void;
 }) {
   const [state, setState] = useState<State>(initialBatchId ? { step: "tracking", batchId: initialBatchId, doc: null, pollError: null } : { step: "empty" });
   const [over, setOver] = useState(false);
@@ -122,8 +129,10 @@ export function UploadPanel({
       const existing = err.details?.batchId as string | undefined;
       if (err.code === "DUPLICATE_DOCUMENT" && existing) {
         // Same file already stored: follow that document instead of failing. Nothing is read or added a second time.
-        setState({ step: "tracking", batchId: existing, doc: null, pollError: null, recovered: retryOfUnconfirmed ? "lost_answer" : "duplicate" });
-        onUploaded?.(existing);
+        const reason = retryOfUnconfirmed ? "lost_answer" : "duplicate";
+        setState({ step: "tracking", batchId: existing, doc: null, pollError: null, recovered: reason });
+        if (onExisting) onExisting(existing, reason);
+        else onUploaded?.(existing);
         return;
       }
       setState({ step: "upload_failed", file, error: { code: err.code, message: err.message, batchId: existing } });

@@ -95,6 +95,13 @@ describe("a document's screen", () => {
     expect(posts).toBe(2);
   });
 
+  it("opened for an already-uploaded file it says so and reads nothing (2026-11-16)", async () => {
+    render(<DocumentWorkspace id="b1" initial={workspace()} existing="duplicate" />);
+    expect(await screen.findByText(/uploaded before, so it was not read or added again/)).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls.filter((c) => c.method === "POST")).toEqual([]);
+  });
+
   it("opens from what it was given: no second round of requests", async () => {
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     await new Promise((r) => setTimeout(r, 20));
