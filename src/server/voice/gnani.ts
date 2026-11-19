@@ -32,6 +32,8 @@ const LANGUAGE_HINTS = /^(?:indic-auto|(?:bn|en|gu|hi|kn|ml|mr|pa|ta|te)-IN(?:,(
 export const GNANI_BIAS_SCORES = [0.5, 1.0, 1.5, 2.0] as const;
 export type GnaniBiasScore = (typeof GNANI_BIAS_SCORES)[number];
 const TIMEOUT_MS = 30_000;
+/** Prisma v2.5's one locale when Prisma v3.0 fails on Gnani's side: Latin-letter output for Hindi and English speech. */
+export const GNANI_FALLBACK_LANGUAGE = "en-IN";
 
 const ResponseSchema = z.object({
   success: z.boolean(),
@@ -93,34 +95,53 @@ export class GnaniSpeechToText implements SpeechToText {
 
   readonly gatesRequests = true;
 
-  async transcribe({ audio, mimeType, language, vocabulary, beforeRequest }: SpeechInput): Promise<SpeechResult> {
-    if (!this.apiKey) throw new SpeechError("NOT_CONFIGURED", "Voice input is not configured: GNANI_API_KEY is not set on the server.");
-    const form = new FormData();
-    form.append("audio_file", new Blob([Buffer.from(audio)], { type: mimeType }), `command.${EXTENSION[mimeType]}`);
-    form.append("language_code", this.languageHints ?? language);
-    form.append("format", this.format);
-    if (this.model === "prisma-v3.0") form.append("model", "prisma-v3.0");
-    if (vocabulary && vocabulary.length > 0) {
-      // Documented word boosting: JSON array of single letter-only words + a positive bias_score.
-      form.append("bias_list", JSON.stringify(vocabulary.slice(0, 100)));
-      form.append("bias_score", this.biasScore.toFixed(1));
-    }
-
-    let response: Response;
+  /** One request to Gnani (asked for first through `beforeRequest`); network and time-limit failures become SpeechErrors. */
+  private async post(body: FormData, beforeRequest?: () => Promise<void>): Promise<Response> {
     try {
       await beforeRequest?.();
-      response = await this.fetchFn(GNANI_STT_URL, {
+      return await this.fetchFn(GNANI_STT_URL, {
         method: "POST",
         headers: { "X-API-Key-ID": this.apiKey },
-        body: form,
+        body,
         signal: AbortSignal.timeout(this.timeoutMs), // given directly to fetch (not via a cloned Request), so it is honoured
       });
     } catch (error) {
+      if (error instanceof SpeechError) throw error;
       if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
         throw new SpeechError("TIMEOUT", `The speech service did not answer within ${Math.round(this.timeoutMs / 1000)} seconds. Try again or edit manually.`);
       }
+      if (error instanceof Error && error.constructor !== Error && error.constructor !== TypeError) throw error; // e.g. a refused reservation
       console.error("gnani transcription network error:", this.redact(error instanceof Error ? error.message : String(error)));
       throw new SpeechError("UNAVAILABLE", "Could not reach the speech service. Check the connection and try again.");
+    }
+  }
+
+  async transcribe({ audio, mimeType, language, vocabulary, beforeRequest }: SpeechInput): Promise<SpeechResult> {
+    if (!this.apiKey) throw new SpeechError("NOT_CONFIGURED", "Voice input is not configured: GNANI_API_KEY is not set on the server.");
+    const form = (fields: { languageCode: string; format: GnaniFormat; model: GnaniModel }) => {
+      const f = new FormData();
+      f.append("audio_file", new Blob([Buffer.from(audio)], { type: mimeType }), `command.${EXTENSION[mimeType]}`);
+      f.append("language_code", fields.languageCode);
+      f.append("format", fields.format);
+      if (fields.model === "prisma-v3.0") f.append("model", "prisma-v3.0");
+      if (vocabulary && vocabulary.length > 0) {
+        // Documented word boosting: JSON array of single letter-only words + a positive bias_score.
+        f.append("bias_list", JSON.stringify(vocabulary.slice(0, 100)));
+        f.append("bias_score", this.biasScore.toFixed(1));
+      }
+      return f;
+    };
+
+    let response = await this.post(form({ languageCode: this.languageHints ?? language, format: this.format, model: this.model }), beforeRequest);
+    // 2026-11-19, Production: Gnani's prisma-v3.0 answered 500 TRANSCRIPTION_FAILED to every request (its own documented
+    // examples included) while Prisma v2.5 kept working, so every voice command said "temporarily unavailable". A
+    // server-side failure of v3.0 is now tried ONCE more on Prisma v2.5 with one locale: en-IN writes Hindi and English
+    // speech in Latin letters ("aaj ke documents process karo"), the same style as v3.0's transliterate. A second
+    // provider request (and a second voice reservation, through beforeRequest) only when v3.0 has already failed.
+    if (this.model === "prisma-v3.0" && response.status >= 500) {
+      const why = await response.clone().json().then((b: { error?: { type?: unknown } }) => String(b?.error?.type ?? "")).catch(() => "");
+      console.error(`gnani transcription: prisma-v3.0 answered ${response.status}${why ? ` ${why.slice(0, 40)}` : ""}; retrying once with prisma-v2.5 (${GNANI_FALLBACK_LANGUAGE})`);
+      response = await this.post(form({ languageCode: GNANI_FALLBACK_LANGUAGE, format: "transcribe", model: "prisma-v2.5" }), beforeRequest);
     }
 
     if (!response.ok) {

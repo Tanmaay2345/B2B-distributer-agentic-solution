@@ -81,6 +81,53 @@ describe("Gnani speech-to-text adapter (documented REST contract)", () => {
     expect(err.code).toBe(code);
   });
 
+  describe("prisma-v3.0 failing on Gnani's side (Production, 2026-11-19)", () => {
+    const failed = () => json(500, { success: false, error: { type: "TRANSCRIPTION_FAILED", message: "Speech recognition service failed to transcribe audio. Please try again." } });
+    const v3 = (fetchFn: unknown, extra: Record<string, unknown> = {}) => new GnaniSpeechToText({ apiKey: FAKE_KEY, model: "prisma-v3.0", format: "transliterate", languageHints: "hi-IN,en-IN", fetchFn: fetchFn as typeof fetch, ...extra });
+
+    it("a 500 from v3.0 is tried once more on Prisma v2.5 (en-IN, transcribe, no model field) and its transcript is used", async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = vi.fn().mockResolvedValueOnce(failed()).mockResolvedValueOnce(json(200, { success: true, request_id: "g-2", transcript: "aaj ke documents process karo" }));
+      const permits: number[] = [];
+      const result = await v3(fetchFn).transcribe({ ...INPUT, vocabulary: ["Maggi"], beforeRequest: async () => void permits.push(1) });
+      expect(result).toEqual({ transcript: "aaj ke documents process karo", providerRequestId: "g-2" });
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      const first = fetchFn.mock.calls[0][1].body as FormData;
+      const second = fetchFn.mock.calls[1][1].body as FormData;
+      expect([first.get("model"), first.get("language_code"), first.get("format")]).toEqual(["prisma-v3.0", "hi-IN,en-IN", "transliterate"]);
+      expect([second.get("model"), second.get("language_code"), second.get("format")]).toEqual([null, "en-IN", "transcribe"]);
+      expect(second.get("bias_list")).toBe(JSON.stringify(["Maggi"])); // word boosting kept
+      expect(permits).toHaveLength(2); // each provider request is asked for (and counted) on its own
+      expect(String(log.mock.calls[0]?.[0])).toMatch(/prisma-v3.0 answered 500 TRANSCRIPTION_FAILED; retrying once with prisma-v2.5/);
+      expect(JSON.stringify(log.mock.calls)).not.toContain(FAKE_KEY);
+      log.mockRestore();
+    });
+
+    it("tried once only: if v2.5 fails too, the person is told the service is unavailable", async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = vi.fn().mockResolvedValue(failed());
+      await expect(v3(fetchFn).transcribe(INPUT)).rejects.toMatchObject({ code: "UNAVAILABLE" });
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      log.mockRestore();
+    });
+
+    it("a 4xx from v3.0 is not retried (the request itself is wrong), and v2.5 settings never retry", async () => {
+      const fetchFn = vi.fn().mockResolvedValue(json(400, { success: false }));
+      await expect(v3(fetchFn).transcribe(INPUT)).rejects.toMatchObject({ code: "INVALID_AUDIO" });
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      const v25 = vi.fn().mockResolvedValue(failed());
+      await expect(new GnaniSpeechToText({ apiKey: FAKE_KEY, fetchFn: v25 as unknown as typeof fetch }).transcribe(INPUT)).rejects.toMatchObject({ code: "UNAVAILABLE" });
+      expect(v25).toHaveBeenCalledTimes(1);
+    });
+
+    it("a refused reservation is passed on as itself, not turned into 'could not reach the speech service'", async () => {
+      class Refused extends Error {}
+      const fetchFn = vi.fn();
+      await expect(v3(fetchFn).transcribe({ ...INPUT, beforeRequest: async () => { throw new Refused("voice limit"); } })).rejects.toBeInstanceOf(Refused);
+      expect(fetchFn).not.toHaveBeenCalled();
+    });
+  });
+
   it("maps network failures to UNAVAILABLE and redacts the key from logs", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const err = await new GnaniSpeechToText({ apiKey: FAKE_KEY, fetchFn: fakeFetch(new TypeError(`connect failed ${FAKE_KEY}`)) as unknown as typeof fetch }).transcribe(INPUT).catch((e) => e);
