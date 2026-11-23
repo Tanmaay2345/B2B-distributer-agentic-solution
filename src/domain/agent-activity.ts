@@ -34,57 +34,59 @@ export function agentActivity(events: readonly ProgressEvent[]): AgentRow[] {
   const fallback = of("fallback_started")[0];
   const started = of("reading_started");
   const ended = Boolean(saved || failed || has("cancelled"));
+  // 2026-11-23: an agent is listed only once the backend has an event of its own (started, retrying or done); one that
+  // has none is not shown at all, and nothing is marked done because something else (the read, the save) finished.
+  const rows: AgentRow[] = [];
+  // An agent that started but has no result: stopped if the reading ended without it, else still at work.
+  const unfinished = (): AgentState => (ended ? "failed" : "working");
 
   // The reader: Gemini, or Cloud Vision when Gemini failed in a way that allows the fallback (D-137).
-  let reader: AgentRow;
   if (read) {
     const via = read.reader === "fallback" ? "Cloud Vision (fallback)" : "Gemini";
-    reader = { agent: "reader", label: "Document reader", state: "done", detail: `${via}: read ${read.sections ?? "?"} retailer section${read.sections === 1 ? "" : "s"}, ${read.lines ?? "?"} line${read.lines === 1 ? "" : "s"}${fallback ? ` — Gemini ${WHY[fallback.reason]}` : ""}` };
-  } else if (failed) {
-    reader = { agent: "reader", label: "Document reader", state: "failed", detail: `Stopped: ${WHY[failed.reason]}${failed.canRetry ? " — you can retry" : ""}` };
+    const counts = read.sections === null || read.lines === null ? "read the document" : `read ${read.sections} retailer section${read.sections === 1 ? "" : "s"}, ${read.lines} line${read.lines === 1 ? "" : "s"}`;
+    rows.push({ agent: "reader", label: "Document reader", state: "done", detail: `${via}: ${counts}${fallback ? ` — Gemini ${WHY[fallback.reason]}` : ""}` });
   } else if (fallback) {
-    reader = { agent: "reader", label: "Document reader", state: "working", detail: `Gemini ${WHY[fallback.reason]} — reading with Cloud Vision` };
+    rows.push({ agent: "reader", label: "Document reader", state: failed ? "failed" : "working", detail: failed ? `Stopped: ${WHY[failed.reason]}${failed.canRetry ? " — you can retry" : ""}` : `Gemini ${WHY[fallback.reason]} — reading with Cloud Vision` });
   } else if (has("reading_waiting")) {
     const w = of("reading_waiting").at(-1)!;
-    reader = { agent: "reader", label: "Document reader", state: "working", detail: `Gemini ${WHY[w.reason]} — trying again shortly` };
+    rows.push({ agent: "reader", label: "Document reader", state: failed ? "failed" : "working", detail: failed ? `Stopped: ${WHY[failed.reason]}${failed.canRetry ? " — you can retry" : ""}` : `Gemini ${WHY[w.reason]} — trying again shortly` });
   } else if (started.length) {
-    reader = { agent: "reader", label: "Document reader", state: "working", detail: "Gemini is reading the document" };
-  } else {
-    reader = { agent: "reader", label: "Document reader", state: "waiting", detail: has("reading_queued") ? "Waiting for a free reader" : "Received" };
+    rows.push({ agent: "reader", label: "Document reader", state: failed ? "failed" : "working", detail: failed ? `Stopped: ${WHY[failed.reason]}${failed.canRetry ? " — you can retry" : ""}` : "Gemini is reading the document" });
+  } else if (has("reading_queued")) {
+    rows.push({ agent: "reader", label: "Document reader", state: failed ? "failed" : "waiting", detail: failed ? `Stopped: ${WHY[failed.reason]}` : "Waiting for a free reader" });
   }
 
-  // Retailer identification: the names checked by the retailer agent, else the names as read.
+  // The per-retailer agents (identify_retailer, recognise_products): only when the job ran them (checks_started).
+  const checksStarted = has("checks_started");
   const checked = of("retailer_checked");
-  const retailerNames = checked.length ? checked.map((c) => `${c.name ?? "name unclear"} (${CHECKED[c.outcome]})`) : read?.found?.retailers ?? [];
-  const retailer: AgentRow = {
-    agent: "retailer",
-    label: "Retailer identification",
-    state: checked.length || (read && saved) ? "done" : read ? (failed ? "failed" : "working") : "waiting",
-    detail: retailerNames.length ? list(retailerNames) : null,
-  };
-
-  // Product recognition: the products as read (with quantity and unit), then the product agent's checks.
+  if (checksStarted || checked.length) {
+    rows.push({ agent: "retailer", label: "Retailer identification", state: checked.length ? "done" : unfinished(), detail: checked.length ? list(checked.map((c) => `${c.name ?? "name unclear"} (${CHECKED[c.outcome]})`)) : list(read?.found?.retailers ?? []) || null });
+  }
   const productsChecked = of("products_checked");
-  const lines = productsChecked.reduce((n, p) => n + p.lines, 0);
-  const matched = productsChecked.reduce((n, p) => n + p.matched, 0);
-  const lookAlike = productsChecked.reduce((n, p) => n + p.lookAlike, 0);
-  const products = read?.found?.products ?? [];
-  const productDetail = [products.length ? list(products) + ((read?.lines ?? 0) > products.length ? ` and ${(read!.lines ?? 0) - products.length} more` : "") : null, productsChecked.length ? `${lines} checked against your product list: ${matched} on record${lookAlike ? `, ${lookAlike} look-alike` : ""}` : null].filter(Boolean).join(" — ");
-  const productsRow: AgentRow = { agent: "products", label: "Product recognition", state: productsChecked.length || (read && saved) ? "done" : read ? (failed ? "failed" : "working") : "waiting", detail: productDetail || null };
+  if (checksStarted || productsChecked.length) {
+    const lines = productsChecked.reduce((n, p) => n + p.lines, 0);
+    const matched = productsChecked.reduce((n, p) => n + p.matched, 0);
+    const lookAlike = productsChecked.reduce((n, p) => n + p.lookAlike, 0);
+    const products = read?.found?.products ?? [];
+    const named = products.length ? list(products) + ((read?.lines ?? 0) > products.length ? ` and ${(read!.lines ?? 0) - products.length} more` : "") : null;
+    const detail = productsChecked.length ? [named, `${lines} checked against your product list: ${matched} on record${lookAlike ? `, ${lookAlike} look-alike` : ""}`].filter(Boolean).join(" — ") : named;
+    rows.push({ agent: "products", label: "Product recognition", state: productsChecked.length ? "done" : unfinished(), detail: detail || null });
+  }
 
-  // Combining the agents' findings (fallback path, D-123) and validation; then the save.
+  // Combining the agents' findings (consolidate step): only when that step ran.
   const consolidated = of("consolidated")[0];
-  const combine: AgentRow = {
-    agent: "combine",
-    label: "Validation",
-    state: consolidated || saved ? "done" : has("consolidation_started") || has("checks_started") || (read && has("saving")) ? "working" : failed && read ? "failed" : "waiting",
-    detail: saved ? (saved.needsAttention ? `${saved.needsAttention} detail${saved.needsAttention === 1 ? " needs" : "s need"} your review` : "Every required detail found") : null,
-  };
-  const save: AgentRow = {
-    agent: "save",
-    label: "Saving for your review",
-    state: saved ? "done" : has("saving") ? "working" : failed && read ? "failed" : "waiting",
-    detail: saved ? `Saved ${saved.retailers} retailer${saved.retailers === 1 ? "" : "s"}, ${saved.lines} line${saved.lines === 1 ? "" : "s"} — nothing is approved until you approve it` : has("step_retrying") && !ended ? "Trying the save again" : null,
-  };
-  return [reader, retailer, productsRow, combine, save];
+  if (consolidated || has("consolidation_started")) {
+    rows.push({ agent: "combine", label: "Validation", state: consolidated ? "done" : unfinished(), detail: consolidated && saved ? (saved.needsAttention ? `${saved.needsAttention} detail${saved.needsAttention === 1 ? " needs" : "s need"} your review` : "Every required detail found") : null });
+  }
+
+  // The save: its own step's event (saving), and the stored status for its end.
+  if (saved || has("saving")) {
+    rows.push({
+      agent: "save",
+      label: "Saving for your review",
+      state: saved ? "done" : unfinished(),
+      detail: saved ? `Saved ${saved.retailers} retailer${saved.retailers === 1 ? "" : "s"}, ${saved.lines} line${saved.lines === 1 ? "" : "s"} — nothing is approved until you approve it` : has("step_retrying") && !ended ? "Trying the save again" : null,
+    });
+  }
+  return rows;
 }

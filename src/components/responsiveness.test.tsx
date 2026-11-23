@@ -126,6 +126,64 @@ describe("a document's screen", () => {
     expect(spoken.length).toBe(before);
   });
 
+  // 2026-11-23: agents are shown only where the backend recorded them.
+  const at = (s: number) => new Date(Date.UTC(2026, 10, 18, 10, 24, s)).toISOString();
+  const recorded = [
+    { id: "r", kind: "received", at: at(0) },
+    { id: "s", kind: "reading_started", at: at(1), reader: "primary", retry: false },
+    { id: "d", kind: "document_read", at: at(40), reader: "primary", sections: 1, lines: 3, found: { retailers: ["Verma Kirana Store"], products: ["Tata Tea 250g"] } },
+    { id: "c", kind: "checks_started", at: at(41), sections: 1 },
+    { id: "rc", kind: "retailer_checked", at: at(42), section: 0, name: "Verma Kirana Store", outcome: "known" },
+    { id: "pc", kind: "products_checked", at: at(42), section: 0, lines: 3, matched: 3, lookAlike: 0, outcome: "done" },
+    { id: "sv", kind: "saved", at: at(43), retailers: 1, lines: 3, needsAttention: 0, draftsSaved: null, reader: "primary" },
+  ];
+  const withWorkflow = (workflow: "agents" | "legacy" | null, progress: unknown[] = []) => {
+    const w = workspace();
+    Object.assign(w.view, { workflow, progress, progressLive: false });
+    return w;
+  };
+
+  it("a duplicate of a document the agents read: no animation, and the original job's recorded steps are shown", async () => {
+    const w = withWorkflow("agents", recorded);
+    answer = async (url) => ok(url.endsWith("/b1") ? w.view : { proposals: [], closed: [], events: [] });
+    const { container } = render(<DocumentWorkspace id="b1" initial={w} integrating existing="duplicate" />);
+    expect(await screen.findByText(/uploaded before, so it was not read or added again/)).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "The agent is processing your document" })).toBeNull();
+    const history = container.querySelector("details[data-agent-history]") as HTMLDetailsElement;
+    expect(history.open).toBe(true);
+    expect(history.textContent).toContain("What the agents did when this document was first read");
+    expect(history.textContent).toContain("Retailer identification (done): Verma Kirana Store (on record)");
+    expect(history.textContent).toContain("3 checked against your product list: 3 on record");
+    expect(calls.filter((c) => c.method === "POST" && !c.url.startsWith("/api/voice/"))).toEqual([]);
+  });
+
+  it("a duplicate of a document with no job: the notice and the legacy-reader note, and no agent at all", async () => {
+    const w = withWorkflow("legacy", [{ id: "sv", kind: "saved", at: at(43), retailers: 1, lines: 1, needsAttention: 0, draftsSaved: null, reader: "primary" }]);
+    answer = async (url) => ok(url.endsWith("/b1") ? w.view : { proposals: [], closed: [], events: [] });
+    const { container } = render(<DocumentWorkspace id="b1" initial={w} integrating existing="duplicate" />);
+    expect(await screen.findByText(/standard single-step reader, not the agent workflow/)).toBeTruthy();
+    expect(container.querySelector("[data-agent-history]")).toBeNull();
+    expect(container.querySelector(".agent-activity")).toBeNull();
+    expect(screen.queryByRole("region", { name: "The agent is processing your document" })).toBeNull();
+  });
+
+  it("opened right after a legacy reading: no agent animation, the page says which reader was used", async () => {
+    const w = withWorkflow("legacy", []);
+    answer = async (url) => ok(url.endsWith("/b1") ? w.view : { proposals: [], closed: [], events: [] });
+    const { container } = render(<DocumentWorkspace id="b1" initial={w} integrating />);
+    expect(await screen.findByText(/standard single-step reader/)).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "The agent is processing your document" })).toBeNull();
+    expect(container.querySelector(".agent-activity")).toBeNull();
+  });
+
+  it("an older document the agents read: its recorded steps are there after a reload, folded away", async () => {
+    const w = withWorkflow("agents", recorded);
+    const { container } = render(<DocumentWorkspace id="b1" initial={w} />);
+    const history = (await waitFor(() => container.querySelector("details[data-agent-history]"))) as HTMLDetailsElement;
+    expect(history.open).toBe(false);
+    expect(history.textContent).toContain("What the agents did when this document was read");
+  });
+
   it("opens from what it was given: no second round of requests", async () => {
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     await new Promise((r) => setTimeout(r, 20));

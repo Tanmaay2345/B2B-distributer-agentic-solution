@@ -58,7 +58,8 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
   // D-126: the assistant's voice when the server has one (Gnani), the browser's otherwise.
   const [speaker] = useState(() => serviceSpeaker());
   // Right after an upload the Retailer page is where the reading is followed: the voice starts by itself (see autoStart).
-  const narration = useNarration({ documentId: id, events: view?.progress ?? NO_EVENTS, speaker, autoStart: integrating });
+  // 2026-11-23: only a reading under way or just ended is news; the recorded history of an older reading is never spoken.
+  const narration = useNarration({ documentId: id, events: view?.progressLive ? view.progress : NO_EVENTS, speaker, autoStart: integrating });
   // D-149: opened for a file already stored, the voice says so once (this tab), before anything else it says.
   useEffect(() => {
     if (!arrivedExisting || !narration.on) return;
@@ -185,7 +186,9 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
   const trigger = useRef<HTMLElement | null>(null);
   const flow = useIntegrationFlow({
     id,
-    enabled: mode !== "conversation",
+    // 2026-11-23: the agent motion plays only for a reading the agents really run. Not for a document read by the
+    // single-step reader (no job, no agent steps), and not for a duplicate upload, which reads nothing again.
+    enabled: mode !== "conversation" && view?.workflow !== "legacy" && !arrivedExisting,
     requested: integrating,
     status: view?.batch.status,
     stuck: view?.canRetryExtraction,
@@ -490,6 +493,24 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
   const restored = waiting.filter((p) => p.id !== assistantProposal?.id && p.id !== pending?.id);
   const undecided = commandPending || restored.length > 0;
   const reviewing = batch.status === "in_review";
+  /**
+   * 2026-11-23: what the agents recorded for this reading (its job's steps, from the database), on any later visit: after
+   * a reload, on an older document, and opened for a duplicate upload (open then, since that is why the page was shown).
+   */
+  const agentHistory =
+    view?.workflow === "agents" && view.progress.length > 0 ? (
+      <details className="panel" open={Boolean(arrivedExisting)} data-agent-history>
+        <summary>{arrivedExisting ? "What the agents did when this document was first read" : "What the agents did when this document was read"}</summary>
+        <AgentActivity events={view.progress} />
+      </details>
+    ) : null;
+  /** A reading without a job: said plainly, and no agent is shown (none ran). */
+  const legacyNote =
+    view?.workflow === "legacy" && (integrating || Boolean(arrivedExisting) || batch.status === "extracting") ? (
+      <p className="banner info" role="status" data-legacy-reader>
+        This document {batch.status === "extracting" ? "is being read" : "was read"} by the standard single-step reader, not the agent workflow, so no agent steps {batch.status === "extracting" ? "are" : "were"} recorded for it.
+      </p>
+    ) : null;
   const agentApplying = flow.phase === "applying" || flow.phase === "finishing";
   /** Acts 1 and 2 and a stopped reading (D-109): the agent has the page, nothing else is shown or asked. */
   const agentProcessing = flow.phase === "reading" || flow.phase === "processed" || flow.phase === "reviewing" || flow.phase === "failed";
@@ -639,7 +660,9 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
             : "Your earlier upload had already arrived, so nothing was uploaded twice. This is that document."}
         </p>
       )}
+      {legacyNote}
       {error && <ErrorNote error={error} />}
+      {!agentProcessing && !agentApplying && agentHistory}
       {closedProposals.length > 0 && (
         <WaitingProposals proposals={[]} closed={closedProposals} busy={busy} onDecide={() => {}} onDismissClosed={() => setClosedProposals([])} />
       )}

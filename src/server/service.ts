@@ -268,6 +268,14 @@ export interface BatchView {
    * processing timeline shows it and, from V2, the narration speaks it. Empty for a document never read.
    */
   progress: ProgressEvent[];
+  /**
+   * 2026-11-23: how the current reading ran. "agents": as an orchestration job, whose recorded steps `progress` holds
+   * (also long after the reading, so a reload or an older document shows what the agents really did). "legacy": read by
+   * the single-request reader, with no job and no agent steps. null: not read yet, or not known (the job lookup failed).
+   */
+  workflow: "agents" | "legacy" | null;
+  /** True while the reading is under way or just ended (PROGRESS_WINDOW_MS): only then is `progress` news to announce. */
+  progressLive: boolean;
 }
 
 /**
@@ -2797,24 +2805,29 @@ export class BatchService {
     const { issues, proposed } = reviewSummary(batch);
     const orders = batch.population ? await this.deps.repo.getOrders(batch.population.orderIds) : [];
     const progress = await this.progressOf(batch, issues);
-    return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()), progress };
+    return { batch, issues, proposed, orders, metrics: batchMetrics(batch), canRetryExtraction: canRetryExtraction(batch, this.now()), ...progress };
   }
 
   /**
-   * D-124: the reading's progress events. The job's steps and the saved drafts are looked up only while the reading is
-   * under way or just ended (PROGRESS_WINDOW_MS); a lookup that fails leaves them out, never the view. Read-only.
+   * D-124: the reading's progress events, built from stored state only. 2026-11-23: the job's recorded steps are loaded
+   * whenever the reading has a claim, not only while it is recent, so a reload, an older document or a duplicate upload
+   * shows what the agents really did (one indexed read). The saved drafts are still counted only while the reading is
+   * under way or just ended (PROGRESS_WINDOW_MS). A lookup that fails leaves its part out, never the view. Read-only.
    */
-  private async progressOf(batch: Batch, issues: Issue[]): Promise<ProgressEvent[]> {
+  private async progressOf(batch: Batch, issues: Issue[]): Promise<Pick<BatchView, "progress" | "workflow" | "progressLive">> {
     const ended = Date.parse(batch.extraction?.completedAt ?? batch.updatedAt);
     const live = batch.status === "extracting" || (["in_review", "extraction_failed", "populated", "cancelled"].includes(batch.status) && this.now().getTime() - ended <= PROGRESS_WINDOW_MS);
     const org = orgOf(batch);
+    const claimId = batch.extraction?.claimId;
     let job: { job: DocumentJob; steps: JobStep[] } | null = null;
+    let lookupFailed = false;
     let draftsSaved: number | null = null;
-    if (live && batch.extraction?.claimId && this.jobsEnabledFor(org)) {
+    // The job tables exist wherever document jobs are on (D-117); an organisation outside DOCUMENT_JOBS_ORGS simply has none.
+    if (claimId && this.deps.documentJobs === true) {
       job = await this.deps.repo
         .listJobs(org, batch.id)
-        .then((jobs) => jobs.find((j) => j.job.batchClaimId === batch.extraction?.claimId) ?? null)
-        .catch((e) => (console.error("progress: job not loaded", e instanceof Error ? e.name : "unknown"), null));
+        .then((jobs) => jobs.find((j) => j.job.batchClaimId === claimId) ?? null)
+        .catch((e) => ((lookupFailed = true), console.error("progress: job not loaded", e instanceof Error ? e.name : "unknown"), null));
     }
     if (live && this.deps.liveDrafts && batch.status === "in_review") {
       draftsSaved = await this.deps.repo
@@ -2822,7 +2835,12 @@ export class BatchService {
         .then((d) => d.length)
         .catch((e) => (console.error("progress: drafts not loaded", e instanceof Error ? e.name : "unknown"), null));
     }
-    return progressEvents({ batch, job, issues, draftsSaved });
+    const progress = progressEvents({ batch, job, issues, draftsSaved });
+    // "legacy" only when it is certain no job ran this reading: it was read (or is being read) and no job holds its claim.
+    // A job organisation's reading under way whose job was not found yet is not called legacy (null: unknown).
+    const read = Boolean(batch.extraction) && batch.status !== "uploaded";
+    const workflow: BatchView["workflow"] = job ? "agents" : !read || lookupFailed || (batch.status === "extracting" && this.jobsEnabledFor(org)) ? null : "legacy";
+    return { progress, workflow, progressLive: live };
   }
 
   /**

@@ -27,7 +27,7 @@ describe("<AgentActivity> on the Retailer page (2026-11-15)", () => {
     expect(region.textContent).toContain("Document reader (done): Cloud Vision (fallback): read 1 retailer section, 3 lines — Gemini busy");
     expect(region.textContent).toContain("Retailer identification (working): Sharma General Store");
     expect(region.textContent).toContain("Product recognition (working): Parle-G Biscuits 10 packet, Tata Salt 5 packet and Maggi Noodles 12 packet");
-    expect(region.textContent).toContain("Saving for your review (waiting)");
+    expect(region.textContent).not.toContain("Saving for your review"); // the save has no event yet: not listed
     expect(region.textContent).toContain("Job 81066704");
   });
 

@@ -22,11 +22,14 @@ describe("agent activity on the Retailer page", () => {
   const saving = ev("saving", { combined: false });
   const saved = ev("saved", { retailers: 1, lines: 3, needsAttention: 0, draftsSaved: null, reader: "fallback" });
 
-  it("step by step as the Production fallback test ran: who works now, and what each found", () => {
-    expect(byAgent([received, start])).toMatchObject({ reader: "working: Gemini is reading the document", retailer: "waiting: ", products: "waiting: ", save: "waiting: " });
-    expect(byAgent([received, start, fb, fbStart])).toMatchObject({ reader: "working: Gemini busy — reading with Cloud Vision" });
-    expect(byAgent([received, start, fb, fbStart, read])).toMatchObject({
-      reader: "done: Cloud Vision (fallback): read 1 retailer section, 3 lines — Gemini busy",
+  it("step by step as the Production fallback test ran: an agent appears only with its own backend event", () => {
+    // Only the reader has started: no other agent is listed (none has an event yet).
+    expect(byAgent([received, start])).toEqual({ reader: "working: Gemini is reading the document" });
+    expect(byAgent([received, start, fb, fbStart])).toEqual({ reader: "working: Gemini busy — reading with Cloud Vision" });
+    // Read, but the retailer and product agents have not started: still not listed, never "working" by inference.
+    expect(byAgent([received, start, fb, fbStart, read])).toEqual({ reader: "done: Cloud Vision (fallback): read 1 retailer section, 3 lines — Gemini busy" });
+    // checks_started (the first identify_retailer / recognise_products step began): both agents at work.
+    expect(byAgent([received, start, fb, fbStart, read, checks])).toMatchObject({
       retailer: "working: Sharma General Store",
       products: "working: Parle-G Biscuits 10 packet, Tata Salt 5 packet and Maggi Noodles 12 packet",
     });
@@ -35,24 +38,37 @@ describe("agent activity on the Retailer page", () => {
       products: "done: Parle-G Biscuits 10 packet, Tata Salt 5 packet and Maggi Noodles 12 packet — 3 checked against your product list: 0 on record",
       combine: "working: ",
     });
+    expect(byAgent([received, start, fb, fbStart, read, checks, retailer, products, combining])).not.toHaveProperty("save");
     expect(byAgent([received, start, fb, fbStart, read, checks, retailer, products, combining, combined, saving, saved])).toMatchObject({
       combine: "done: Every required detail found",
       save: "done: Saved 1 retailer, 3 lines — nothing is approved until you approve it",
     });
   });
 
-  it("Gemini's path (no section checks): the names as read, then the save", () => {
+  it("Gemini's path without section checks: no retailer, product or validation agent is shown, because none ran", () => {
     const gRead = ev("document_read", { reader: "primary", sections: 2, lines: 7, found: { retailers: ["A Store", "B Store"], products: ["P1 2 box", "P2 1 box"] } });
     const rows = byAgent([received, start, gRead, ev("saving", { combined: true }), ev("saved", { retailers: 2, lines: 7, needsAttention: 1, draftsSaved: 2, reader: "primary" })]);
-    expect(rows).toMatchObject({ reader: "done: Gemini: read 2 retailer sections, 7 lines", retailer: "done: A Store and B Store", products: "done: P1 2 box and P2 1 box and 5 more", combine: "done: 1 detail needs your review" });
+    expect(rows).toEqual({ reader: "done: Gemini: read 2 retailer sections, 7 lines", save: "done: Saved 2 retailers, 7 lines — nothing is approved until you approve it" });
   });
 
-  it("a stop is shown as a stop, with its reason; nothing after it pretends to work", () => {
+  it("a stop is shown as a stop, with its reason; no agent that never started is listed", () => {
     const rows = byAgent([received, start, ev("failed", { reason: "not_readable", canRetry: true })]);
-    expect(rows).toMatchObject({ reader: "failed: Stopped: could not read the file — you can retry", retailer: "waiting: ", save: "waiting: " });
+    expect(rows).toEqual({ reader: "failed: Stopped: could not read the file — you can retry" });
   });
 
-  it("no events, no rows of invented progress", () => {
-    expect(agentActivity([]).every((r) => r.state === "waiting")).toBe(true);
+  it("an agent that started but has no result when the reading stopped is shown as stopped, not done", () => {
+    const rows = byAgent([received, start, ev("document_read", { reader: "primary", sections: 1, lines: 3 }), ev("checks_started", { sections: 1 }), ev("failed", { reason: "interrupted", canRetry: true })]);
+    expect(rows).toMatchObject({ retailer: "failed: ", products: "failed: " });
+  });
+
+  it("a legacy reading (stages only, no job): no agent besides the reader and the save", () => {
+    const rows = byAgent([received, ev("reading_started", { reader: "primary", retry: false }), ev("document_read", { reader: "primary", sections: null, lines: null }), ev("saving", { combined: true }), ev("saved", { retailers: 1, lines: 3, needsAttention: 0, draftsSaved: null, reader: "primary" })]);
+    expect(Object.keys(rows)).toEqual(["reader", "save"]);
+    expect(rows.reader).toBe("done: Gemini: read the document");
+  });
+
+  it("no events, no rows", () => {
+    expect(agentActivity([])).toEqual([]);
+    expect(agentActivity([received])).toEqual([]);
   });
 });
