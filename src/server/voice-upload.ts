@@ -47,6 +47,8 @@ export interface UploadActionClaims {
     folder?: SourceFolder | null;
     /** Whether the browser searches shared folders (retailer invoices only); otherwise the ordinary file picker. */
     discover?: boolean;
+    /** "options dikhao": the page lists every candidate for the person to choose, even a clear single match. */
+    showOptions?: boolean;
   };
   /** Whether this type may be uploaded into the reading workflow (UPLOADABLE_TYPES). A payment invoice can be found, not uploaded. */
   uploadable: boolean;

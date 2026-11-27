@@ -145,8 +145,9 @@ describe("voice command → upload action (D-152)", () => {
   });
 
   it("an unclear or contradictory type is asked about; a payment invoice is refused; no action is issued", async () => {
-    // Only a retailer's sales document can be meant: the question offers those only (2026-11-27).
-    expect((await spoken("Invoice upload karo")).data).toMatchObject({ status: "upload_clarification", options: ["retailer_invoice"], reply: { text: expect.stringContaining("kaunsa") } });
+    // An invoice of no other kind is a retailer invoice (the only invoices read here); only "a document" is asked about.
+    expect((await spoken("Invoice upload karo")).data).toMatchObject({ status: "upload_requested", action: { documentType: "retailer_invoice" } });
+    expect((await spoken("computer se document upload karo")).data).toMatchObject({ status: "upload_clarification", options: ["retailer_invoice", "retailer_order_slip"], reply: { text: expect.stringContaining("kaunsa") } });
     expect((await command({ text: "retailer ka payment invoice upload karo" })).data).toMatchObject({ status: "upload_clarification" });
     const payment = await command({ text: "Computer se payment invoice select karo." });
     expect(payment.data).toMatchObject({ status: "unsupported", reason: expect.stringMatching(/sirf retailer sales invoices support hote hain, payment invoice nahi/) });
@@ -408,3 +409,15 @@ describe("D-153 retailer invoices: audit, duplicates and the real job", () => {
     expect(await repo.listBatches("org-b")).toEqual([]);
   });
 });
+
+describe("real Chrome + Gnani transcripts (2026-11-27)", () => {
+  it.each([
+    ["Retail invoice, koi bhi ek retail invoice ka upload kar do.", { documentType: "retailer_invoice", criteria: { mode: "upload", retailer: null, showOptions: false } }],
+    ["Mujhe Verma Kirana Store ka invoice chahiye.", { documentType: "retailer_invoice", criteria: { mode: "find", retailer: "verma kirana store" } }],
+    ["Aaj ka invoice dhoondo aur mujhe options dikhao.", { documentType: "retailer_invoice", criteria: { mode: "find", showOptions: true, date: { from: "2026-11-27" } } }],
+  ])("%s", async (words, action) => {
+    const r = await spoken(words);
+    expect(r.data).toMatchObject({ status: "upload_requested", action });
+  });
+});
+

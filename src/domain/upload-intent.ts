@@ -41,6 +41,8 @@ export type UploadIntent =
       /** The retailer as said ("Sharma General Store ka invoice"), before the server matches it to its records. */
       retailer?: string | null;
       folder?: SourceFolder | null;
+      /** "options dikhao": always list the candidates, even when one is a clear match. */
+      showOptions?: boolean;
     }
   /** An upload command whose document type is missing or contradictory: ask, never guess. */
   | { kind: "clarify"; reason: "type_missing" | "type_conflict"; options: UploadDocumentType[]; mentioned: UploadDocumentType[]; mode: UploadMode }
@@ -57,7 +59,15 @@ const norm = (text: string) =>
 
 // Each pattern is matched on the normalised text; Devanagari has no \b, so its words are matched as plain substrings.
 // D-153: searching verbs ("dhoondo", "search karo", "find") — the document is looked for, not uploaded.
-const FIND_VERB = /\b(?:dhoondo|dhundo|dhoondh|dhundh|dhoondho|dhundho|dhoond|dhund|khojo|khoj|search|find|locate|look for)\b|ढूंढो|ढूँढो|ढूंढ|खोजो|खोज/u;
+// Real speech (2026-11-27): "Mujhe Verma Kirana Store ka invoice chahiye", "options dikhao" are requests to find too.
+const FIND_VERB = /\b(?:dhoondo|dhundo|dhoondh|dhundh|dhoondho|dhundho|dhoond|dhund|khojo|khoj|search|find|locate|look for|chahiye|chahie|chaiye|chaahiye|need|want)\b|ढूंढो|ढूँढो|ढूंढ|खोजो|खोज|चाहिए/u;
+/**
+ * "Show" verbs ask to find only with an invoice word ("aaj ke invoices dikhao"): "show the orders for Raju" and
+ * "show documents" stay the existing navigation (audit fix 2026-11-27).
+ */
+const SHOW_VERB = /\b(?:dikhao|dikha|dikhaao|show)\b|दिखाओ/u;
+/** "… aur mujhe options dikhao", "saare invoices dikhao": list every candidate, never pick one by itself. */
+const SHOW_OPTIONS = /\b(?:options?|opshan|sab|sabhi|saare|sare|saari|list|all)\b|विकल्प|सारे|सभी/u;
 const UPLOAD_VERB = /\b(?:upload|uplod|apload|aplod|uplaod|select|chuno|chunna|chun|attach|bhejo|bhej|daalo|dalo|daal|dal|add)\b|अपलोड|सेलेक्ट|चुनो|चुनें|भेजो|डालो/u;
 const COMPUTER = /\b(?:computer|computers|compute|komputer|laptop|pc|desktop|system|local|my files?|mere files?)\b|कंप्यूटर|कम्प्यूटर|लैपटॉप|सिस्टम/u;
 const OTHER_SOURCE = /\b(whatsapp|whats app|email|e-mail|mail|gmail|drive|google drive|camera|phone|mobile|dropbox|link|url)\b|व्हाट्सएप|ईमेल|कैमरा|फ़ोन|फोन|मोबाइल/u;
@@ -65,7 +75,8 @@ const OTHER_SOURCE = /\b(whatsapp|whats app|email|e-mail|mail|gmail|drive|google
 const INVOICE = /\b(?:invoice|invoices|invoys|invoic|envoice|bill|bills|biil|challan|chalan)\b|इनवॉइस|इनवॉयस|इनवाइस|बिल|चालान/u;
 const SLIP = /\b(?:slip|slips|parchi|parchiyan|parchee|purchi|order form)\b|स्लिप|पर्ची|परची/u;
 const ORDER = /\b(?:order|orders|ordar|aadesh)\b|ऑर्डर|आर्डर|आदेश/u;
-const RETAILER = /\b(?:retailer|retailers|retailor|ritailer|dukaan|dukan|dukandar|dukaandar|store|stores|kirana|shop|shopkeeper|traders|trader|general|provision|provisions|enterprises|agency|agencies|mart|bhandar)\b|रिटेलर|दुकान|दुकानदार|किराना|स्टोर|ट्रेडर्स|भंडार/u;
+// "retail": how Gnani writes "retailer" in Hinglish speech ("Retail invoice … upload kar do", 2026-11-27).
+const RETAILER = /\b(?:retailer|retailers|retailor|ritailer|retail|dukaan|dukan|dukandar|dukaandar|store|stores|kirana|shop|shopkeeper|traders|trader|general|provision|provisions|enterprises|agency|agencies|mart|bhandar)\b|रिटेलर|दुकान|दुकानदार|किराना|स्टोर|ट्रेडर्स|भंडार/u;
 const DOWNLOADS = /\b(?:downloads?|download folder)\b|डाउनलोड/u;
 const DOCUMENTS_FOLDER = /\b(?:documents?|my documents) (?:folder|mein|me|se)\b|डॉक्यूमेंट्स? फ़ोल्डर/u;
 const PAYMENT = /\b(?:payment|payments|pement|bhugtan|bhugtaan|paisa|paise|receipt|rasid|raseed)\b|पेमेंट|भुगतान|रसीद/u;
@@ -80,6 +91,8 @@ function typesNamed(t: string): UploadDocumentType[] {
   if (invoice && PAYMENT.test(t)) found.add("payment_invoice");
   if (invoice && PRODUCT.test(t)) found.add("product_invoice");
   if (invoice && RETAILER.test(t)) found.add("retailer_invoice");
+  // Retailer sales invoices are the only invoices this workflow reads (2026-11-27): an invoice of no other kind is one.
+  if (invoice && !found.size && !slip) found.add("retailer_invoice");
   // An order slip is a retailer's order slip in this app ("order slip", "parchi", "retailer ki parchi"); "retailer
   // orders" to upload are their order slips (D-153: "Kal ke retailer orders upload karo").
   if (slip || (ORDER.test(t) && (/\b(?:slip|form)\b/.test(t) || (RETAILER.test(t) && !invoice)))) found.add("retailer_order_slip");
@@ -91,6 +104,7 @@ const NOT_NAME = new Set([
   "aaj", "aj", "kal", "parson", "today", "todays", "yesterday", "yesterdays", "mere", "mera", "meri", "my", "computer", "laptop", "pc", "system", "se", "mein", "me", "main", "ka", "ki", "ke",
   "download", "downloads", "folder", "documents", "document", "jo", "hai", "use", "usko", "ise", "the", "a", "an", "retailer", "retailers", "invoice", "invoices", "bill", "upload", "karo", "kar", "do",
   "dhoondo", "search", "find", "please", "from", "of", "for", "wala", "wali", "wale", "is", "this", "week", "hafte", "pichhle",
+  "koi", "bhi", "ek", "mujhe", "chahiye", "chahie", "options", "option", "aur", "sab", "sabhi", "saare", "sare", "dikhao", "dikha", "retail", "any", "all", "some", "one", "me", "show", "need", "want",
   "मेरे", "मेरा", "कंप्यूटर", "कम्प्यूटर", "से", "में", "आज", "कल", "परसों", "रिटेलर", "इनवॉइस", "बिल", "का", "की", "के", "जो", "है",
 ]);
 /** A name made only of these is no name ("dukaan ka invoice", "store ka bill"). */
@@ -126,7 +140,7 @@ export function retailerPhrase(text: string): string | null {
 export function parseUploadIntent(text: string): UploadIntent | null {
   const t = norm(text);
   if (!t || t.length > 300) return null;
-  const finding = FIND_VERB.test(t);
+  const finding = FIND_VERB.test(t) || (SHOW_VERB.test(t) && INVOICE.test(t));
   if (!UPLOAD_VERB.test(t) && !finding) return null;
   // Uploading wins when both are said ("dhoondh ke upload karo"): it still searches first, then asks.
   const mode: UploadMode = UPLOAD_VERB.test(t) ? "upload" : "find";
@@ -143,7 +157,7 @@ export function parseUploadIntent(text: string): UploadIntent | null {
   if (types.length === 0 && INVOICE.test(t) && retailerPhrase(text)) types.push("retailer_invoice");
   if (types.length === 1) {
     const folder: SourceFolder | null = DOWNLOADS.test(t) ? "downloads" : DOCUMENTS_FOLDER.test(t) ? "documents" : null;
-    return { kind: "upload", documentType: types[0], source: "local_computer", mode, retailer: retailerPhrase(text), folder };
+    return { kind: "upload", documentType: types[0], source: "local_computer", mode, retailer: retailerPhrase(text), folder, showOptions: SHOW_OPTIONS.test(t) };
   }
   if (types.length > 1) return { kind: "clarify", reason: "type_conflict", options: types, mentioned: types, mode };
   // An invoice whose kind is not said, or only "a document from my computer": which one?

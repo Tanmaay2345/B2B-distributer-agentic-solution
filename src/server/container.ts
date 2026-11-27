@@ -34,7 +34,8 @@ export const DOCUMENTS_BUCKET = "documents";
 export function createExtractor(provider = process.env.EXTRACTION_PROVIDER || "disabled"): Extractor {
   if (provider === "disabled") return new DisabledExtractor();
   if (provider === "fixture") return new FixtureExtractor();
-  if (provider === "synthetic") return new SyntheticExtractor();
+  // TEST ONLY: another folder of synthetic documents and answer keys (local browser tests); default eval/synthetic.
+  if (provider === "synthetic") return new SyntheticExtractor(process.env.SYNTHETIC_DIR?.trim() || undefined);
   if (provider === "claude") return new ClaudeExtractor();
   // Server-side only: the key is read here and never passed to client code (DESIGN.md §E.11).
   if (provider === "gemini") {

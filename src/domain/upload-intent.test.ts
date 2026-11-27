@@ -19,7 +19,7 @@ describe("upload commands (D-152)", () => {
     "मेरे कंप्यूटर से रिटेलर इनवॉइस अपलोड करो",
     "कंप्यूटर से दुकानदार का बिल अपलोड करें",
   ])("retailer invoice: %s", (text) => {
-    expect(parseUploadIntent(text)).toEqual({ kind: "upload", documentType: "retailer_invoice", source: "local_computer", mode: "upload", retailer: null, folder: null });
+    expect(parseUploadIntent(text)).toEqual({ kind: "upload", documentType: "retailer_invoice", source: "local_computer", mode: "upload", retailer: null, folder: null, showOptions: false });
   });
 
   it.each(["Retailer order slip upload karni hai.", "computer se order slip upload karo", "Retailer ki parchi upload karo", "Upload an order slip from my computer", "रिटेलर की ऑर्डर स्लिप अपलोड करनी है", "पर्ची अपलोड करो"])(
@@ -38,10 +38,10 @@ describe("upload commands (D-152)", () => {
     expect([...UPLOADABLE_TYPES].sort()).toEqual(["retailer_invoice", "retailer_order_slip"]);
   });
 
-  it("an invoice of unsaid kind, or only 'a document from my computer', is asked about", () => {
-    expect(parseUploadIntent("Invoice upload karo")).toEqual({ kind: "clarify", reason: "type_missing", options: ["retailer_invoice", "payment_invoice", "product_invoice"], mentioned: [], mode: "upload" });
+  it("an invoice of no other kind is a retailer invoice (the only invoices this workflow reads); only 'a document' is asked about", () => {
+    expect(parseUploadIntent("Invoice upload karo")).toMatchObject({ kind: "upload", documentType: "retailer_invoice" });
+    expect(parseUploadIntent("upload a bill from my computer")).toMatchObject({ kind: "upload", documentType: "retailer_invoice" });
     expect(parseUploadIntent("computer se document upload karo")).toMatchObject({ kind: "clarify", reason: "type_missing", options: ["retailer_invoice", "retailer_order_slip"] });
-    expect(parseUploadIntent("upload a bill from my computer")).toMatchObject({ kind: "clarify", reason: "type_missing" });
   });
 
   it("contradictory types are asked about, never guessed", () => {
@@ -92,4 +92,24 @@ describe("upload commands (D-152)", () => {
   ])("%s → retailer %s, folder %s", (text, retailer, folder, mode) => {
     expect(parseUploadIntent(text)).toMatchObject({ kind: "upload", documentType: "retailer_invoice", retailer, folder, mode });
   });
+
+  // Real Chrome + Gnani transcripts (2026-11-27) and the five commands of the browser test.
+  it.each([
+    ["koi bhi ek invoice upload kar do.", { documentType: "retailer_invoice", retailer: null, mode: "upload" }],
+    ["Retail invoice, koi bhi ek retail invoice ka upload kar do.", { documentType: "retailer_invoice", retailer: null, mode: "upload" }],
+    ["Aaj ka Sharma General Store ka invoice upload karo.", { retailer: "sharma general store", mode: "upload", showOptions: false }],
+    ["Kal ka Gupta Traders ka invoice upload karo.", { retailer: "gupta traders", mode: "upload" }],
+    ["Aaj ke retailer invoices dhoondo.", { retailer: null, mode: "find" }],
+    ["Mujhe Verma Kirana Store ka invoice chahiye.", { retailer: "verma kirana store", mode: "find" }],
+    ["Aaj ka invoice dhoondo aur mujhe options dikhao.", { retailer: null, mode: "find", showOptions: true }],
+  ])("%s", (text, expected) => {
+    expect(parseUploadIntent(text)).toMatchObject({ kind: "upload", documentType: "retailer_invoice", ...expected });
+  });
+
+  it("'show' asks to find only with an invoice word: navigation commands stay navigation (full-suite regression, 2026-11-27)", () => {
+    for (const text of ["Show the pending orders for Raju General Store.", "show orders", "show documents", "show me the retailers", "Show documents that need review", "orders dikhao"]) expect(parseUploadIntent(text), text).toBeNull();
+    expect(parseUploadIntent("aaj ke invoices dikhao")).toMatchObject({ kind: "upload", documentType: "retailer_invoice", mode: "find" });
+    expect(parseUploadIntent("show today's retailer invoices")).toMatchObject({ kind: "upload", mode: "find" });
+  });
 });
+

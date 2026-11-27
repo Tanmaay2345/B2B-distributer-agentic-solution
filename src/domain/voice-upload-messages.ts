@@ -95,6 +95,11 @@ export function voiceUploadText(e: VoiceUploadEvent, lang: VoiceUploadLang): str
       if (lang === "hi") return `मुझे ${e.retailer ? `${e.retailer} का एक इनवॉइस` : "एक रिटेलर इनवॉइस"} मिला है: “${e.file}” (${e.evidence})। क्या मैं इसे अपलोड कर दूँ?`;
       return `Mujhe ${e.retailer ? `${e.retailer} ka ek invoice` : "ek retailer invoice"} mila hai: “${e.file}” (${e.evidence}). Kya main ise upload kar doon?`;
     case "found_several":
+      if (e.count === 1) {
+        if (lang === "en") return "I found one invoice. Would you like to upload it?";
+        if (lang === "hi") return "एक इनवॉइस मिला है। क्या आप इसे अपलोड करना चाहेंगे?";
+        return "Ek invoice mila hai. Kya aap ise upload karna chahenge?";
+      }
       if (lang === "en") return `I found ${e.count} invoices. Which one would you like to upload?`;
       if (lang === "hi") return `${e.count} इनवॉइस मिले हैं। आप कौन सा अपलोड करना चाहेंगे?`;
       return `${countWord(e.count)} invoices mile hain. Aap kaunsa upload karna chahenge?`;

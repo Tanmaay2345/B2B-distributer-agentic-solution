@@ -152,7 +152,9 @@ export function AgentPanel({
     spokenTurn.current = Boolean(body.transcriptionId);
     let outcome: WorkspaceOutcome;
     try {
-      outcome = await postJson<WorkspaceOutcome>("/api/commands", { ...body, requestId: newRequestId(), context: { conversationId } });
+      // D-153: the person's own timezone, so "aaj" and "kal" are their day, not the server's.
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      outcome = await postJson<WorkspaceOutcome>("/api/commands", { ...body, requestId: newRequestId(), context: { conversationId, ...(timeZone ? { timeZone } : {}) } });
     } catch (e) {
       setError(`${(e as ApiError).message} Nothing was started.`);
       setBusy(false);

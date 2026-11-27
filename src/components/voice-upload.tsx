@@ -165,12 +165,25 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
       const named = c.action.criteria.folder ?? null;
       const usable = folders.filter((f) => f.access === "granted" && (!named || folderKind(f.folder) === named)).map((f) => f.folder);
       if (!usable.length) {
+        // Audit fix (2026-11-27): another folder was shared than the one named: ask for that one again, do not say "denied".
+        if (named && folders.some((f) => f.access === "granted")) {
+          ack(c.action.token, "folder_access_requested");
+          return setState({ phase: "access", action: c.action, lang: c.lang, prompt: tell({ kind: "need_access" }, c.lang), renew: false });
+        }
         ack(c.action.token, "folder_access_denied");
         return offerPicker(tell({ kind: "access_denied" }, c.lang));
       }
       setState({ phase: "searching", action: c.action, lang: c.lang });
       const d = depsRef.current;
-      const result = await (d.index ?? ((f) => indexFolders(f)))(usable);
+      let result: IndexResult;
+      try {
+        result = await (d.index ?? ((f) => indexFolders(f)))(usable);
+      } catch {
+        // Audit fix: access withdrawn or the folder gone while it was read: said, and the picker offered (never stuck).
+        if (current.current !== c) return;
+        ack(c.action.token, "folder_access_denied");
+        return offerPicker(tell({ kind: "access_denied" }, c.lang));
+      }
       if (current.current !== c) return; // cancelled or replaced while searching
       c.files = result;
       const criteria = { documentType: c.action.documentType as UploadDocumentType, date: c.action.criteria.date, timeZone: c.action.criteria.date?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone, retailerNames: c.hints, retailer: c.action.criteria.retailer ?? null };
@@ -196,12 +209,14 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
         const prompt = tell({ kind: "found_not_processed", documentType: type, count: match.candidates.length }, c.lang);
         return setState({ phase: "found_only", action: c.action, lang: c.lang, prompt, candidates: match.candidates });
       }
-      const several = match.decision === "several";
+      // "options dikhao": the person asked to choose, so even a clear match is listed with its alternatives.
+      const several = match.decision === "several" || (c.action.criteria.showOptions === true && match.options.length > 0);
+      const offered = several ? match.options : match.candidates;
       const prompt = several
-        ? tell({ kind: "found_several", documentType: type, count: match.candidates.length }, c.lang)
+        ? tell({ kind: "found_several", documentType: type, count: offered.length }, c.lang)
         : tell({ kind: "found_one", documentType: type, file: match.candidates[0].file.name, evidence: evidenceSummary(match.candidates[0], c.lang), retailer: match.candidates[0].evidence.retailer }, c.lang);
       setPicked(several ? null : match.candidates[0].file.id);
-      setState({ phase: "confirm", action: c.action, lang: c.lang, prompt, candidates: match.candidates, several });
+      setState({ phase: "confirm", action: c.action, lang: c.lang, prompt, candidates: offered, several });
     },
     [offerPicker, tell],
   );
@@ -230,8 +245,13 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
         return setState({ phase: "asking", action, lang: reply.lang, prompt });
       }
       depsRef.current.say?.(reply.text, reply.lang);
-      void sharedFolders(e, account.current).then((states) => {
+      // Audit fix: the browser's folder memory (IndexedDB) may be unavailable: then the ordinary picker, never a stall.
+      void sharedFolders(e, account.current).catch(() => null).then((states) => {
         if (current.current?.action.id !== action.id) return;
+        if (!states) {
+          const prompt = tell({ kind: "no_folder_support" }, reply.lang);
+          return setState({ phase: "asking", action, lang: reply.lang, prompt });
+        }
         setShared(states);
         const named = action.criteria.folder ?? null;
         const relevant = named ? states.filter((s) => folderKind(s.folder) === named) : states;
@@ -254,14 +274,15 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
   const share = async (startIn: StartIn | "other") => {
     const c = current.current;
     if (!c || !account.current) return;
-    const res = await shareFolder(env(), account.current, startIn);
+    const res = await shareFolder(env(), account.current, startIn).catch(() => ({ ok: false as const, reason: "refused" as const }));
     if (!res.ok && res.reason !== "already_shared") {
       if (res.reason === "cancelled") return; // the dialog stays: another folder, the picker, or Cancel
       ack(c.action.token, "folder_access_denied");
       return offerPicker(tell({ kind: "access_denied" }, c.lang));
     }
     ack(c.action.token, "folder_access_granted");
-    const states = await sharedFolders(env(), account.current);
+    const states = await sharedFolders(env(), account.current).catch(() => null);
+    if (!states) return offerPicker(tell({ kind: "access_denied" }, c.lang));
     setShared(states);
     await search(states);
   };
@@ -271,7 +292,7 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
     const c = current.current;
     if (!c || !account.current) return;
     // Asked right away from the click (the browser needs it), for the folders already loaded.
-    const states = await renewAccess(shared);
+    const states = await renewAccess(shared).catch(() => shared.map((s) => ({ ...s, access: "denied" as const })));
     setShared(states);
     if (states.some((s) => s.access === "granted")) ack(c.action.token, "folder_access_granted");
     await search(states);

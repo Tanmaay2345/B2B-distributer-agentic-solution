@@ -23,6 +23,9 @@ export interface SyntheticCase {
   font: string;
   retailers: { name: Cell; instructions: Cell; rows: CaseRow[] }[];
   unassigned: CaseRow[];
+  /** Optional: the kind and date the document states (local browser tests of the invoice-date check). */
+  documentType?: "order" | "invoice";
+  documentDate?: string;
 }
 
 export const SYNTHETIC_DIR = path.join(/*turbopackIgnore: true*/ process.cwd(), "eval", "synthetic");
@@ -68,7 +71,8 @@ function row(r: CaseRow) {
 export function expectedOutput(c: SyntheticCase): ExtractionOutput {
   return {
     is_sales_document: true,
-    document_type: "order",
+    document_type: c.documentType ?? "order",
+    ...(c.documentDate ? { document_date: field(c.documentDate) } : {}),
     retailer_groups: c.retailers.map((r) => ({
       retailer_name: field(r.name),
       delivery_date_or_instructions: field(r.instructions),

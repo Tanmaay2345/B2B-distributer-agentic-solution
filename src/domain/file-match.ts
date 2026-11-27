@@ -72,6 +72,8 @@ export interface MatchResult {
   considered: number;
   /** Counts only (never names): why files were left out. */
   excluded: { type_or_size: number; hidden: number; sensitive: number; no_date_match: number; no_evidence: number; unsupported_type: number };
+  /** Every listed candidate in rank order (also when one of them is a clear match): what "options dikhao" shows. */
+  options: Candidate[];
   /** Files that look like the asked one but are another, unsupported kind (payment receipt, UPI, bank, supplier): counted, never offered. */
   unsupported: { kind: "payment_receipt" | "supplier_invoice"; count: number }[];
 }
@@ -272,6 +274,7 @@ export function matchCandidates(files: readonly FileFacts[], c: MatchCriteria): 
   return {
     decision: one ? "one" : listed.length ? "several" : "none",
     candidates: one ? [top] : listed,
+    options: listed,
     considered: files.length,
     excluded,
     unsupported: (["payment_receipt", "supplier_invoice"] as const).filter((k) => unsupported[k] > 0).map((kind) => ({ kind, count: unsupported[kind] })),

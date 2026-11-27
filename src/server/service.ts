@@ -2455,7 +2455,7 @@ export class BatchService {
     const known = said ? matchRetailerName(said, hints) : null;
     const requestId = input.transcriptionId ?? input.requestId ?? this.newId();
     const conversationId = input.context?.conversationId ?? null;
-    const criteria = { mode: intent.mode, date: invoice && day.kind === "range" ? day.range : null, retailer: invoice ? (known ?? said) : null, retailerKnown: Boolean(invoice && known), folder: invoice ? (intent.folder ?? null) : null, discover: invoice };
+    const criteria = { mode: intent.mode, date: invoice && day.kind === "range" ? day.range : null, retailer: invoice ? (known ?? said) : null, retailerKnown: Boolean(invoice && known), folder: invoice ? (intent.folder ?? null) : null, discover: invoice, showOptions: Boolean(invoice && intent.showOptions) };
     const { claims, token } = issueUploadAction({ orgId: actor.orgId, userId: actor.userId, documentType: intent.documentType, requestId, conversationId, language: lang, criteria }, this.now());
     const first = invoice ? reply({ kind: "search_started", documentType: intent.documentType, date: criteria.date, mode: intent.mode, retailer: criteria.retailer, folder: criteria.folder }) : reply({ kind: "slip_picker" });
     return { status: "upload_requested", action: { ...claims, token }, reply: first, retailerHints: invoice ? hints : [], transcript: text };

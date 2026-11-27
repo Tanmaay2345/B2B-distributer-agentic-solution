@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { ExtractionOutput } from "@/domain/extraction";
-import { SYNTHETIC_DIR, expectedOutput, imagePath, loadCases } from "@/eval/synthetic";
+import { SYNTHETIC_DIR, documentPath, expectedOutput, loadCases } from "@/eval/synthetic";
 import { ExtractionError, type Extractor, type ExtractorInput } from "../ports";
 
 /**
@@ -21,10 +21,11 @@ export class SyntheticExtractor implements Extractor {
   private index(): Map<string, ExtractionOutput> {
     if (!this.byHash) {
       this.byHash = new Map(
-        loadCases(this.dir).map((c) => [
-          createHash("sha256").update(readFileSync(imagePath(c, this.dir))).digest("hex"),
-          expectedOutput(c),
-        ]),
+        // Any test document of a case (png, jpg, webp or pdf): its bytes identify it.
+        loadCases(this.dir).flatMap((c) => {
+          const file = documentPath(c, this.dir);
+          return file ? [[createHash("sha256").update(readFileSync(file)).digest("hex"), expectedOutput(c)] as const] : [];
+        }),
       );
     }
     return this.byHash;

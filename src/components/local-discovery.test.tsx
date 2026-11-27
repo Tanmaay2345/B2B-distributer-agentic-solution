@@ -324,5 +324,44 @@ describe("finding the document in shared folders (D-153)", () => {
     expect(screen.getByTestId("message").textContent).toMatch(/could not be read from its folder/);
     expect(deps.upload).not.toHaveBeenCalled();
   });
+
+  it("'options dikhao': a clear match is still listed with the others for the person to choose", async () => {
+    await put("Downloads", [invoiceToday.h, file("Invoice_Raju_26-11-2026.pdf", "2026-11-26T10:00:00+05:30").h]);
+    render(<Harness d={deps} />);
+    act(() => api.begin(outcome({ criteria: { mode: "find", date: TODAY, showOptions: true, discover: true } })));
+    await waitFor(() => expect(phase()).toBe("confirm"));
+    expect(screen.getAllByRole("radio")).toHaveLength(2);
+    expect((screen.getByRole("button", { name: "Upload this file" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  // ---- Audit fixes (2026-11-27) ----
+  it("access withdrawn while the folder is read: said, the picker offered, never stuck on 'Searching'", async () => {
+    const broken: DirHandle = { kind: "directory", name: "Downloads", values: async function* () { throw Object.assign(new Error("revoked"), { name: "NotAllowedError" }); }, queryPermission: async () => "granted" };
+    await store.put(accountKey("org-a", "anita"), { id: "f1", name: "Downloads", startIn: "downloads", sharedAt: "", handle: broken });
+    render(<Harness d={deps} />);
+    act(() => api.begin(outcome()));
+    await waitFor(() => expect(phase()).toBe("asking"));
+    expect(screen.getByRole("alertdialog").textContent).toMatch(/permission nahi mili/);
+  });
+
+  it("the browser's folder memory is unavailable: the ordinary picker, never a stall", async () => {
+    store = { list: async () => Promise.reject(new Error("IndexedDB blocked")), put: async () => {}, remove: async () => {} };
+    render(<Harness d={deps} />);
+    act(() => api.begin(outcome()));
+    await waitFor(() => expect(phase()).toBe("asking"));
+    expect(screen.getByRole("alertdialog").textContent).toMatch(/folder share nahi kar sakta/);
+  });
+
+  it("'Download folder mein …' but Documents was shared: asked for Downloads again, not told 'denied'", async () => {
+    picker.mockResolvedValueOnce(dir("Documents", [invoiceToday.h]));
+    render(<Harness d={deps} />);
+    act(() => api.begin(outcome({ criteria: { mode: "upload", date: TODAY, folder: "downloads", discover: true } })));
+    await waitFor(() => expect(phase()).toBe("access"));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Share Documents" }));
+    await waitFor(() => expect(deps.acknowledge).toHaveBeenCalledWith("tok-1", "folder_access_granted"));
+    expect(phase()).toBe("access");
+    expect(screen.getByRole("button", { name: "Share Downloads" })).toBeTruthy();
+    expect(deps.upload).not.toHaveBeenCalled();
+  });
 });
 

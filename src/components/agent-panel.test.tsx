@@ -339,7 +339,8 @@ describe("D-152: a spoken upload command on the Documents assistant", () => {
     const dialog = await screen.findByRole("alertdialog");
     expect(dialog.textContent).toMatch(/folder share nahi kar sakta/); // no folder access in this test browser: the picker
     expect(screen.getByRole("button", { name: "Choose file" })).toBeTruthy();
-    expect(calls.find((c) => c.url === "/api/commands")?.body).toMatchObject({ transcriptionId: "tr-1", context: { conversationId: expect.stringMatching(/^[A-Za-z0-9_-]{8,64}$/) } });
+    // Real-browser finding (2026-11-27): the browser's timezone goes with the command, so "aaj" is the person's day.
+    expect(calls.find((c) => c.url === "/api/commands")?.body).toMatchObject({ transcriptionId: "tr-1", context: { conversationId: expect.stringMatching(/^[A-Za-z0-9_-]{8,64}$/), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } });
     expect(voiceUpload.upload).not.toHaveBeenCalled();
     expect(calls.some((c) => c.url === "/api/agent/tasks" && c.body)).toBe(false); // not the agent task
   });
