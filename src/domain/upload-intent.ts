@@ -68,6 +68,7 @@ const FIND_VERB = /\b(?:dhoondo|dhundo|dhoondh|dhundh|dhoondho|dhundho|dhoond|dh
 const SHOW_VERB = /\b(?:dikhao|dikha|dikhaao|show)\b|दिखाओ/u;
 /** "… aur mujhe options dikhao", "saare invoices dikhao": list every candidate, never pick one by itself. */
 const SHOW_OPTIONS = /\b(?:options?|opshan|sab|sabhi|saare|sare|saari|list|all)\b|विकल्प|सारे|सभी/u;
+const STRONG_UPLOAD_VERB = /\b(?:upload|uplod|apload|aplod|uplaod|attach)\b|अपलोड/u;
 const UPLOAD_VERB = /\b(?:upload|uplod|apload|aplod|uplaod|select|chuno|chunna|chun|attach|bhejo|bhej|daalo|dalo|daal|dal|add)\b|अपलोड|सेलेक्ट|चुनो|चुनें|भेजो|डालो/u;
 const COMPUTER = /\b(?:computer|computers|compute|komputer|laptop|pc|desktop|system|local|my files?|mere files?)\b|कंप्यूटर|कम्प्यूटर|लैपटॉप|सिस्टम/u;
 const OTHER_SOURCE = /\b(whatsapp|whats app|email|e-mail|mail|gmail|drive|google drive|camera|phone|mobile|dropbox|link|url)\b|व्हाट्सएप|ईमेल|कैमरा|फ़ोन|फोन|मोबाइल/u;
@@ -124,7 +125,7 @@ const cleanName = (words: string[]) => {
 export function retailerPhrase(text: string): string | null {
   const t = norm(text.replace(/(\w)['’]s\b/g, "$1 ka"));
   // Hinglish: the segment right before "ka/ki/ke … invoice"; "aaj ka", "kal ka" are skipped as dates.
-  const m = t.match(/^(.*?)\s(?:ka|ki|ke|का|की|के)\s(?:(?:retailer|रिटेलर)\s)?(?:invoice|invoices|bill|इनवॉइस|बिल)(?=\s|$)/u);
+  const m = t.match(/^(.*?)\s(?:ka|ki|ke|का|की|के)\s(?:(?:aaj|kal|parson|today|yesterday|\d{1,2}[-/.]\d{1,2}(?:[-/.]\d{2,4})?|आज|कल)\s(?:wala|wali|wale|ka|ki|ke|वाला|वाली|का)\s)?(?:(?:retailer|retail|रिटेलर)\s)?(?:invoice|invoices|bill|इनवॉइस|बिल)(?=\s|$)/u);
   if (m) {
     const segments = m[1].split(/\s(?:ka|ki|ke|का|की|के)\s/u);
     const name = cleanName(segments[segments.length - 1].split(" "));
@@ -137,13 +138,15 @@ export function retailerPhrase(text: string): string | null {
 }
 
 /** Null when the words are not an upload-from-computer command (the existing interpreter then handles them). */
-export function parseUploadIntent(text: string): UploadIntent | null {
+export function parseUploadIntent(text: string, opts: { strict?: boolean } = {}): UploadIntent | null {
   const t = norm(text);
   if (!t || t.length > 300) return null;
   const finding = FIND_VERB.test(t) || (SHOW_VERB.test(t) && INVOICE.test(t));
-  if (!UPLOAD_VERB.test(t) && !finding) return null;
+  // D-156: inside a document ("strict"), only a real upload verb counts: "is invoice mein Maggi add karo" is an edit.
+  const uploading = (opts.strict ? STRONG_UPLOAD_VERB : UPLOAD_VERB).test(t);
+  if (!uploading && !finding) return null;
   // Uploading wins when both are said ("dhoondh ke upload karo"): it still searches first, then asks.
-  const mode: UploadMode = UPLOAD_VERB.test(t) ? "upload" : "find";
+  const mode: UploadMode = uploading ? "upload" : "find";
   const docWord = INVOICE.test(t) || SLIP.test(t) || (ORDER.test(t) && RETAILER.test(t));
   const computer = COMPUTER.test(t) || DOWNLOADS.test(t) || DOCUMENTS_FOLDER.test(t);
   // Claimed only with a document-type word or the computer as source: "upload a document" stays navigation.

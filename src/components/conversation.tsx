@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { Issue, ReviewState } from "@/domain/types";
-import type { ActionOutcome } from "@/server/service";
+import type { ActionOutcome, DocumentCommandOutcome, VoiceUploadOutcome } from "@/server/service";
 import type { ReplyLanguage } from "@/server/voice/language";
 import type { NavigationTarget } from "@/server/voice/ports";
 import type { Reply as ServerReply } from "@/server/voice/replies";
@@ -42,6 +42,7 @@ import { MAX_RECORDING_MS, startFailureMessage, startMicRecording, type Recorder
 import { browserMicrophone, micRefusal, useMicrophonePermission, type MicRefusal, type MicrophoneAccess } from "./microphone-permission";
 import { voiceLabel, voiceScene, type VoiceScene } from "./voice-scene";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
+import { defaultVoiceUploadDeps, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
 
 /**
  * The voice assistant over the retailer tables (D-075, D-078, D-090). There is no text box and no chat log: the employee
@@ -158,7 +159,13 @@ export function ConversationPanel({
   inline = false,
   startOnOpen = false,
   readyLabel,
+  onOpenHref = (href: string) => window.location.assign(href),
+  voiceUpload: voiceUploadDeps,
 }: {
+  /** D-156: opens a page by its address (the uploaded document's Retailer page). */
+  onOpenHref?: (href: string) => void;
+  /** D-156: replaces the voice upload's requests (tests). */
+  voiceUpload?: VoiceUploadDeps;
   review: ReviewState;
   issues: Issue[];
   disabled: boolean;
@@ -166,9 +173,9 @@ export function ConversationPanel({
   /** `prefix`: the words of earlier parts of the same command; the answer says whether all of it is complete (D-081). */
   transcribe: (audio: Uint8Array, requestId?: string, prefix?: string) => Promise<Transcription & { complete?: boolean | null; heardLanguage?: HeardLanguage }>;
   /** A transcription → POST /api/batches/:id/commands { transcriptionId }. */
-  interpret: (transcriptionId: string | string[], requestId?: string, extra?: { carry?: Carry; offered?: string[] } & LanguageExtra) => Promise<ActionOutcome>;
+  interpret: (transcriptionId: string | string[], requestId?: string, extra?: { carry?: Carry; offered?: string[] } & LanguageExtra) => Promise<DocumentCommandOutcome>;
   /** A command without a recording (D-079): a number chosen on screen, or "undo"; same server path, applied when clear. */
-  command?: (text: string, extra?: { carry?: Carry; chosenValue?: string; requestId?: string } & LanguageExtra) => Promise<ActionOutcome>;
+  command?: (text: string, extra?: { carry?: Carry; chosenValue?: string; requestId?: string } & LanguageExtra) => Promise<DocumentCommandOutcome>;
   /** Confirms or rejects on the server; resolves with the proposal actually applied (a corrected number) and the reply. */
   decide: (proposal: Proposal, confirm: boolean, confirmedValue?: string, language?: LanguageExtra) => Promise<(Proposal & { reply?: ServerReply }) | void>;
   resolveClarification: (clarificationId: string, candidateId: string, language?: LanguageExtra) => Promise<ActionOutcome>;
@@ -410,6 +417,12 @@ export function ConversationPanel({
     readAloud(r.spoken ?? r.text, r.language ?? lastLanguage.current ?? undefined);
   };
 
+  // D-156: the voice upload runs inside this conversation: its lines are said in this voice and shown as the reply.
+  const upload = useVoiceUpload(voiceUploadDeps ?? defaultVoiceUploadDeps(onOpenHref, (text, lang) => {
+    setReply({ text, language: lang });
+    readAloud(text, lang);
+  }));
+
   const setWaiting = (w: Waiting | null) => {
     setWaitingState(w);
     const proposal = w?.status === "proposal_created" ? w.proposal : null;
@@ -417,8 +430,19 @@ export function ConversationPanel({
     onProposalChange?.(proposal);
   };
 
+  /** D-156: a voice upload or search, said in this assistant: discovery runs here, in this panel. */
+  function respondUpload(o: VoiceUploadOutcome) {
+    const language = o.reply.lang as ReplyLanguage;
+    noteLanguage(language);
+    tell({ text: o.reply.text, language });
+    setPhase("notice");
+    if (o.status === "upload_requested") upload.begin(o);
+  }
+
   /** Turns one server answer into what the assistant says and shows, and what the tables mark. */
-  function respond(o: ActionOutcome) {
+  function respond(answer: DocumentCommandOutcome) {
+    if (answer.status === "upload_requested" || answer.status === "upload_clarification") return respondUpload(answer);
+    const o: ActionOutcome = answer;
     onAttention([]);
     setAsked(null);
     setQuantityError(null);
@@ -1190,6 +1214,8 @@ export function ConversationPanel({
 
       {/* Without a card the state is still announced. */}
       {!showCard && <p className="visually-hidden vf-title" role="status" aria-live="polite">{title}</p>}
+
+      {upload.element}
 
       {session && (
         <div className="vf-session" role="group" aria-label={SESSION_WORDS[replyLang].end}>

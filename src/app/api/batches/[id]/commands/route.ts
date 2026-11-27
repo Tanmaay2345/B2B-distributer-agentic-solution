@@ -33,6 +33,9 @@ const Body = z
         tapped: z.boolean().optional(),
         // The two quantities on screen: these words are a spoken answer, and only one of them can come of it (D-096).
         offered: z.array(z.string().regex(/^\d+(?:\.\d+)?$/).max(20)).length(2).optional(),
+        // D-156: a voice upload or search said in a document's assistant: the conversation and the person's timezone.
+        conversationId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional(),
+        timeZone: z.string().regex(/^[A-Za-z0-9_+\-/]{1,64}$/).optional(),
       })
       .strict()
       .optional(),
@@ -54,5 +57,6 @@ const Body = z
  */
 export async function POST(request: Request, { params }: Params<"id">) {
   const { id } = await params;
-  return handle(async () => scoped(request).interpretCommand(id, Body.parse(await request.json())));
+  // D-156: a voice upload or search said in this document's assistant is answered too (strict upload words only).
+  return handle(async () => scoped(request).interpretCommandOrUpload(id, Body.parse(await request.json())));
 }

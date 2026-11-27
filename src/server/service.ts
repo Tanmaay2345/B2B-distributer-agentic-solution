@@ -292,6 +292,28 @@ export interface BatchView {
  * carries the language it was given in and the assistant's reply in that language (D-082); neither changes the result.
  */
 export type ActionOutcome = ActionOutcomeBase & { language?: LanguageContext; reply?: Reply };
+/** D-156: what a document's command route answers: a change, a question … or a voice upload or search. */
+export type DocumentCommandOutcome = ActionOutcome | VoiceUploadOutcome;
+
+/**
+ * D-152…D-156: a voice upload or search, answered from ANY voice entry point (the Documents assistant, the Voice
+ * Assistant, a Retailer page's assistant): the page runs the discovery in its own panel.
+ */
+export type VoiceUploadOutcome =
+  /**
+   * D-152: "upload a retailer invoice from my computer". The page asks the person to choose the file (their own click
+   * opens the picker) and sends it with `action.token` through the ordinary upload route. Nothing was uploaded yet.
+   */
+  | {
+      status: "upload_requested";
+      action: UploadActionClaims & { token: string };
+      reply: { text: string; lang: VoiceUploadLang };
+      /** D-153: this organisation's own retailer names, for names in file names (matched in the browser only). */
+      retailerHints: string[];
+      transcript: string;
+    }
+  /** D-152: an upload command whose document type is missing, contradictory or not readable here: asked, not guessed. */
+  | { status: "upload_clarification"; about?: "type" | "date"; options: UploadDocumentType[]; reply: { text: string; lang: VoiceUploadLang }; transcript: string };
 type ActionOutcomeBase =
   | { status: "proposal_created"; proposal: Proposal; replayed?: boolean; carry?: Carry }
   /** Applied at once (voice-first, D-079): every part was clear. Audited like a confirmed proposal; undo works the same. */
@@ -368,15 +390,18 @@ export interface TranscribeInput {
  * other ("sharma general store" ↔ "Sharma General Store"; "gupta" ↔ "Gupta Traders"). Only one such record, else none.
  */
 export function matchRetailerName(said: string, names: string[]): string | null {
-  const generic = new Set(["store", "stores", "general", "kirana", "shop", "mart", "traders", "trader", "the", "and", "provision", "provisions", "enterprises", "agency", "bhandar", "co"]);
-  const words = (n: string) => n.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3 && !generic.has(w));
+  // Every word counts, generic ones too: "Sharma General Store" is not "Sharma Kirana Store" (Production audit,
+  // 2026-11-27). Plural "s" is ignored ("Laxmi Provisions" = "Laxmi Provision").
+  const words = (n: string) => n.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((w) => (w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w));
   const s = words(said);
   if (!s.length) return null;
-  const hits = names.filter((n) => {
-    const w = words(n);
-    return w.length > 0 && (s.every((x) => w.includes(x)) || w.every((x) => s.includes(x)));
-  });
-  return hits.length === 1 ? hits[0] : null;
+  const key = (w: string[]) => [...w].sort().join(" ");
+  // 1. The same name, word for word (any order).
+  const exact = [...new Set(names.filter((n) => key(words(n)) === key(s)))];
+  if (exact.length) return exact.length === 1 || new Set(exact.map((n) => key(words(n)))).size === 1 ? exact[0] : null;
+  // 2. A shorter form said ("Gupta" for "Gupta Traders"): every word said is in exactly one record name.
+  const containing = [...new Set(names.filter((n) => s.every((w) => words(n).includes(w))))];
+  return containing.length === 1 ? containing[0] : null;
 }
 
 /** D-153: the file a voice upload chose, as the audit keeps it (never a path). */
@@ -416,27 +441,13 @@ export interface WorkspaceCommandInput {
 
 /** Everything the per-document flow can answer, plus workspace-only outcomes. None of these changed data. */
 export type WorkspaceOutcome =
-  | ActionOutcome
+  | DocumentCommandOutcome
   /** The agent's multi-document task: the page starts it through the agent (same words / transcription). */
   | { status: "agent_task"; transcript: string; transcriptionId: string | null }
   /** The command needs a document as its target and none is open: the employee must choose one (nothing guessed). */
   | { status: "needs_document"; message: string; transcript: string }
   /** A plain answer about the current document's state; nothing to do. */
-  | { status: "info"; message: string; transcript: string }
-  /**
-   * D-152: "upload a retailer invoice from my computer". The page asks the person to choose the file (their own click
-   * opens the picker) and sends it with `action.token` through the ordinary upload route. Nothing was uploaded yet.
-   */
-  | {
-      status: "upload_requested";
-      action: UploadActionClaims & { token: string };
-      reply: { text: string; lang: VoiceUploadLang };
-      /** D-153: this organisation's own retailer names, for names in file names (matched in the browser only). */
-      retailerHints: string[];
-      transcript: string;
-    }
-  /** D-152: an upload command whose document type is missing, contradictory or not readable here: asked, not guessed. */
-  | { status: "upload_clarification"; about?: "type" | "date"; options: UploadDocumentType[]; reply: { text: string; lang: VoiceUploadLang }; transcript: string };
+  | { status: "info"; message: string; transcript: string };
 
 /** A read-only table answer: each retailer with its lines, or its totals per unit (D-067). */
 export type AnswerTable = { retailer: string; lines: { product: string; quantity: string; unit: string }[] }[];
@@ -464,7 +475,7 @@ export interface CommandInput {
    * `tapped`: a button sent this, so its words say nothing about the language the person speaks (D-094).
    * `offered`: the two quantities on screen; these words are a spoken answer, and only one of them can come of it (D-096).
    */
-  context?: { focusedRowId?: string; carry?: Carry; chosenValue?: string; lastLanguage?: ReplyLanguage; tapped?: boolean; offered?: string[] };
+  context?: { focusedRowId?: string; carry?: Carry; chosenValue?: string; lastLanguage?: ReplyLanguage; tapped?: boolean; offered?: string[]; conversationId?: string; timeZone?: string };
   /** Voice-first screen (D-079): apply a complete, unambiguous, clearly heard change without asking again. */
   directApply?: boolean;
   /**
@@ -894,6 +905,8 @@ export class BatchService {
       proposeRevert: (batchId: string, eventId: string) => this.previewAction(actor, batchId, { action: "revert_change", audit_event_id: eventId }, "manual", {}),
       transcribe: (input: TranscribeInput) => this.transcribe(actor, input),
       interpretCommand: (batchId: string, input: CommandInput) => this.interpretCommand(actor, batchId, input),
+      /** D-156: the command route: a voice upload or search first (strict words), else the document's command. */
+      interpretCommandOrUpload: (batchId: string, input: CommandInput) => this.interpretCommandOrUpload(actor, batchId, input),
       commandComplete: (batchId: string, text: string) => this.commandComplete(actor, batchId, text),
       interpretWorkspaceCommand: (input: WorkspaceCommandInput) => this.interpretWorkspaceCommand(actor, input),
     };
@@ -2370,7 +2383,8 @@ export class BatchService {
     const batchId = input.context?.batchId;
     const batch = batchId ? await this.requireBatch(actor, batchId) : null;
     if (batch && batch.status === "in_review" && batch.review) {
-      return this.interpretCommand(actor, batch.id, { text: input.text, transcriptionId: input.transcriptionId, requestId: input.requestId, context: { focusedRowId: input.context?.focusedRowId } });
+      // D-156: the document flow checks for a voice upload or search first (strict words), like every assistant.
+      return this.interpretCommandOrUpload(actor, batch.id, { text: input.text, transcriptionId: input.transcriptionId, requestId: input.requestId, context: { focusedRowId: input.context?.focusedRowId, conversationId: input.context?.conversationId, timeZone: input.context?.timeZone } });
     }
     const { text, transcriptionId } = await this.commandText(actor, input);
     if (!this.limiter.take(`interpret:${actor.orgId}:${actor.userId}`)) {
@@ -2428,8 +2442,8 @@ export class BatchService {
    * else the request id), so a repeated command is the same action; it is scoped to this user and organisation and
    * expires (UPLOAD_ACTION_TTL_MS).
    */
-  private async uploadCommand(actor: Actor, text: string, input: WorkspaceCommandInput): Promise<WorkspaceOutcome | null> {
-    const intent = parseUploadIntent(text);
+  private async uploadCommand(actor: Actor, text: string, input: WorkspaceCommandInput, opts: { strict?: boolean } = {}): Promise<WorkspaceOutcome | null> {
+    const intent = parseUploadIntent(text, { strict: opts.strict });
     if (!intent) return null;
     // The command's language as said: Hindi in Latin letters is Hinglish, and is answered in Hinglish (Latin letters).
     const heard = detectLanguage(text);
@@ -2509,6 +2523,21 @@ export class BatchService {
    * read from the command's own words (stored transcript or text), and the reply is worded from the result. Language
    * never changes what is done: the result is computed first, exactly as before, and only described afterwards.
    */
+  async interpretCommandOrUpload(actor: Actor, batchId: string, input: CommandInput): Promise<DocumentCommandOutcome> {
+    // D-156: a voice upload or search is the same from every assistant, a document's included (the Voice Assistant
+    // and Retailer pages): checked first, only for strong upload or search words, so an edit is never taken for one.
+    if (!input.context?.tapped && (input.text || input.transcriptionId || input.transcriptionIds?.length)) {
+      await this.requireBatch(actor, batchId); // the document must be this organisation's, as for any command
+      const said = await this.commandText(actor, input).catch(() => null);
+      if (said) {
+        const upload = await this.uploadCommand(actor, said.text, { transcriptionId: said.transcriptionId ?? undefined, requestId: input.requestId, context: { conversationId: input.context?.conversationId, timeZone: input.context?.timeZone } }, { strict: true });
+        if (upload) return upload as DocumentCommandOutcome;
+      }
+    }
+    return this.interpretCommand(actor, batchId, input);
+  }
+
+  /** A document's command (a change, a question …), without the voice upload check (internal and agent callers). */
   async interpretCommand(actor: Actor, batchId: string, input: CommandInput): Promise<ActionOutcome> {
     let before: Batch | undefined; // the document as it was, loaded once by the command: names lines moved or removed
     const outcome = await this.interpretCommandCore(actor, batchId, input, (b) => (before = b));

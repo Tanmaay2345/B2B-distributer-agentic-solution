@@ -336,7 +336,7 @@ describe("D-152: a spoken upload command on the Documents assistant", () => {
     render(<AgentPanel startRecording={async () => recorder as never} voiceUpload={voiceUpload} />);
     await user.click(screen.getByRole("button", { name: "Speak" }));
     await user.click(screen.getByRole("button", { name: "Stop and send" }));
-    const dialog = await screen.findByRole("alertdialog");
+    const dialog = await screen.findByTestId("voice-upload-step");
     expect(dialog.textContent).toMatch(/folder share nahi kar sakta/); // no folder access in this test browser: the picker
     expect(screen.getByRole("button", { name: "Choose file" })).toBeTruthy();
     // Real-browser finding (2026-11-27): the browser's timezone goes with the command, so "aaj" is the person's day.
@@ -351,6 +351,6 @@ describe("D-152: a spoken upload command on the Documents assistant", () => {
     render(<AgentPanel />);
     await user.click(screen.getByRole("button", { name: "Process today's documents" }));
     expect(await screen.findByText("Aap kaunsa document upload karna chahte hain?")).toBeTruthy();
-    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByTestId("voice-upload-step")).toBeNull();
   });
 });

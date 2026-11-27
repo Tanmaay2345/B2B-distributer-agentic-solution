@@ -421,3 +421,57 @@ describe("real Chrome + Gnani transcripts (2026-11-27)", () => {
   });
 });
 
+
+describe("retailer names said by voice → this organisation's records (Production audit, 2026-11-27)", () => {
+  it("every word counts: a different retailer with the same first word is never taken", async () => {
+    const { matchRetailerName } = await import("./service");
+    const b = ["Sharma Kirana Store", "Gupta Brothers", "Gupta General Store", "Raju General Store", "Laxmi Provision", "Laxmi Provisions", "Verma Kirana Store"];
+    expect(matchRetailerName("sharma general store", b)).toBeNull(); // not Sharma Kirana Store
+    expect(matchRetailerName("sharma general store", [...b, "Sharma General Store"])).toBe("Sharma General Store");
+    expect(matchRetailerName("gupta", b)).toBeNull(); // two Guptas: never guessed
+    expect(matchRetailerName("gupta traders", b)).toBeNull();
+    expect(matchRetailerName("gupta brothers", b)).toBe("Gupta Brothers");
+    expect(matchRetailerName("raju", b)).toBe("Raju General Store");
+    expect(matchRetailerName("verma kirana store", b)).toBe("Verma Kirana Store");
+    expect(matchRetailerName("laxmi provisions", b)).toBe("Laxmi Provision"); // the same name, plural ignored
+    expect(matchRetailerName("raju kirana", b)).toBeNull();
+  });
+});
+
+describe("D-156: a voice upload said in a document's assistant (Voice Assistant, Retailer page) — the live Production failure", () => {
+  const docCommand = async (batchId: string, body: unknown, actor = ANITA) => {
+    const { POST } = await import("@/app/api/batches/[id]/commands/route");
+    const res = await POST(new Request(`http://localhost/api/batches/${batchId}/commands`, { method: "POST", headers: { "content-type": "application/json", ...headers(actor) }, body: JSON.stringify(body) }), { params: Promise.resolve({ id: batchId }) });
+    const json = await res.json();
+    return { status: res.status, code: json.ok ? null : (json.error.code as string), data: json.data };
+  };
+  const reviewDoc = async () => {
+    const up = await upload(PNG(40), null);
+    await runBackground();
+    expect((await core.forActor(ANITA).view(up.data.batchId)).batch.status).toBe("in_review");
+    return up.data.batchId as string;
+  };
+
+  it("the spoken command (as Gnani heard it in Production) is an upload request, not 'go to the Upload page'", async () => {
+    const id = await reviewDoc();
+    const t = await core.forActor(ANITA).transcribe({ audio: textAsWav("Aaj ka retail ka invoice upload karto.") });
+    const r = await docCommand(id, { transcriptionId: t.id, context: { conversationId: "conv-12345678", timeZone: "Asia/Kolkata" } });
+    expect(r.data).toMatchObject({ status: "upload_requested", action: { documentType: "retailer_invoice", criteria: { mode: "upload", discover: true, date: { from: "2026-11-27" } }, conversationId: "conv-12345678" } });
+    expect(r.data.status).not.toBe("navigate");
+    const sharma = await docCommand(id, { text: "Aaj ka Sharma General Store ka invoice upload karo." });
+    expect(sharma.data).toMatchObject({ status: "upload_requested", action: { criteria: { retailer: "sharma general store" } } });
+  });
+
+  it("an edit that mentions the invoice stays an edit of this document", async () => {
+    const id = await reviewDoc();
+    const r = await docCommand(id, { text: "is invoice mein Maggi 10 add karo" });
+    expect(r.data.status).not.toMatch(/^upload_/);
+  });
+
+  it("the Documents route with a document in review open answers the upload too; another organisation's document is refused", async () => {
+    const id = await reviewDoc();
+    expect((await command({ text: "Raju ka kal wala invoice upload karna hai.", context: { batchId: id } })).data).toMatchObject({ status: "upload_requested", action: { criteria: { retailer: "Raju General Store", retailerKnown: true, date: { from: "2026-11-26" } } } });
+    expect(await docCommand(id, { text: "Aaj ka invoice upload karo" }, BHARAT)).toMatchObject({ status: 404 });
+  });
+});
+

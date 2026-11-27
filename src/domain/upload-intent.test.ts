@@ -111,5 +111,23 @@ describe("upload commands (D-152)", () => {
     expect(parseUploadIntent("aaj ke invoices dikhao")).toMatchObject({ kind: "upload", documentType: "retailer_invoice", mode: "find" });
     expect(parseUploadIntent("show today's retailer invoices")).toMatchObject({ kind: "upload", mode: "find" });
   });
+
+  // D-156: the Voice Assistant commands of the integration brief, and the strict words inside a document.
+  it.each([
+    ["Aaj ka Sharma General Store ka invoice upload karo.", { retailer: "sharma general store", mode: "upload" }],
+    ["Find Sharma General Store's invoice for today.", { retailer: "sharma general store", mode: "find" }],
+    ["Raju ka kal wala invoice upload karna hai.", { retailer: "raju", mode: "upload" }],
+    ["Mujhe Gupta Traders ka invoice dhoondh kar do.", { retailer: "gupta traders", mode: "find" }],
+    ["Aaj ka retail ka invoice upload karto.", { retailer: null, mode: "upload" }],
+  ])("%s", (text, expected) => {
+    expect(parseUploadIntent(text, { strict: true })).toMatchObject({ kind: "upload", documentType: "retailer_invoice", ...expected });
+  });
+
+  it("inside a document (strict), an edit with 'add' or 'daalo' is never taken for an upload", () => {
+    for (const text of ["is invoice mein Maggi 10 add karo", "invoice mein Parle-G daal do", "is bill mein Tata Salt 5 add kar do", "select the invoice line for Maggi"]) {
+      expect(parseUploadIntent(text, { strict: true }), text).toBeNull();
+    }
+    expect(parseUploadIntent("is invoice mein Maggi 10 add karo")).not.toBeNull(); // the Documents assistant keeps the broader words
+  });
 });
 

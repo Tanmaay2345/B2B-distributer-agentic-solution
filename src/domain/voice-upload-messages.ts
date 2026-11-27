@@ -21,7 +21,9 @@ export type VoiceUploadEvent =
   | { kind: "need_access" }
   | { kind: "access_denied" }
   | { kind: "no_folder_support" }
-  | { kind: "found_one"; documentType: UploadDocumentType; file: string; evidence: string; retailer?: string | null }
+  | { kind: "found_one"; documentType: UploadDocumentType; file: string; evidence: string; retailer?: string | null; date?: DateRange | null }
+  /** D-156: the person chose one of several: the explicit question before anything is uploaded. */
+  | { kind: "confirm_choice"; file: string; retailer?: string | null; date?: DateRange | null }
   | { kind: "found_several"; documentType: UploadDocumentType; count: number }
   | { kind: "found_none"; documentType: UploadDocumentType; date: DateRange | null; files: number; folders: number; truncated: boolean }
   | { kind: "found_not_processed"; documentType: UploadDocumentType; count: number }
@@ -46,6 +48,16 @@ function when(r: DateRange | null, lang: VoiceUploadLang): string {
   if (lang === "en") return ` from ${span}${r.certainty === "assumed_past" ? " (I took “kal” as yesterday)" : ""}`;
   if (lang === "hi") return ` (${span}${r.certainty === "assumed_past" ? ", “कल” को बीता हुआ कल माना" : ""})`;
   return ` (${span}${r.certainty === "assumed_past" ? ", “kal” ko beeta hua kal maana" : ""})`;
+}
+
+/** " for today", " aaj ka", " (27 Nov)" … for the day asked; empty without one. */
+function forDay(r: DateRange | null | undefined, lang: VoiceUploadLang): string {
+  if (!r) return "";
+  const today = r.phrase === "aaj";
+  const yday = r.phrase === "kal" || r.phrase === "yesterday";
+  if (lang === "en") return today ? " for today" : yday ? " for yesterday" : ` for ${r.from === r.to ? day(r.from) : `${day(r.from)}–${day(r.to)}`}`;
+  if (lang === "hi") return today ? " आज का" : yday ? " कल का" : ` ${day(r.from)} का`;
+  return today ? " aaj ka" : yday ? " kal ka" : ` ${day(r.from)} ka`;
 }
 
 /** "aaj ke ", "kal ke ", "27 Nov ke ", or nothing (Hinglish, before "retailer invoices"). */
@@ -91,9 +103,13 @@ export function voiceUploadText(e: VoiceUploadEvent, lang: VoiceUploadLang): str
       if (lang === "hi") return "यह ब्राउज़र फ़ोल्डर शेयर नहीं कर सकता, इसलिए मैं नहीं ढूँढ सकता। कृपया फ़ाइल खुद चुनें।";
       return "Yeh browser folder share nahi kar sakta, isliye main dhoondh nahi sakta. File khud chun lijiye.";
     case "found_one":
-      if (lang === "en") return `I found ${e.retailer ? `an invoice of ${e.retailer}` : "a retailer invoice"}: “${e.file}” (${e.evidence}). Shall I upload it?`;
-      if (lang === "hi") return `मुझे ${e.retailer ? `${e.retailer} का एक इनवॉइस` : "एक रिटेलर इनवॉइस"} मिला है: “${e.file}” (${e.evidence})। क्या मैं इसे अपलोड कर दूँ?`;
-      return `Mujhe ${e.retailer ? `${e.retailer} ka ek invoice` : "ek retailer invoice"} mila hai: “${e.file}” (${e.evidence}). Kya main ise upload kar doon?`;
+      if (lang === "en") return `I found ${e.retailer ? `${e.retailer}'s invoice` : "a retailer invoice"}${forDay(e.date, "en")}: “${e.file}” (${e.evidence}). Do you want me to upload this file?`;
+      if (lang === "hi") return `मुझे ${e.retailer ? `${e.retailer} का${forDay(e.date, "hi")} इनवॉइस` : `${forDay(e.date, "hi")} एक रिटेलर इनवॉइस`} मिला है: “${e.file}” (${e.evidence})। क्या मैं इसे अपलोड कर दूँ?`;
+      return `Mujhe ${e.retailer ? `${e.retailer} ka${forDay(e.date, "hinglish")} ek invoice` : `${forDay(e.date, "hinglish")} ek retailer invoice`.trim()} mila hai: “${e.file}” (${e.evidence}). Kya main ise upload kar doon?`;
+    case "confirm_choice":
+      if (lang === "en") return `You chose “${e.file}”${e.retailer ? `, ${e.retailer}'s invoice` : ""}${forDay(e.date, "en")}. Do you want me to upload this file?`;
+      if (lang === "hi") return `आपने “${e.file}” चुनी${e.retailer ? ` (${e.retailer} का इनवॉइस)` : ""}। क्या मैं इसे अपलोड कर दूँ?`;
+      return `Aapne “${e.file}” chuni${e.retailer ? ` (${e.retailer} ka invoice)` : ""}. Kya main ise upload kar doon?`;
     case "found_several":
       if (e.count === 1) {
         if (lang === "en") return "I found one invoice. Would you like to upload it?";
@@ -193,16 +209,20 @@ export function voiceUploadLang(lang: string | null | undefined): VoiceUploadLan
  * (unverified), the PDF's creation date and the file's modification date (file dates, not the invoice date). The real
  * invoice date is read when the confirmed document is processed.
  */
-export function evidenceLines(e: import("./file-match").Candidate, lang: VoiceUploadLang): string[] {
+export function evidenceLines(e: import("./file-match").Candidate, lang: VoiceUploadLang, requested: DateRange | null = null): string[] {
   const d = (x: { day: string } | null) => (x ? day(x.day) : null);
   const ev = e.evidence;
   const en = lang === "en";
   const lines: string[] = [];
+  // D-156: what was asked, how sure the match is and why (fixed labels), before the dates themselves.
+  const sure = e.confidence === "high" ? (en ? "high" : "zyada") : e.confidence === "medium" ? (en ? "medium" : "medium") : en ? "low" : "kam";
+  lines.push(en ? `Match: ${sure} confidence (${reasons(e, true)})` : `Match: ${sure} bharosa (${reasons(e, false)})`);
+  if (requested) lines.push(en ? `Requested date: ${requested.from === requested.to ? day(requested.from) : `${day(requested.from)}–${day(requested.to)}`}` : `Maangi gayi date: ${requested.from === requested.to ? day(requested.from) : `${day(requested.from)}–${day(requested.to)}`}`);
   if (ev.filenameDate) lines.push(en ? `Date in the file name: ${d(ev.filenameDate)}` : `File ke naam mein date: ${d(ev.filenameDate)}`);
   if (ev.contentDate) lines.push(en ? `Date written in the PDF: ${d(ev.contentDate)} (checked again when it is read)` : `PDF mein likhi date: ${d(ev.contentDate)} (padhte waqt dobara check hogi)`);
   if (ev.pdfCreatedDate) lines.push(en ? `PDF created: ${d(ev.pdfCreatedDate)} (a file date, not the invoice date)` : `PDF bani: ${d(ev.pdfCreatedDate)} (file ki date, invoice ki nahi)`);
   lines.push(en ? `File last modified: ${d(ev.modifiedDate)} (a file date, not the invoice date)` : `File last modify hui: ${d(ev.modifiedDate)} (file ki date, invoice ki nahi)`);
-  if (ev.retailer) lines.push(en ? `Retailer name: ${ev.retailer}` : `Retailer ka naam: ${ev.retailer}`);
+  lines.push(en ? `Retailer identified: ${ev.retailer ?? "none in the name or text"}` : `Pehchana gaya retailer: ${ev.retailer ?? "naam ya text mein nahi"}`);
   if (ev.otherTypes.length || e.labels.includes("other_type_words")) lines.push(en ? "Its name also has words of another document type" : "Iske naam mein dusre document type ke shabd bhi hain");
   lines.push(en ? "Invoice date: verified when the document is processed" : "Invoice date: document process hote waqt verify hogi");
   return lines;
@@ -215,4 +235,21 @@ export function evidenceSummary(e: import("./file-match").Candidate, lang: Voice
   if (ev.filenameDate && ev.filenameDate.distance === 0) return en ? `its name has the date ${day(ev.filenameDate.day)}` : `naam mein ${day(ev.filenameDate.day)} ki date hai`;
   if (ev.contentDate && ev.contentDate.distance === 0) return en ? `the PDF says ${day(ev.contentDate.day)}` : `PDF mein ${day(ev.contentDate.day)} likha hai`;
   return en ? `last modified ${day(ev.modifiedDate.day)}` : `${day(ev.modifiedDate.day)} ko modify hui`;
+}
+
+/** The match's reasons as short words, from the matcher's fixed labels. */
+function reasons(e: import("./file-match").Candidate, en: boolean): string {
+  const L: Record<string, [string, string]> = {
+    asked_retailer: ["the retailer you named", "aapka bataya retailer"],
+    retailer_name: ["a retailer on record", "record wala retailer"],
+    filename_date: ["the date in the file name", "file naam mein date"],
+    content_date: ["the date inside the PDF", "PDF ke andar date"],
+    type_words: ["invoice words in the name", "naam mein invoice shabd"],
+    content_type_words: ["invoice words in the PDF", "PDF mein invoice shabd"],
+    near_date: ["only a day off", "sirf ek din ka farak"],
+    other_retailer: ["another retailer's name", "dusre retailer ka naam"],
+    other_type_words: ["words of another document type", "dusre document type ke shabd"],
+  };
+  const words = e.labels.filter((l) => L[l]).map((l) => L[l][en ? 0 : 1]);
+  return words.length ? words.join(", ") : en ? "file dates only" : "sirf file ki dates";
 }

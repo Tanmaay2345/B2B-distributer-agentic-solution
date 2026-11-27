@@ -95,7 +95,7 @@ describe("finding the document in shared folders (D-153)", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "Share Downloads" }));
     expect(picker).toHaveBeenCalledWith({ id: "kirana-downloads", mode: "read", startIn: "downloads" });
     await waitFor(() => expect(phase()).toBe("confirm"));
-    const dialog = screen.getByRole("alertdialog");
+    const dialog = screen.getByTestId("voice-upload-step");
     expect(dialog.textContent).toContain("Invoice_Verma_27-11-2026.pdf");
     expect(dialog.textContent).toContain("File ke naam mein date: 27 Nov");
     expect(dialog.textContent).toMatch(/File last modify hui: 25 Nov \(file ki date, invoice ki nahi\)|File last modified: 25 Nov/);
@@ -125,12 +125,16 @@ describe("finding the document in shared folders (D-153)", () => {
     render(<Harness d={deps} />);
     act(() => api.begin(outcome({}, [])));
     await waitFor(() => expect(phase()).toBe("confirm"));
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/Do invoices mile hain/);
-    const upload = screen.getByRole("button", { name: "Upload this file" }) as HTMLButtonElement;
-    expect(upload.disabled).toBe(true);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/Do invoices mile hain/);
+    // D-156: choose first (nothing can be chosen before a pick), then an explicit confirmation of that one file.
+    const choose = screen.getByRole("button", { name: "Choose this file" }) as HTMLButtonElement;
+    expect(choose.disabled).toBe(true);
     const user = userEvent.setup();
     await user.click(screen.getByLabelText(/Invoice_Verma_27-11-2026\.pdf/));
-    await user.click(upload);
+    await user.click(choose);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/Aapne “Invoice_Verma_27-11-2026\.pdf” chuni.*Kya main ise upload kar doon\?/);
+    expect(deps.upload).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Upload this file" }));
     expect(deps.upload).toHaveBeenCalledWith(invoiceToday.f, "tok-1", expect.any(Array), expect.any(Object));
     expect(deps.upload).toHaveBeenCalledTimes(1);
   });
@@ -140,7 +144,7 @@ describe("finding the document in shared folders (D-153)", () => {
     render(<Harness d={deps} />);
     act(() => api.begin(outcome()));
     await waitFor(() => expect(phase()).toBe("asking"));
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/nahi mila \(1 folder, 2 files dekhe\)/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/nahi mila \(1 folder, 2 files dekhe\)/);
     expect(screen.getByRole("button", { name: "Choose file" })).toBeTruthy();
     expect(deps.upload).not.toHaveBeenCalled();
   });
@@ -162,7 +166,7 @@ describe("finding the document in shared folders (D-153)", () => {
     render(<Harness d={deps} />);
     act(() => api.begin(outcome({ documentType: "payment_invoice", uploadable: false, criteria: { mode: "find", date: { ...TODAY, phrase: "kal", from: "2026-11-26", to: "2026-11-26", certainty: "assumed_past" } } })));
     await waitFor(() => expect(phase()).toBe("found_only"));
-    const dialog = screen.getByRole("alertdialog");
+    const dialog = screen.getByTestId("voice-upload-step");
     expect(dialog.textContent).toContain("payment_receipt_26-11-2026.pdf");
     expect(dialog.textContent).toMatch(/abhi process nahi hota/);
     expect(screen.queryByRole("button", { name: /Upload/ })).toBeNull();
@@ -177,7 +181,7 @@ describe("finding the document in shared folders (D-153)", () => {
     act(() => api.begin(outcome()));
     await waitFor(() => expect(phase()).toBe("confirm"));
     expect(readPdf).toHaveBeenCalledWith(scan.f);
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/PDF mein likhi date: 27 Nov|Date written in the PDF: 27 Nov/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/PDF mein likhi date: 27 Nov|Date written in the PDF: 27 Nov/);
   });
 
   it("remembered folders are searched at once; 'Stop sharing' forgets one, and the next request asks again", async () => {
@@ -212,7 +216,7 @@ describe("finding the document in shared folders (D-153)", () => {
     await waitFor(() => expect(phase()).toBe("access"));
     await userEvent.setup().click(screen.getByRole("button", { name: "Share Documents" }));
     await waitFor(() => expect(phase()).toBe("asking"));
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/permission nahi mili/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/permission nahi mili/);
   });
 
   it("shared folders are this account's only: another user in the same browser is asked to share their own", async () => {
@@ -227,7 +231,7 @@ describe("finding the document in shared folders (D-153)", () => {
     render(<Harness d={deps} />);
     act(() => api.begin(outcome()));
     expect(phase()).toBe("asking");
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/folder share nahi kar sakta/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/folder share nahi kar sakta/);
     expect(deps.say.mock.calls.some(([t]) => /dhoondh raha/.test(t))).toBe(false);
   });
 
@@ -243,9 +247,9 @@ describe("finding the document in shared folders (D-153)", () => {
     render(<Harness d={deps} />);
     act(() => api.begin(sharmaAsked()));
     await waitFor(() => expect(phase()).toBe("confirm"));
-    expect(screen.getByRole("alertdialog").textContent).toContain("Mujhe Sharma General Store ka ek invoice mila hai: “Invoice_Sharma_27-11-2026.pdf”");
-    expect(screen.getByRole("alertdialog").textContent).toContain("Kya main ise upload kar doon?");
-    expect(screen.getByRole("alertdialog").textContent).not.toContain("Invoice_Gupta");
+    expect(screen.getByTestId("voice-upload-step").textContent).toContain("Mujhe Sharma General Store ka aaj ka ek invoice mila hai: “Invoice_Sharma_27-11-2026.pdf”");
+    expect(screen.getByTestId("voice-upload-step").textContent).toContain("Kya main ise upload kar doon?");
+    expect(screen.getByTestId("voice-upload-step").textContent).not.toContain("Invoice_Gupta");
   });
 
   it("two of today: 'Do invoices mile hain. Aap kaunsa upload karna chahenge?'", async () => {
@@ -261,7 +265,7 @@ describe("finding the document in shared folders (D-153)", () => {
     render(<Harness d={deps} />);
     act(() => api.begin(sharmaAsked()));
     await waitFor(() => expect(phase()).toBe("asking"));
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/payment receipt jaisa lagta hai, retailer sales invoice nahi\. Is workflow mein sirf retailer sales invoices support hote hain/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/payment receipt jaisa lagta hai, retailer sales invoice nahi\. Is workflow mein sirf retailer sales invoices support hote hain/);
     expect(screen.queryByText(/Sharma payment receipt/)).toBeNull();
     expect(deps.upload).not.toHaveBeenCalled();
   });
@@ -276,7 +280,7 @@ describe("finding the document in shared folders (D-153)", () => {
     picker.mockResolvedValueOnce(dir("Downloads", []));
     await userEvent.setup().click(screen.getByRole("button", { name: "Share Downloads" }));
     await waitFor(() => expect(phase()).toBe("asking")); // nothing in Downloads: the Documents file was not searched
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/1 folder, 0 files dekhe/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/1 folder, 0 files dekhe/);
   });
 
   it("a retailer order slip is not searched for: the ordinary picker at once, no folder access asked", async () => {
@@ -295,7 +299,7 @@ describe("finding the document in shared folders (D-153)", () => {
     const said = deps.say.mock.calls.map(([t]) => t);
     expect(said).toEqual([
       "Main aapke share kiye folders mein retailer invoice dhoondh raha hoon.",
-      expect.stringMatching(/^Mujhe Verma Kirana Store ka ek invoice mila hai/),
+      expect.stringMatching(/^Mujhe Verma Kirana Store ka aaj ka ek invoice mila hai/),
       "Invoice upload ho gaya. Main ise padh raha hoon; uske baad retailer aur product details verify hongi.",
     ]);
   });
@@ -331,7 +335,7 @@ describe("finding the document in shared folders (D-153)", () => {
     act(() => api.begin(outcome({ criteria: { mode: "find", date: TODAY, showOptions: true, discover: true } })));
     await waitFor(() => expect(phase()).toBe("confirm"));
     expect(screen.getAllByRole("radio")).toHaveLength(2);
-    expect((screen.getByRole("button", { name: "Upload this file" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Choose this file" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   // ---- Audit fixes (2026-11-27) ----
@@ -341,7 +345,7 @@ describe("finding the document in shared folders (D-153)", () => {
     render(<Harness d={deps} />);
     act(() => api.begin(outcome()));
     await waitFor(() => expect(phase()).toBe("asking"));
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/permission nahi mili/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/permission nahi mili/);
   });
 
   it("the browser's folder memory is unavailable: the ordinary picker, never a stall", async () => {
@@ -349,7 +353,7 @@ describe("finding the document in shared folders (D-153)", () => {
     render(<Harness d={deps} />);
     act(() => api.begin(outcome()));
     await waitFor(() => expect(phase()).toBe("asking"));
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/folder share nahi kar sakta/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/folder share nahi kar sakta/);
   });
 
   it("'Download folder mein …' but Documents was shared: asked for Downloads again, not told 'denied'", async () => {
@@ -362,6 +366,20 @@ describe("finding the document in shared folders (D-153)", () => {
     expect(phase()).toBe("access");
     expect(screen.getByRole("button", { name: "Share Downloads" })).toBeTruthy();
     expect(deps.upload).not.toHaveBeenCalled();
+  });
+
+  it("D-156: each result shows the match confidence and reasons, the requested date, the retailer identified and every date apart", async () => {
+    await put("Downloads", [file("Invoice_Sharma_27-11-2026.pdf", "2026-11-25T10:00:00+05:30").h]);
+    render(<Harness d={deps} />);
+    act(() => api.begin(sharmaAsked()));
+    await waitFor(() => expect(phase()).toBe("confirm"));
+    const text = screen.getByTestId("voice-upload-step").textContent ?? "";
+    expect(text).toMatch(/Match: zyada bharosa \(naam mein invoice shabd, aapka bataya retailer, record wala retailer, file naam mein date\)/);
+    expect(text).toContain("Maangi gayi date: 27 Nov");
+    expect(text).toContain("Pehchana gaya retailer: Sharma General Store");
+    expect(text).toContain("File ke naam mein date: 27 Nov");
+    expect(text).toContain("File last modify hui: 25 Nov (file ki date, invoice ki nahi)");
+    expect(text).toContain("Invoice date: document process hote waqt verify hogi");
   });
 });
 

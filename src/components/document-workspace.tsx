@@ -24,7 +24,7 @@ import { nextQuestion, type PlacementChoice } from "@/domain/integration";
 import type { Proposal, Transcription } from "@/domain/actions";
 import type { ReviewOp } from "@/domain/review";
 import type { AuditEvent, Batch } from "@/domain/types";
-import type { ActionOutcome, BatchView, ProposalDecision, WorkspaceData } from "@/server/service";
+import type { ActionOutcome, BatchView, DocumentCommandOutcome, ProposalDecision, WorkspaceData } from "@/server/service";
 import type { ReplyLanguage } from "@/server/voice/language";
 import type { Carry } from "@/server/voice/understand";
 import { DOCUMENTS_HREF, documentHref } from "@/components/opening";
@@ -367,6 +367,12 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
 
   /** Commands refer to the selected line as "this product" (validated on the server). */
   const commandContext = () => (focusedRowId ? { focusedRowId } : undefined);
+  /** D-156: one conversation id for this page, and the browser's timezone ("aaj" is the person's day). */
+  const [conversationId] = useState(() => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join(""));
+  const voiceUploadContext = () => {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return { conversationId, ...(timeZone ? { timeZone } : {}) };
+  };
   const trackFocus = (e: React.SyntheticEvent) => {
     const row = (e.target as HTMLElement).closest?.("[data-row-id]");
     if (row) setFocusedRowId(row.getAttribute("data-row-id"));
@@ -385,7 +391,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
     return { ...r.transcription, complete: r.complete ?? null, heardLanguage: r.language };
   };
   /** Voice-first (D-079): a clear change comes back already applied — the table and its sweep update like a confirmation. */
-  const settleApplied = (o: ActionOutcome) => {
+  const settleApplied = <T extends DocumentCommandOutcome>(o: T): T => {
     if (o.status === "applied") {
       markApplied({ status: "applied", proposal: o.proposal, view: o.view });
       setView(o.view);
@@ -395,20 +401,19 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
   };
   const conversation = voiceOn;
   const interpret = (transcriptionId: string | string[], requestId = newRequestId(), extra?: { carry?: Carry; offered?: string[] } & LanguageExtra) =>
-    postJson<ActionOutcome>(`${base}/commands`, {
+    postJson<DocumentCommandOutcome>(`${base}/commands`, {
       // A command spoken with pauses arrives in parts (D-081): all of them, read as one sentence.
       ...(Array.isArray(transcriptionId) ? { transcriptionIds: transcriptionId } : { transcriptionId }),
       requestId,
       ...(conversation ? { directApply: true } : {}),
       ...(assistantOpen ? { confirmFirst: true } : {}),
-      ...(commandContext() || extra?.carry || extra?.lastLanguage || extra?.offered
-        ? { context: { ...commandContext(), ...(extra?.carry ? { carry: extra.carry } : {}), ...(extra?.lastLanguage ? { lastLanguage: extra.lastLanguage } : {}), ...(extra?.offered ? { offered: extra.offered } : {}) } }
-        : {}),
+      // D-156: always a context now: a spoken upload or search needs the conversation and the person's timezone.
+      context: { ...commandContext(), ...voiceUploadContext(), ...(extra?.carry ? { carry: extra.carry } : {}), ...(extra?.lastLanguage ? { lastLanguage: extra.lastLanguage } : {}), ...(extra?.offered ? { offered: extra.offered } : {}) },
     }).then(settleApplied);
   const voiceCommand = (text: string, extra?: { carry?: Carry; chosenValue?: string; requestId?: string } & LanguageExtra) => {
     const { requestId = newRequestId(), ...rest } = extra ?? {};
     const context = { ...rest, tapped: true }; // this path is only ever a button: nothing was spoken
-    return postJson<ActionOutcome>(`${base}/commands`, { text, requestId, directApply: true, ...(assistantOpen ? { confirmFirst: true } : {}), context: { ...commandContext(), ...context } }).then(settleApplied);
+    return postJson<DocumentCommandOutcome>(`${base}/commands`, { text, requestId, directApply: true, ...(assistantOpen ? { confirmFirst: true } : {}), context: { ...commandContext(), ...context } }).then(settleApplied);
   };
   const resolveClarification = async (clarificationId: string, candidateId: string, language?: LanguageExtra) => {
     try {
@@ -578,6 +583,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
   const voicePanel = (inline: boolean) =>
     batch.review && (
       <ConversationPanel
+        onOpenHref={(href) => router.push(href)}
         inline={inline}
         // Retailers (D-104): the Assistant button is the first click of the conversation, and its word while ready.
         startOnOpen={inline}

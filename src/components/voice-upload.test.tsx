@@ -78,16 +78,16 @@ describe("voice upload on the page (D-152)", () => {
   it("asks first: the server's action alone never opens the picker; the person's click does", async () => {
     render(<Harness d={deps} />);
     act(() => api.begin(outcome()));
-    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    expect(screen.getByTestId("voice-upload-step")).toBeTruthy();
     // This test browser has no folder access (like Firefox and Safari): said plainly, and the ordinary picker offered.
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/folder share nahi kar sakta/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/folder share nahi kar sakta/);
     expect(clicks).toBe(0);
     expect(deps.say).toHaveBeenCalledWith(expect.stringMatching(/folder share nahi kar sakta/), "hinglish");
     await userEvent.setup().click(screen.getByRole("button", { name: "Choose file" }));
     expect(clicks).toBe(1);
     expect(deps.acknowledge).toHaveBeenCalledWith("tok-1", "picker_opened");
     // The picker line is shown, not said (2026-11-27: no paid speech for a step the person just did themself).
-    expect(screen.getByRole("alertdialog").textContent).toMatch(/document selector/);
+    expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/document selector/);
     expect(deps.say.mock.calls.some(([t]) => /document selector/.test(String(t)))).toBe(false);
   });
 
@@ -116,7 +116,7 @@ describe("voice upload on the page (D-152)", () => {
     act(() => void input().dispatchEvent(new Event("cancel")));
     expect(deps.acknowledge).toHaveBeenCalledWith("tok-2", "cancelled");
     expect(deps.upload).not.toHaveBeenCalled();
-    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByTestId("voice-upload-step")).toBeNull();
   });
 
   it("nobody chooses a file before the action expires: it times out, nothing is uploaded", () => {

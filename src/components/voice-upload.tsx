@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { postForm, postJson, type ApiError } from "@/components/api";
-import { ConfirmDialog } from "@/components/confirm-dialog";
 import { withDemoPass } from "@/components/demo-pass";
 import { integrateHref } from "@/components/opening";
 import { ACCEPT, checkFile } from "@/domain/upload";
@@ -28,6 +27,31 @@ import { indexFolders, readPdfFacts, type IndexResult } from "./local-index";
  * Every line said or shown comes from something that happened here or a server answer (voice-upload-messages.ts).
  */
 type Outcome = Extract<WorkspaceOutcome, { status: "upload_requested" }>;
+
+/**
+ * D-156: one step of the voice upload, shown INSIDE the assistant that heard the command (Documents assistant, Voice
+ * Assistant, a Retailer page's assistant), not as a separate dialog: the conversation stays one continuous flow. Same
+ * words and buttons as before (D-152/D-153); the Figma interaction will style it.
+ */
+function Step({ title, question, confirmLabel, cancelLabel = "Cancel", busy = false, confirmDisabled = false, onConfirm, onCancel, children }: { title: string; question: string; confirmLabel?: string; cancelLabel?: string; busy?: boolean; confirmDisabled?: boolean; footnote?: null; onConfirm?: () => void; onCancel: () => void; children?: ReactNode }) {
+  return (
+    <section className="panel voice-upload-step" aria-label={title} data-testid="voice-upload-step" style={{ marginTop: 12 }}>
+      <h3 className="small" style={{ margin: "0 0 4px" }}>{title}</h3>
+      <p className="dialog-question" role="status" aria-live="polite">{question}</p>
+      {children}
+      <div className="dialog-actions" style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <button type="button" className="btn" onClick={onCancel} disabled={busy}>
+          {cancelLabel}
+        </button>
+        {onConfirm && (
+          <button type="button" className="btn primary" onClick={onConfirm} disabled={busy || confirmDisabled}>
+            {busy ? "Working…" : confirmLabel}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
 
 /** Which of the two starting folders a shared folder is (its starting point, else its name), or "other". */
 function folderKind(f: { startIn: StartIn | "other"; name: string }): "downloads" | "documents" | "other" {
@@ -214,7 +238,7 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
       const offered = several ? match.options : match.candidates;
       const prompt = several
         ? tell({ kind: "found_several", documentType: type, count: offered.length }, c.lang)
-        : tell({ kind: "found_one", documentType: type, file: match.candidates[0].file.name, evidence: evidenceSummary(match.candidates[0], c.lang), retailer: match.candidates[0].evidence.retailer }, c.lang);
+        : tell({ kind: "found_one", documentType: type, file: match.candidates[0].file.name, evidence: evidenceSummary(match.candidates[0], c.lang), retailer: match.candidates[0].evidence.retailer, date: c.action.criteria.date }, c.lang);
       setPicked(several ? null : match.candidates[0].file.id);
       setState({ phase: "confirm", action: c.action, lang: c.lang, prompt, candidates: offered, several });
     },
@@ -368,6 +392,16 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
     await send(file, cand.labels, from ? folderKind(from) : null);
   };
 
+  /** D-156: the person chose one of several: the explicit question for that one file, before any upload. */
+  const chooseCandidate = () => {
+    const c = current.current;
+    if (!c || state.phase !== "confirm" || !picked) return;
+    const cand = state.candidates.find((x) => x.file.id === picked);
+    if (!cand) return;
+    const prompt = tell({ kind: "confirm_choice", file: cand.file.name, retailer: cand.evidence.retailer, date: c.action.criteria.date }, c.lang, false);
+    setState({ phase: "confirm", action: c.action, lang: c.lang, prompt, candidates: [cand], several: false });
+  };
+
   /** "Not this one" / "choose it myself": nothing found is uploaded; the ordinary picker is offered. */
   const rejectCandidates = () => {
     const c = current.current;
@@ -390,7 +424,7 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
                 {cand.file.path.includes("/") ? `/${cand.file.path.split("/").slice(0, -1).join("/")}` : ""})
               </span>
               <ul style={{ margin: "2px 0 0 16px" }}>
-                {evidenceLines(cand, lang).map((l) => (
+                {evidenceLines(cand, lang, current.current?.action.criteria.date ?? null).map((l) => (
                   <li key={l}>{l}</li>
                 ))}
               </ul>
@@ -418,7 +452,7 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
   let dialog: ReactNode = null;
   if (state.phase === "access") {
     dialog = (
-      <ConfirmDialog
+      <Step
         busy={false}
         title="Find the document"
         question={state.prompt}
@@ -452,11 +486,11 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
           </button>
         </div>
         {folderList}
-      </ConfirmDialog>
+      </Step>
     );
   } else if (state.phase === "searching") {
     dialog = (
-      <ConfirmDialog
+      <Step
         busy={false}
         title="Find the document"
         question={voiceUploadText({ kind: "search_started", documentType: state.action.documentType as UploadDocumentType, date: state.action.criteria.date, mode: state.action.criteria.mode }, state.lang)}
@@ -469,24 +503,34 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
     );
   } else if (state.phase === "confirm") {
     dialog = (
-      <ConfirmDialog title="Confirm the document" busy={false} question={state.prompt} confirmLabel="Upload this file" confirmDisabled={!picked} cancelLabel="Cancel" footnote={null} onConfirm={() => void confirmCandidate()} onCancel={() => stop("cancelled")}>
+      <Step
+        title={state.several ? "Choose the document" : "Confirm the document"}
+        busy={false}
+        question={state.prompt}
+        confirmLabel={state.several ? "Choose this file" : "Upload this file"}
+        confirmDisabled={!picked}
+        cancelLabel="Cancel"
+        footnote={null}
+        onConfirm={() => (state.several ? chooseCandidate() : void confirmCandidate())}
+        onCancel={() => stop("cancelled")}
+      >
         {candidateList(state.candidates, state.lang, state.several)}
         <button type="button" className="btn" onClick={rejectCandidates}>
           {state.several ? "None of these — choose the file myself" : "Not this one — choose the file myself"}
         </button>
         {folderList}
-      </ConfirmDialog>
+      </Step>
     );
   } else if (state.phase === "found_only") {
     dialog = (
-      <ConfirmDialog title="Found" busy={false} question={state.prompt} cancelLabel="Close" footnote={null} onCancel={() => end("found_only", state.prompt)}>
+      <Step title="Found" busy={false} question={state.prompt} cancelLabel="Close" footnote={null} onCancel={() => end("found_only", state.prompt)}>
         {candidateList(state.candidates, state.lang, false)}
         {folderList}
-      </ConfirmDialog>
+      </Step>
     );
   } else if (state.phase === "asking" || state.phase === "picking" || state.phase === "uploading") {
     dialog = (
-      <ConfirmDialog
+      <Step
         title="Upload a document"
         question={state.phase === "asking" ? state.prompt : voiceUploadText({ kind: "picker_opened", documentType: state.action.documentType as UploadDocumentType }, state.lang)}
         confirmLabel="Choose file"

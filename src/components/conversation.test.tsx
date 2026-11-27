@@ -2452,3 +2452,36 @@ describe("the Assistant button on Retailers opens the microphone where it stands
     expect(pillText()).toBe("Listening");
   });
 });
+
+describe("D-156: a voice upload said in the Voice Assistant runs inside it", () => {
+  const action = {
+    id: "ua-9", intent: "upload_document" as const, documentType: "retailer_invoice" as const, source: "local_computer" as const, action: "request_file_selection" as const, language: "hinglish" as const,
+    orgId: "o", userId: "u", conversationId: "c", requestId: "t1", criteria: { mode: "upload" as const, date: null, discover: true }, uploadable: true,
+    issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(), token: "tok",
+  };
+  it("'Aaj ka Sharma General Store ka invoice upload karo': the search step appears in this panel; nothing navigates, nothing is uploaded", async () => {
+    const voiceUpload = { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn(), say: vi.fn() };
+    const p = setup({
+      transcribe: vi.fn(async () => ({ id: "t1", transcript: "Aaj ka Sharma General Store ka invoice upload karo." }) as Transcription),
+      interpret: vi.fn(async () => ({ status: "upload_requested", action, reply: { text: "Main Sharma General Store ka invoice (27 Nov) search kar raha hoon.", lang: "hinglish" }, retailerHints: ["Sharma General Store"], transcript: "Aaj ka Sharma General Store ka invoice upload karo." })) as never,
+      voiceUpload,
+    });
+    await speakCommand();
+    const step = await screen.findByTestId("voice-upload-step");
+    expect(step.closest("section.vf")).toBeTruthy(); // inside the Voice Assistant's own section
+    expect(screen.getByText("Main Sharma General Store ka invoice (27 Nov) search kar raha hoon.")).toBeTruthy();
+    expect(p.onNavigate).not.toHaveBeenCalled();
+    expect(voiceUpload.navigate).not.toHaveBeenCalled();
+    expect(voiceUpload.upload).not.toHaveBeenCalled();
+  });
+
+  it("an unclear upload is asked about in the conversation; no step opens", async () => {
+    setup({
+      transcribe: vi.fn(async () => ({ id: "t1", transcript: "computer se document upload karo" }) as Transcription),
+      interpret: vi.fn(async () => ({ status: "upload_clarification", about: "type", options: ["retailer_invoice", "retailer_order_slip"], reply: { text: "Aap kaunsa document upload karna chahte hain: retailer invoice ya retailer order slip?", lang: "hinglish" }, transcript: "computer se document upload karo" })) as never,
+    });
+    await speakCommand();
+    expect(await screen.findByText(/Aap kaunsa document upload karna chahte hain/)).toBeTruthy();
+    expect(screen.queryByTestId("voice-upload-step")).toBeNull();
+  });
+});
