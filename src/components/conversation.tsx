@@ -436,6 +436,9 @@ export function ConversationPanel({
     noteLanguage(language);
     tell({ text: o.reply.text, language });
     setPhase("notice");
+    // D-157: the conversation stops listening while the person shares a folder, picks and confirms a file: no recording
+    // (and no paid transcription) starts by itself in the middle of it; the Listening button resumes.
+    if (sessionRef.current) stopSession();
     if (o.status === "upload_requested") upload.begin(o);
   }
 

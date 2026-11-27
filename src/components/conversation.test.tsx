@@ -1714,6 +1714,17 @@ describe("one click, then a conversation (D-101)", () => {
     expect(pill()!.classList.contains("recording")).toBe(false);
   });
 
+  it("D-157: a voice upload stops the conversation's listening: nothing records (or is billed) while the file is found and confirmed", async () => {
+    const action = { id: "ua-7", intent: "upload_document", documentType: "retailer_invoice", source: "local_computer", action: "request_file_selection", language: "hinglish", orgId: "o", userId: "u", conversationId: "c", requestId: "t1", criteria: { mode: "upload", date: null, discover: true }, uploadable: true, issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(), token: "tok" };
+    const interpret = vi.fn(async () => ({ status: "upload_requested", action, reply: { text: "Main aaj ke retailer invoices search kar raha hoon.", lang: "hinglish" }, retailerHints: [], transcript: "x" }));
+    const p = start({ interpret: interpret as never, voiceUpload: { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn(), say: vi.fn() } });
+    await first();
+    await screen.findByTestId("voice-upload-step");
+    await stays(p, 1);
+    expect(document.querySelector(".vf-session")).toBeNull();
+    expect(interpret).toHaveBeenCalledTimes(1);
+  });
+
   it("End stops the recording without sending it, and nothing restarts; Listening starts again", async () => {
     const interpret = vi.fn(async () => saved());
     const p = start({ interpret });

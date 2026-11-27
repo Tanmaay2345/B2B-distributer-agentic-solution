@@ -41,6 +41,7 @@ import type { Carry, Missing } from "./voice/understand";
 import { detectLanguage, type LanguageContext, type ReplyLanguage } from "./voice/language";
 import { UPLOADABLE_TYPES, parseUploadIntent, type UploadDocumentType } from "@/domain/upload-intent";
 import { parseDocumentDate, safeTimeZone } from "@/domain/document-date";
+import { wordSimilarity } from "@/domain/names";
 import { voiceUploadLang, voiceUploadText, type VoiceUploadLang } from "@/domain/voice-upload-messages";
 import { issueUploadAction, verifyUploadAction, type UploadActionClaims } from "./voice-upload";
 import { answerText, appliedText, approvalText, askText, clarifyText, completionSpoken, confirmText, declinedText, factsOf, navigateText, notOfferedText, refusalText, readySpoken, reply as replyIn, whichQuantitySpoken, workingText, type Reply } from "./voice/replies";
@@ -390,18 +391,35 @@ export interface TranscribeInput {
  * other ("sharma general store" ↔ "Sharma General Store"; "gupta" ↔ "Gupta Traders"). Only one such record, else none.
  */
 export function matchRetailerName(said: string, names: string[]): string | null {
-  // Every word counts, generic ones too: "Sharma General Store" is not "Sharma Kirana Store" (Production audit,
-  // 2026-11-27). Plural "s" is ignored ("Laxmi Provisions" = "Laxmi Provision").
+  return resolveRetailerName(said, names)?.name ?? null;
+}
+
+/**
+ * D-156/D-157: the organisation's retailer record a spoken name means, and how sure that is.
+ *   exact    — the same words (any order; plural "s" ignored);
+ *   contains — a shorter form said ("Gupta" for "Gupta Traders"): every word said is in exactly one record;
+ *   similar  — Gnani's spelling of a name ("sarma general stor" → "Sharma General Store"): every word on BOTH sides
+ *              alike (phonetic, close spelling or a prefix), in exactly one record. Generic words count: "Sharma
+ *              General Store" is never "Sharma Kirana Store". The reply then says what was heard (never silent).
+ * More than one candidate, or none: null (the name is used as said).
+ */
+export function resolveRetailerName(said: string, names: string[]): { name: string; how: "exact" | "contains" | "similar" } | null {
   const words = (n: string) => n.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((w) => (w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w));
   const s = words(said);
   if (!s.length) return null;
+  const unique = [...new Set(names)];
   const key = (w: string[]) => [...w].sort().join(" ");
-  // 1. The same name, word for word (any order).
-  const exact = [...new Set(names.filter((n) => key(words(n)) === key(s)))];
-  if (exact.length) return exact.length === 1 || new Set(exact.map((n) => key(words(n)))).size === 1 ? exact[0] : null;
-  // 2. A shorter form said ("Gupta" for "Gupta Traders"): every word said is in exactly one record name.
-  const containing = [...new Set(names.filter((n) => s.every((w) => words(n).includes(w))))];
-  return containing.length === 1 ? containing[0] : null;
+  const exact = unique.filter((n) => key(words(n)) === key(s));
+  if (exact.length) return new Set(exact.map((n) => key(words(n)))).size === 1 ? { name: exact[0], how: "exact" } : null;
+  const containing = unique.filter((n) => s.every((w) => words(n).includes(w)));
+  if (containing.length === 1) return { name: containing[0], how: "contains" };
+  if (containing.length > 1) return null;
+  const alike = (a: string, b: string) => a === b || (Math.min(a.length, b.length) >= 3 && (a.startsWith(b) || b.startsWith(a))) || wordSimilarity(a, b) >= 0.75;
+  const similar = unique.filter((n) => {
+    const w = words(n);
+    return w.length === s.length && s.every((x) => w.some((y) => alike(x, y))) && w.every((y) => s.some((x) => alike(x, y)));
+  });
+  return similar.length === 1 ? { name: similar[0], how: "similar" } : null;
 }
 
 /** D-153: the file a voice upload chose, as the audit keeps it (never a path). */
@@ -2299,12 +2317,16 @@ export class BatchService {
     }
     const language = (input.language ?? this.deps.defaultLanguage ?? "en-IN") as SpeechLanguage;
     // Names on the open document help recognition; the batch must belong to this organisation.
-    let vocabulary: string[] | undefined;
+    let docNames: string[] = [];
     if (input.batchId) {
       const batch = await this.requireBatch(actor, input.batchId);
       const review = batch.review;
-      if (review) vocabulary = biasVocabulary([...review.groups.map((g) => g.retailerName.value ?? ""), ...review.rows.map((r) => r.productName.value ?? "")]);
+      if (review) docNames = [...review.groups.map((g) => g.retailerName.value ?? ""), ...review.rows.map((r) => r.productName.value ?? "")];
     }
+    // D-157: the organisation's own retailer names, and the invoice words, help recognition everywhere — a spoken
+    // "Sharma General Store ka invoice upload karo" was heard as "retail ka invoice" with no names to boost (live, 2026-11-27).
+    const hints = await this.retailerHints(actor).catch(() => [] as string[]);
+    const vocabulary = biasVocabulary([...docNames.slice(0, 20), ...hints, "invoice", "retailer", "upload", ...docNames.slice(20)]);
     if (!SPEECH_LANGUAGES.includes(language)) {
       throw new ServiceError("VALIDATION_FAILED", "Unsupported language.", { fieldErrors: { language: `Use one of ${SPEECH_LANGUAGES.join(", ")}` } });
     }
@@ -2466,12 +2488,13 @@ export class BatchService {
     const hints = await this.retailerHints(actor);
     // The retailer named, matched to this organisation's records when possible (deterministic word match), else as said.
     const said = intent.retailer ?? null;
-    const known = said ? matchRetailerName(said, hints) : null;
+    const resolved = said ? resolveRetailerName(said, hints) : null;
+    const known = resolved?.name ?? null;
     const requestId = input.transcriptionId ?? input.requestId ?? this.newId();
     const conversationId = input.context?.conversationId ?? null;
-    const criteria = { mode: intent.mode, date: invoice && day.kind === "range" ? day.range : null, retailer: invoice ? (known ?? said) : null, retailerKnown: Boolean(invoice && known), folder: invoice ? (intent.folder ?? null) : null, discover: invoice, showOptions: Boolean(invoice && intent.showOptions) };
+    const criteria = { mode: intent.mode, date: invoice && day.kind === "range" ? day.range : null, retailer: invoice ? (known ?? said) : null, retailerKnown: Boolean(invoice && known), ...(invoice && resolved?.how === "similar" && said ? { retailerHeardAs: said } : {}), folder: invoice ? (intent.folder ?? null) : null, discover: invoice, showOptions: Boolean(invoice && intent.showOptions) };
     const { claims, token } = issueUploadAction({ orgId: actor.orgId, userId: actor.userId, documentType: intent.documentType, requestId, conversationId, language: lang, criteria }, this.now());
-    const first = invoice ? reply({ kind: "search_started", documentType: intent.documentType, date: criteria.date, mode: intent.mode, retailer: criteria.retailer, folder: criteria.folder }) : reply({ kind: "slip_picker" });
+    const first = invoice ? reply({ kind: "search_started", documentType: intent.documentType, date: criteria.date, mode: intent.mode, retailer: criteria.retailer, folder: criteria.folder, heardAs: resolved?.how === "similar" ? said : null }) : reply({ kind: "slip_picker" });
     return { status: "upload_requested", action: { ...claims, token }, reply: first, retailerHints: invoice ? hints : [], transcript: text };
   }
 

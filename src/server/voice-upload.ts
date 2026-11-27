@@ -43,6 +43,8 @@ export interface UploadActionClaims {
     retailer?: string | null;
     /** True when the name matched one of the organisation's retailer records. */
     retailerKnown?: boolean;
+    /** D-157: the name as Gnani heard it, when it was matched to a record by similar spelling (said in the reply). */
+    retailerHeardAs?: string;
     /** The shared folder named ("Download folder mein …"), if any. */
     folder?: SourceFolder | null;
     /** Whether the browser searches shared folders (retailer invoices only); otherwise the ordinary file picker. */

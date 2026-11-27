@@ -12,7 +12,7 @@ export type VoiceUploadLang = "en" | "hi" | "hinglish";
 export type VoiceUploadEvent =
   | { kind: "select_prompt"; documentType: UploadDocumentType }
   // D-153: local file discovery (all from real browser events: access asked or granted, the search's own result).
-  | { kind: "search_started"; documentType: UploadDocumentType; date: DateRange | null; mode: UploadMode; retailer?: string | null; folder?: SourceFolder | null }
+  | { kind: "search_started"; documentType: UploadDocumentType; date: DateRange | null; mode: UploadMode; retailer?: string | null; folder?: SourceFolder | null; heardAs?: string | null }
   | { kind: "search_invoices_only" }
   | { kind: "slip_picker" }
   | { kind: "found_unsupported"; kinds: ("payment_receipt" | "supplier_invoice")[] }
@@ -78,9 +78,11 @@ export function voiceUploadText(e: VoiceUploadEvent, lang: VoiceUploadLang): str
     case "search_started": {
       const place = e.folder ? (lang === "en" ? ` in your ${e.folder === "downloads" ? "Downloads" : "Documents"} folder` : ` ${e.folder === "downloads" ? "Downloads" : "Documents"} folder mein`) : "";
       if (e.retailer) {
-        if (lang === "en") return `I'm searching${place} for ${e.retailer}'s invoice${when(e.date, lang)}.`;
-        if (lang === "hi") return `मैं${place} ${e.retailer} का इनवॉइस${when(e.date, lang)} खोज रहा हूँ।`;
-        return `Main${place} ${e.retailer} ka invoice${when(e.date, lang)} search kar raha hoon.`;
+        // D-157: a name matched by similar spelling is said as matched AND as heard: never a silent substitution.
+        const heard = e.heardAs ? (lang === "en" ? ` (I heard “${e.heardAs}”)` : lang === "hi" ? ` (मैंने “${e.heardAs}” सुना)` : ` (maine “${e.heardAs}” suna)`) : "";
+        if (lang === "en") return `I'm searching${place} for ${e.retailer}'s invoice${when(e.date, lang)}${heard}.`;
+        if (lang === "hi") return `मैं${place} ${e.retailer} का इनवॉइस${when(e.date, lang)} खोज रहा हूँ${heard}।`;
+        return `Main${place} ${e.retailer} ka invoice${when(e.date, lang)} search kar raha hoon${heard}.`;
       }
       if (lang === "en") return `I'm searching${place} for ${e.date ? "the" : ""} retailer invoices${when(e.date, lang)}.`.replace("for  ", "for ");
       if (lang === "hi") return `मैं${place} रिटेलर इनवॉइस${when(e.date, lang)} खोज रहा हूँ।`;

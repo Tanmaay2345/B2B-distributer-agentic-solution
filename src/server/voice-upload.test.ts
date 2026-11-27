@@ -475,3 +475,43 @@ describe("D-156: a voice upload said in a document's assistant (Voice Assistant,
   });
 });
 
+
+describe("D-157: misheard retailer names and Gnani vocabulary (from the live Production transcript)", () => {
+  it("a Gnani spelling of a retailer is matched to the record, and the reply says what was heard; a different retailer never is", async () => {
+    const { resolveRetailerName } = await import("./service");
+    const b = ["Sharma General Store", "Sharma Kirana Store", "Gupta Brothers", "Gupta General Store", "Raju General Store", "Verma Kirana Store"];
+    expect(resolveRetailerName("sarma general stor", b)).toEqual({ name: "Sharma General Store", how: "similar" });
+    expect(resolveRetailerName("sharma genral store", b)).toEqual({ name: "Sharma General Store", how: "similar" });
+    expect(resolveRetailerName("verma kirana", b)).toEqual({ name: "Verma Kirana Store", how: "contains" });
+    expect(resolveRetailerName("sharma general store", b)).toEqual({ name: "Sharma General Store", how: "exact" });
+    expect(resolveRetailerName("sharma store", b)).toBeNull(); // two Sharmas: never guessed
+    expect(resolveRetailerName("sharma general store", ["Sharma Kirana Store"])).toBeNull();
+    expect(resolveRetailerName("bansal stores", b)).toBeNull();
+  });
+
+  it("the reply names the record and what Gnani heard", async () => {
+    await upload(PNG(50), null); // Raju General Store on record
+    await runBackground();
+    const r = await command({ text: "Aaj ka Raaju Genral Store ka invoice upload karo" });
+    expect(r.data).toMatchObject({ status: "upload_requested", action: { criteria: { retailer: "Raju General Store", retailerKnown: true, retailerHeardAs: "raaju genral store" } } });
+    expect(r.data.reply.text).toContain("Raju General Store ka invoice");
+    expect(r.data.reply.text).toContain("maine “raaju genral store” suna");
+  });
+
+  it("Gnani gets the organisation's retailer names and the invoice words as vocabulary, with and without a document open", async () => {
+    await upload(PNG(51), null);
+    await runBackground();
+    const seen: (string[] | undefined)[] = [];
+    const speech = { provider: "mock", transcribe: async (i: { vocabulary?: string[] }) => (seen.push(i.vocabulary), { transcript: "aaj ka invoice upload karo", providerRequestId: null }) };
+    const spy = new BatchService({ storage: new LocalDocumentStorage(path.join(dir, "docs")), repo, extractor: { provider: "synthetic", model: null, demo: true, extract }, speech: speech as never, interpreter: new RuleBasedInterpreter(), now: () => clock, documentJobs: true });
+    await spy.forActor(ANITA).transcribe({ audio: textAsWav("x") });
+    expect(seen[0]).toEqual(expect.arrayContaining(["Raju", "General", "Store", "invoice", "retailer", "upload"]));
+    const other = await spy.forActor(BHARAT).transcribe({ audio: textAsWav("x") });
+    expect(other.transcript).toBeTruthy();
+    expect(seen[1]).not.toContain("Raju"); // another organisation's names are never sent
+  });
+
+  it("'Upload today's invoice' is today's retailer invoice", async () => {
+    expect((await command({ text: "Upload today's invoice" })).data).toMatchObject({ status: "upload_requested", action: { documentType: "retailer_invoice", criteria: { retailer: null, date: { from: "2026-11-27" } } } });
+  });
+});
