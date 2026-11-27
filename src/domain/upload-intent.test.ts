@@ -1,0 +1,95 @@
+import { describe, expect, it } from "vitest";
+import { UPLOADABLE_TYPES, parseUploadIntent } from "./upload-intent";
+
+/** D-152: deterministic recognition of voice upload commands. */
+const type = (text: string) => {
+  const r = parseUploadIntent(text);
+  return r?.kind === "upload" ? r.documentType : r?.kind ?? null;
+};
+
+describe("upload commands (D-152)", () => {
+  it.each([
+    "Mere computer se retailer invoice upload karo.",
+    "Mere computer se retailer ka invoice upload karo.",
+    "mere computer se retailer ka invoice upload kar do",
+    "Retailer ka bill computer se upload karna hai",
+    "laptop se dukaan ka invoice upload karo",
+    "Upload a retailer invoice from my computer.",
+    "Please upload the retailer's invoice from my laptop",
+    "मेरे कंप्यूटर से रिटेलर इनवॉइस अपलोड करो",
+    "कंप्यूटर से दुकानदार का बिल अपलोड करें",
+  ])("retailer invoice: %s", (text) => {
+    expect(parseUploadIntent(text)).toEqual({ kind: "upload", documentType: "retailer_invoice", source: "local_computer", mode: "upload", retailer: null, folder: null });
+  });
+
+  it.each(["Retailer order slip upload karni hai.", "computer se order slip upload karo", "Retailer ki parchi upload karo", "Upload an order slip from my computer", "रिटेलर की ऑर्डर स्लिप अपलोड करनी है", "पर्ची अपलोड करो"])(
+    "retailer order slip: %s",
+    (text) => expect(type(text)).toBe("retailer_order_slip"),
+  );
+
+  it("never confuses the four types", () => {
+    expect(type("Computer se payment invoice select karo.")).toBe("payment_invoice");
+    expect(type("bhugtan ka bill upload karo")).toBe("payment_invoice");
+    expect(type("product invoice computer se upload karo")).toBe("product_invoice");
+    expect(type("company ka maal ka invoice upload karo")).toBe("product_invoice");
+    expect(type("upload the retailer invoice")).toBe("retailer_invoice");
+    expect(type("upload the order slip")).toBe("retailer_order_slip");
+    // Only the retailer's sales documents go into the reading workflow.
+    expect([...UPLOADABLE_TYPES].sort()).toEqual(["retailer_invoice", "retailer_order_slip"]);
+  });
+
+  it("an invoice of unsaid kind, or only 'a document from my computer', is asked about", () => {
+    expect(parseUploadIntent("Invoice upload karo")).toEqual({ kind: "clarify", reason: "type_missing", options: ["retailer_invoice", "payment_invoice", "product_invoice"], mentioned: [], mode: "upload" });
+    expect(parseUploadIntent("computer se document upload karo")).toMatchObject({ kind: "clarify", reason: "type_missing", options: ["retailer_invoice", "retailer_order_slip"] });
+    expect(parseUploadIntent("upload a bill from my computer")).toMatchObject({ kind: "clarify", reason: "type_missing" });
+  });
+
+  it("contradictory types are asked about, never guessed", () => {
+    expect(parseUploadIntent("retailer ka payment invoice upload karo")).toMatchObject({ kind: "clarify", reason: "type_conflict", options: expect.arrayContaining(["payment_invoice", "retailer_invoice"]) });
+  });
+
+  it("a source other than this computer is refused", () => {
+    expect(parseUploadIntent("WhatsApp se retailer invoice upload karo")).toEqual({ kind: "unsupported_source", source: "whatsapp" });
+    expect(parseUploadIntent("upload the retailer invoice from my email")).toMatchObject({ kind: "unsupported_source", source: "email" });
+  });
+
+  it("everything else is left to the existing interpreter", () => {
+    for (const text of ["upload a document", "Go to the upload page", "Maggi 10 add karo", "Raju store mein Colgate 32 kar do", "show me the documents that need review", "Aaj ke documents process karo", "invoice kitne hain", ""]) {
+      expect(parseUploadIntent(text), text).toBeNull();
+    }
+  });
+
+  // D-153: finding as well as uploading, and the commands of the discovery decision.
+  it.each([
+    ["Aaj ka retailer invoice upload kar do.", "retailer_invoice", "upload"],
+    ["Kal ka payment invoice dhoondo.", "payment_invoice", "find"],
+    ["Mere computer se payment invoice dhoondo.", "payment_invoice", "find"],
+    ["Mere computer mein retailer invoice search karo.", "retailer_invoice", "find"],
+    ["Today's retailer invoice upload karo.", "retailer_invoice", "upload"],
+    ["Find the payment invoice from yesterday.", "payment_invoice", "find"],
+    ["Kal ke retailer orders upload karo.", "retailer_order_slip", "upload"],
+    ["रिटेलर इनवॉइस ढूंढो", "retailer_invoice", "find"],
+    ["retailer invoice dhoondh ke upload karo", "retailer_invoice", "upload"],
+  ])("%s → %s (%s)", (text, documentType, mode) => {
+    expect(parseUploadIntent(text)).toMatchObject({ kind: "upload", documentType, mode });
+  });
+
+  it("finding needs a document word too: other find commands are left alone", () => {
+    for (const text of ["find Raju General Store", "search Maggi", "orders dikhao", "show the orders for Raju"]) expect(parseUploadIntent(text), text).toBeNull();
+  });
+
+  // D-153, retailer invoices: the retailer and the folder said, in Hinglish, Hindi and English.
+  it.each([
+    ["Aaj ka retailer invoice upload karo.", null, null, "upload"],
+    ["Aaj ka Sharma General Store ka invoice upload karo.", "sharma general store", null, "upload"],
+    ["Kal ka Gupta Traders ka retailer invoice dhoondo.", "gupta traders", null, "find"],
+    ["Mere computer mein aaj ke retailer invoices search karo.", null, null, "find"],
+    ["Download folder mein jo retailer invoice hai, use upload karo.", null, "downloads", "upload"],
+    ["Documents folder se Raju Kirana ka invoice upload karo", "raju kirana", "documents", "upload"],
+    ["Upload Sharma General Store's invoice from today", "sharma general store", null, "upload"],
+    ["Find the retailer invoice of Gupta Traders from yesterday", "gupta traders", null, "find"],
+    ["आज का शर्मा जनरल स्टोर का इनवॉइस अपलोड करो", "शर्मा जनरल स्टोर", null, "upload"],
+  ])("%s → retailer %s, folder %s", (text, retailer, folder, mode) => {
+    expect(parseUploadIntent(text)).toMatchObject({ kind: "upload", documentType: "retailer_invoice", retailer, folder, mode });
+  });
+});

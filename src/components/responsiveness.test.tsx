@@ -184,6 +184,23 @@ describe("a document's screen", () => {
     expect(history.textContent).toContain("What the agents did when this document was read");
   });
 
+  it("D-153: a document found by voice for a day: its own invoice date is checked against the day asked", async () => {
+    const w = withWorkflow("agents", recorded);
+    const review = w.view.batch.review as unknown as { understanding: unknown };
+    review.understanding = { documentType: "invoice", documentDate: "24/11/2026", placements: [], comparisons: {}, knownRetailers: [] };
+    (w as unknown as { events: unknown[] }).events = [{ id: "e1", seq: 1, action: "document_uploaded", at: "2026-11-27T09:00:00Z", actor: { userId: "u", via: "voice" }, entity: { type: "batch", id: "b1" }, before: null, after: { askedDate: { from: "2026-11-27", to: "2026-11-27" } }, summary: "Uploaded" }];
+    const { container } = render(<DocumentWorkspace id="b1" initial={w} />);
+    const note = await waitFor(() => container.querySelector("[data-invoice-date-check]") as HTMLElement);
+    expect(note.dataset.invoiceDateCheck).toBe("differs");
+    expect(note.textContent).toMatch(/asked for the invoice of 27 Nov 2026, but this document's own date is 24 Nov 2026/);
+  });
+
+  it("an ordinary upload (no day asked) has no date check", async () => {
+    const { container } = render(<DocumentWorkspace id="b1" initial={workspace()} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(container.querySelector("[data-invoice-date-check]")).toBeNull();
+  });
+
   it("opens from what it was given: no second round of requests", async () => {
     render(<DocumentWorkspace id="b1" initial={workspace()} />);
     await new Promise((r) => setTimeout(r, 20));

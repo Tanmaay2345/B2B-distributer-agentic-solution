@@ -39,6 +39,10 @@ import { NOT_SAVED } from "./voice/codemix";
 import { doubtQuestion, matchOffered, mergeAlternatives, soundAlikeNumbers } from "./voice/number-doubt";
 import type { Carry, Missing } from "./voice/understand";
 import { detectLanguage, type LanguageContext, type ReplyLanguage } from "./voice/language";
+import { UPLOADABLE_TYPES, parseUploadIntent, type UploadDocumentType } from "@/domain/upload-intent";
+import { parseDocumentDate, safeTimeZone } from "@/domain/document-date";
+import { voiceUploadLang, voiceUploadText, type VoiceUploadLang } from "@/domain/voice-upload-messages";
+import { issueUploadAction, verifyUploadAction, type UploadActionClaims } from "./voice-upload";
 import { answerText, appliedText, approvalText, askText, clarifyText, completionSpoken, confirmText, declinedText, factsOf, navigateText, notOfferedText, refusalText, readySpoken, reply as replyIn, whichQuantitySpoken, workingText, type Reply } from "./voice/replies";
 import type { ProposedAction } from "@/domain/orders";
 import { retailerKey, summariseRetailers, unplacedGroupIds, type RetailerSummary } from "@/domain/retailers";
@@ -108,6 +112,11 @@ export type ServiceErrorCode =
   /** The document is outside what may be sent to a paid reader (D-085). */
   | "DOCUMENT_NOT_ACCEPTED"
   | "BAD_REQUEST"
+  /** D-152: a voice upload action that expired, or that is not genuine. */
+  | "ACTION_EXPIRED"
+  | "ACTION_INVALID"
+  /** D-153: a payment or product invoice found by voice: not uploaded into the retailer sales-document workflow. */
+  | "DOCUMENT_TYPE_NOT_PROCESSED"
   | BatchError["code"];
 
 export class ServiceError extends Error {
@@ -354,12 +363,55 @@ export interface TranscribeInput {
 }
 
 /** A command from Upload, Documents or a document not yet in review (D-046). */
+/**
+ * D-153: the organisation's retailer record a spoken name means: every distinctive word of one side found in the
+ * other ("sharma general store" ↔ "Sharma General Store"; "gupta" ↔ "Gupta Traders"). Only one such record, else none.
+ */
+export function matchRetailerName(said: string, names: string[]): string | null {
+  const generic = new Set(["store", "stores", "general", "kirana", "shop", "mart", "traders", "trader", "the", "and", "provision", "provisions", "enterprises", "agency", "bhandar", "co"]);
+  const words = (n: string) => n.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3 && !generic.has(w));
+  const s = words(said);
+  if (!s.length) return null;
+  const hits = names.filter((n) => {
+    const w = words(n);
+    return w.length > 0 && (s.every((x) => w.includes(x)) || w.every((x) => s.includes(x)));
+  });
+  return hits.length === 1 ? hits[0] : null;
+}
+
+/** D-153: the file a voice upload chose, as the audit keeps it (never a path). */
+export interface VoiceSelectedFile {
+  how: "found" | "picked";
+  folderKind: "downloads" | "documents" | "other" | null;
+  size: number;
+  type: string;
+  lastModified: number;
+}
+/** D-153: the search intent of a voice upload action, for the audit. */
+function voiceSearchOf(v: UploadActionClaims) {
+  const c = v.criteria;
+  return { mode: c.mode, date: c.date ? { from: c.date.from, to: c.date.to, phrase: c.date.phrase } : null, retailer: c.retailer ?? null, retailerKnown: c.retailerKnown ?? false, folder: c.folder ?? null, searched: c.discover ?? false };
+}
+
+/** D-152: a refused voice upload action, explained. */
+function uploadActionRefusal(code: "ACTION_INVALID" | "ACTION_EXPIRED" | "FORBIDDEN"): ServiceError {
+  if (code === "ACTION_EXPIRED") return new ServiceError("ACTION_EXPIRED", "This upload request has expired. Say the command again to choose the file.");
+  if (code === "FORBIDDEN") return new ServiceError("FORBIDDEN", "This upload request belongs to someone else.");
+  return new ServiceError("ACTION_INVALID", "This upload request is not valid. Say the command again to choose the file.");
+}
+
+/** D-152: what the page reports about a voice upload action. */
+export type UploadActionEvent = "picker_opened" | "file_selected" | "cancelled" | "timed_out" | "folder_access_requested" | "folder_access_granted" | "folder_access_denied" | "search_completed" | "candidate_confirmed" | "candidate_rejected" | "fallback_picker";
+/** D-153: why a found file was offered, from a fixed list (stored with the upload's audit entry; no names). */
+export const DISCOVERY_LABELS = ["type_words", "retailer_name", "filename_date", "content_date", "pdf_created_date", "modified_date", "near_date", "other_type_words", "content_type_words", "asked_retailer", "other_retailer"] as const;
+export type UploadSearchSummary = { folders: number; filesVisited: number; candidates: number; decision: "one" | "several" | "none"; truncated: boolean };
+
 export interface WorkspaceCommandInput {
   text?: string;
   transcriptionId?: string;
   requestId?: string;
   /** The document on screen, if any; with `focusedRowId` when it is in review. */
-  context?: { batchId?: string; focusedRowId?: string };
+  context?: { batchId?: string; focusedRowId?: string; conversationId?: string; timeZone?: string };
 }
 
 /** Everything the per-document flow can answer, plus workspace-only outcomes. None of these changed data. */
@@ -370,7 +422,21 @@ export type WorkspaceOutcome =
   /** The command needs a document as its target and none is open: the employee must choose one (nothing guessed). */
   | { status: "needs_document"; message: string; transcript: string }
   /** A plain answer about the current document's state; nothing to do. */
-  | { status: "info"; message: string; transcript: string };
+  | { status: "info"; message: string; transcript: string }
+  /**
+   * D-152: "upload a retailer invoice from my computer". The page asks the person to choose the file (their own click
+   * opens the picker) and sends it with `action.token` through the ordinary upload route. Nothing was uploaded yet.
+   */
+  | {
+      status: "upload_requested";
+      action: UploadActionClaims & { token: string };
+      reply: { text: string; lang: VoiceUploadLang };
+      /** D-153: this organisation's own retailer names, for names in file names (matched in the browser only). */
+      retailerHints: string[];
+      transcript: string;
+    }
+  /** D-152: an upload command whose document type is missing, contradictory or not readable here: asked, not guessed. */
+  | { status: "upload_clarification"; about?: "type" | "date"; options: UploadDocumentType[]; reply: { text: string; lang: VoiceUploadLang }; transcript: string };
 
 /** A read-only table answer: each retailer with its lines, or its totals per unit (D-067). */
 export type AnswerTable = { retailer: string; lines: { product: string; quantity: string; unit: string }[] }[];
@@ -725,7 +791,10 @@ export class BatchService {
   /** A view of the service bound to one actor (used by routes and tests). */
   forActor(actor: Actor) {
     return {
-      upload: (input: { bytes: Uint8Array; originalName: string }) => this.upload(actor, input),
+      upload: (input: { bytes: Uint8Array; originalName: string; voiceAction?: UploadActionClaims; discovery?: string[]; selected?: VoiceSelectedFile }) => this.upload(actor, input),
+      /** D-152: checks a voice upload action for this caller (throws ACTION_EXPIRED / ACTION_INVALID / FORBIDDEN). */
+      checkUploadAction: (token: string) => this.checkUploadAction(actor, token),
+      acknowledgeUploadAction: (input: { token: string; event: UploadActionEvent; summary?: UploadSearchSummary }) => this.acknowledgeUploadAction(actor, input),
       runExtraction: async (batchId: string) => {
         await this.requireBatch(actor, batchId);
         if (this.jobsEnabledFor(actor.orgId)) {
@@ -833,7 +902,7 @@ export class BatchService {
   // -------------------------------------------------------------------------
   // Documents and extraction
 
-  async upload(actor: Actor, input: { bytes: Uint8Array; originalName: string }): Promise<Batch> {
+  async upload(actor: Actor, input: { bytes: Uint8Array; originalName: string; voiceAction?: UploadActionClaims; discovery?: string[]; selected?: VoiceSelectedFile }): Promise<Batch> {
     const { bytes } = input;
     if (bytes.length === 0) throw new ServiceError("EMPTY_FILE", "The file is empty.");
     const mimeType = sniffMimeType(bytes);
@@ -846,7 +915,11 @@ export class BatchService {
     if (actor.demoWorkspace && this.extractionInfo().external) await this.assertReadable(bytes, mimeType, actor);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const existing = await this.deps.repo.findActiveBySha256(sha256, actor.orgId);
-    if (existing) throw new ServiceError("DUPLICATE_DOCUMENT", "This exact document has already been uploaded.", { batchId: existing.id });
+    if (existing) {
+      // D-153: a voice upload of a file already stored is recorded on that document (search intent, chosen file, outcome).
+      if (input.voiceAction) await this.recordVoiceDuplicate(actor, existing, input).catch((e) => console.error("voice duplicate not audited", e instanceof Error ? e.name : "unknown"));
+      throw new ServiceError("DUPLICATE_DOCUMENT", "This exact document has already been uploaded.", { batchId: existing.id });
+    }
 
     const id = this.newId();
     const storageKey = `${id}.${EXTENSIONS[mimeType]}`;
@@ -857,8 +930,20 @@ export class BatchService {
       this.now(),
       { orgId: actor.orgId, createdBy: actor.userId },
     );
-    const event = this.event(batch, { userId: actor.userId, via: "manual" }, "document_uploaded", `Uploaded ${batch.document.originalName}`, {
-      after: { name: batch.document.originalName, sha256, sizeBytes: bytes.length },
+    // D-152: an upload a voice command asked for is recorded as such, with the action and the type said (ids only).
+    const voice = input.voiceAction;
+    const event = this.event(batch, { userId: actor.userId, via: voice ? "voice" : "manual" }, "document_uploaded", `Uploaded ${batch.document.originalName}`, {
+      after: {
+        name: batch.document.originalName,
+        sha256,
+        sizeBytes: bytes.length,
+        ...(voice ? { voiceAction: voice.id, documentType: voice.documentType, ...(voice.criteria.date ? { askedDate: { from: voice.criteria.date.from, to: voice.criteria.date.to } } : {}) } : {}),
+        // D-153: found in a shared folder and confirmed by the person: why it was offered (fixed labels only).
+        ...(voice && input.discovery?.length ? { discovery: input.discovery.filter((l) => (DISCOVERY_LABELS as readonly string[]).includes(l)).slice(0, 10) } : {}),
+        // D-153: the search intent, the chosen file and how it was confirmed (no path, no other file).
+        ...(voice ? { voiceSearch: voiceSearchOf(voice), outcome: "uploaded" } : {}),
+        ...(voice && input.selected ? { selected: { ...input.selected, name: batch.document.originalName } } : {}),
+      },
     });
     if (!(await this.deps.repo.saveBatch(batch, null, { events: [event] }))) {
       // Lost a race with an identical upload (unique hash per organisation): remove our copy and report the duplicate.
@@ -2291,6 +2376,9 @@ export class BatchService {
     if (!this.limiter.take(`interpret:${actor.orgId}:${actor.userId}`)) {
       throw new ServiceError("RATE_LIMITED", "Too many commands. Wait a minute and try again.");
     }
+    // D-152: an upload-from-my-computer command is decided by deterministic rules, before (and whatever) the interpreter.
+    const upload = await this.uploadCommand(actor, text, input);
+    if (upload) return upload;
     let interpretation;
     try {
       interpretation = await interpreter.interpret(text, { retailers: [], products: [] });
@@ -2329,6 +2417,91 @@ export class BatchService {
       case "unsupported":
         return { status: "unsupported", reason: interpretation.reason, transcript: text };
     }
+  }
+
+  /**
+   * D-152 / D-153 (retailer invoices, 2026-11-27): the upload-from-computer command, or null when the words are not one.
+   * Retailer invoices are searched for in the person's shared folders (browser side); a retailer order slip, which the
+   * reading workflow also reads, is chosen with the ordinary file picker (no search); payment receipts, supplier and
+   * product invoices are refused: only retailer sales invoices are supported in this workflow. A missing or
+   * contradictory type, or a future "kal", is asked about. The action's id comes from the request (the transcription,
+   * else the request id), so a repeated command is the same action; it is scoped to this user and organisation and
+   * expires (UPLOAD_ACTION_TTL_MS).
+   */
+  private async uploadCommand(actor: Actor, text: string, input: WorkspaceCommandInput): Promise<WorkspaceOutcome | null> {
+    const intent = parseUploadIntent(text);
+    if (!intent) return null;
+    // The command's language as said: Hindi in Latin letters is Hinglish, and is answered in Hinglish (Latin letters).
+    const heard = detectLanguage(text);
+    const lang = voiceUploadLang(heard.language === "hi" && heard.script === "roman" ? "hinglish" : heard.language);
+    const reply = (e: Parameters<typeof voiceUploadText>[0]) => ({ text: voiceUploadText(e, lang), lang });
+    if (intent.kind === "unsupported_source") return { status: "unsupported", reason: reply({ kind: "source_not_supported", source: intent.source }).text, transcript: text };
+    if (intent.kind === "clarify") {
+      // Only a retailer's sales invoice or order slip can be meant here.
+      const options = intent.options.filter((o) => UPLOADABLE_TYPES.has(o));
+      return { status: "upload_clarification", about: "type", options, reply: reply({ kind: "clarify", options }), transcript: text };
+    }
+    if (!UPLOADABLE_TYPES.has(intent.documentType)) return { status: "unsupported", reason: reply({ kind: "type_not_supported", documentType: intent.documentType }).text, transcript: text };
+    const invoice = intent.documentType === "retailer_invoice";
+    // Searching is for retailer invoices only: "order slip dhoondo" is answered, not searched.
+    if (!invoice && intent.mode === "find") return { status: "unsupported", reason: reply({ kind: "search_invoices_only" }).text, transcript: text };
+    // The day asked for, in the person's own timezone (the browser's, else the app's default).
+    const timeZone = safeTimeZone(input.context?.timeZone);
+    const day = parseDocumentDate(text, this.now(), timeZone);
+    if (day.kind === "unclear") return { status: "upload_clarification", about: "date", options: [], reply: reply({ kind: "date_unclear", phrase: day.phrase }), transcript: text };
+    const hints = await this.retailerHints(actor);
+    // The retailer named, matched to this organisation's records when possible (deterministic word match), else as said.
+    const said = intent.retailer ?? null;
+    const known = said ? matchRetailerName(said, hints) : null;
+    const requestId = input.transcriptionId ?? input.requestId ?? this.newId();
+    const conversationId = input.context?.conversationId ?? null;
+    const criteria = { mode: intent.mode, date: invoice && day.kind === "range" ? day.range : null, retailer: invoice ? (known ?? said) : null, retailerKnown: Boolean(invoice && known), folder: invoice ? (intent.folder ?? null) : null, discover: invoice };
+    const { claims, token } = issueUploadAction({ orgId: actor.orgId, userId: actor.userId, documentType: intent.documentType, requestId, conversationId, language: lang, criteria }, this.now());
+    const first = invoice ? reply({ kind: "search_started", documentType: intent.documentType, date: criteria.date, mode: intent.mode, retailer: criteria.retailer, folder: criteria.folder }) : reply({ kind: "slip_picker" });
+    return { status: "upload_requested", action: { ...claims, token }, reply: first, retailerHints: invoice ? hints : [], transcript: text };
+  }
+
+  /** D-153: this organisation's own retailer names (its records, else the names on its documents), at most 50. */
+  private async retailerHints(actor: Actor): Promise<string[]> {
+    const records = await this.deps.repo.listRetailerRecords(actor.orgId).then((r) => r.map((x) => x.name), () => [] as string[]);
+    const read = records.length ? [] : await this.retailers(actor).then((r) => r.map((x) => x.name), () => [] as string[]);
+    return [...new Set([...records, ...read].map((n) => n.trim()).filter(Boolean))].slice(0, 50);
+  }
+
+  /** D-152: the page's report on a voice upload action (see /api/voice/upload-actions). Changes nothing. */
+  acknowledgeUploadAction(actor: Actor, input: { token: string; event: UploadActionEvent; summary?: UploadSearchSummary }): { actionId: string; event: UploadActionEvent; state: "open" | "ended" } {
+    const ending = input.event === "cancelled" || input.event === "timed_out";
+    const check = verifyUploadAction(input.token, actor, ending ? new Date(0) : this.now());
+    if (!check.ok) throw uploadActionRefusal(check.code);
+    console.info("voice upload action", JSON.stringify({ action: check.claims.id, event: input.event, documentType: check.claims.documentType, ...(input.summary ? { summary: input.summary } : {}) }));
+    return { actionId: check.claims.id, event: input.event, state: ending ? "ended" : "open" };
+  }
+
+  /** D-153: the audit entry on the existing document when a voice upload turned out to be a duplicate (nothing stored). */
+  private async recordVoiceDuplicate(actor: Actor, existing: Batch, input: { originalName: string; voiceAction?: UploadActionClaims; discovery?: string[]; selected?: VoiceSelectedFile }): Promise<void> {
+    const voice = input.voiceAction!;
+    const event = this.event(existing, { userId: actor.userId, via: "voice" }, "voice_upload_duplicate", `Voice upload of ${input.originalName.slice(0, 200)}: already uploaded, opened instead`, {
+      after: {
+        voiceAction: voice.id,
+        documentType: voice.documentType,
+        voiceSearch: voiceSearchOf(voice),
+        outcome: "duplicate",
+        ...(input.discovery?.length ? { discovery: input.discovery.filter((l) => (DISCOVERY_LABELS as readonly string[]).includes(l)).slice(0, 10) } : {}),
+        ...(input.selected ? { selected: { ...input.selected, name: input.originalName.slice(0, 200) } } : {}),
+      },
+    });
+    await this.deps.repo.appendAuditEvents([event]);
+  }
+
+  /** D-152: the upload route's check of a voice upload action: this caller's, genuine and unexpired, or refused. */
+  checkUploadAction(actor: Actor, token: string): UploadActionClaims {
+    const check = verifyUploadAction(token, actor, this.now());
+    if (!check.ok) throw uploadActionRefusal(check.code);
+    // D-153: an action for finding a document that is not processed here (a payment invoice) never uploads one.
+    if (!check.claims.uploadable || !UPLOADABLE_TYPES.has(check.claims.documentType)) {
+      throw new ServiceError("DOCUMENT_TYPE_NOT_PROCESSED", "This document type is not processed here yet. Only retailer invoices and retailer order slips are read. Nothing was uploaded.");
+    }
+    return check.claims;
   }
 
   /**

@@ -34,6 +34,7 @@ import { WORKING_ON, type FocusTarget, type Lang } from "@/components/conversati
 import { fieldAnchor } from "@/components/review";
 import { NarrationControl, narrationLanguage, serviceSpeaker, useAsk, useNarration } from "@/components/narrator";
 import { existingDocumentNotice } from "@/domain/narration";
+import { invoiceDateCheck } from "@/domain/file-match";
 
 const NO_EVENTS: never[] = [];
 /** Refresh while the document is being read. An "uploaded" document is not being read (uploads do not start reading). */
@@ -504,6 +505,27 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
         <AgentActivity events={view.progress} />
       </details>
     ) : null;
+  /**
+   * D-153: a document found by a voice request for a day ("aaj ka retailer invoice"): the invoice date the reader found
+   * in the document, against the day asked for. File dates were only used to find it; this is the real check.
+   */
+  const askedDate = (() => {
+    const up = audit?.find((e) => e.action === "document_uploaded");
+    const a = (up?.after as { askedDate?: { from?: unknown; to?: unknown } } | null | undefined)?.askedDate;
+    return a && typeof a.from === "string" && typeof a.to === "string" ? { from: a.from, to: a.to } : null;
+  })();
+  const dateCheck = reviewing ? invoiceDateCheck(askedDate, batch.review?.understanding?.documentDate ?? null) : null;
+  const shortDay = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  const asked = askedDate ? (askedDate.from === askedDate.to ? shortDay(askedDate.from) : `${shortDay(askedDate.from)} – ${shortDay(askedDate.to)}`) : "";
+  const dateNote = dateCheck ? (
+    <p className={`banner ${dateCheck.status === "matches" ? "ok" : "warning"}`} role="status" data-invoice-date-check={dateCheck.status}>
+      {dateCheck.status === "matches"
+        ? `The invoice date in this document (${shortDay(dateCheck.day!)}) matches the date you asked for.`
+        : dateCheck.status === "differs"
+          ? `You asked for the invoice of ${asked}, but this document's own date is ${shortDay(dateCheck.day!)}. Check it before approving.`
+          : `You asked for the invoice of ${asked}; the reader could not find a date in this document. Check it before approving.`}
+    </p>
+  ) : null;
   /** A reading without a job: said plainly, and no agent is shown (none ran). */
   const legacyNote =
     view?.workflow === "legacy" && (integrating || Boolean(arrivedExisting) || batch.status === "extracting") ? (
@@ -661,6 +683,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
         </p>
       )}
       {legacyNote}
+      {!agentProcessing && !agentApplying && dateNote}
       {error && <ErrorNote error={error} />}
       {!agentProcessing && !agentApplying && agentHistory}
       {closedProposals.length > 0 && (

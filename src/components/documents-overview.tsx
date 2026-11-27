@@ -47,7 +47,7 @@ export function DocumentsSection({ batches, initialFilter, onChanged }: { batche
         <Link href={UPLOAD_HREF}>Upload a new document</Link>
       </p>
       {/* The deterministic agent works across these documents (D-034/D-035); it refreshes the page when it changes something. */}
-      <AgentPanel onChanged={onChanged} onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))} />
+      <AgentPanel onChanged={onChanged} onNavigate={(to, retailer) => router.push(navigationHref(to, retailer))} onOpen={(href) => router.push(href)} />
       {batches.length === 0 ? (
         <p className="muted">
           No documents uploaded yet. <Link href={UPLOAD_HREF}>Upload one</Link>.

@@ -52,6 +52,9 @@ export function workspaceMessage(o: WorkspaceOutcome): string {
       return o.message;
     case "approval_requested":
       return o.message;
+    case "upload_requested":
+    case "upload_clarification":
+      return o.reply.text;
     default:
       return "Open the document's review to continue.";
   }

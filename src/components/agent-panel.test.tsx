@@ -317,3 +317,39 @@ describe("D-143: following the backend's jobs, and its retailer question", () =>
     await waitFor(() => expect(calls.find((c) => c.url === "/api/agent/tasks/t1/answer")?.body).toMatchObject({ revision: 3, questionId: "q1", answer: "Yes, Raju General Store" }));
   });
 });
+
+describe("D-152: a spoken upload command on the Documents assistant", () => {
+  it("'Mere computer se retailer invoice upload karo' → the server's upload action → the file dialog, nothing uploaded until a file is chosen", async () => {
+    const recorder = { stop: async () => new Uint8Array([1, 2, 3]), cancel: () => {} };
+    replies["POST /api/voice/transcriptions"] = [ok({ transcription: { id: "tr-1", transcript: "Mere computer se retailer invoice upload karo" } })];
+    replies["POST /api/commands"] = [
+      ok({
+        status: "upload_requested",
+        transcript: "Mere computer se retailer invoice upload karo",
+        reply: { text: "Apna retailer invoice chuniye.", lang: "hinglish" },
+        retailerHints: [],
+        action: { id: "ua-1", intent: "upload_document", documentType: "retailer_invoice", source: "local_computer", action: "request_file_selection", language: "hinglish", orgId: "o", userId: "u", conversationId: "c", requestId: "tr-1", criteria: { mode: "upload", date: null }, uploadable: true, issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 180_000).toISOString(), token: "tok" },
+      }),
+    ];
+    const voiceUpload = { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn() };
+    const user = userEvent.setup();
+    render(<AgentPanel startRecording={async () => recorder as never} voiceUpload={voiceUpload} />);
+    await user.click(screen.getByRole("button", { name: "Speak" }));
+    await user.click(screen.getByRole("button", { name: "Stop and send" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toMatch(/folder share nahi kar sakta/); // no folder access in this test browser: the picker
+    expect(screen.getByRole("button", { name: "Choose file" })).toBeTruthy();
+    expect(calls.find((c) => c.url === "/api/commands")?.body).toMatchObject({ transcriptionId: "tr-1", context: { conversationId: expect.stringMatching(/^[A-Za-z0-9_-]{8,64}$/) } });
+    expect(voiceUpload.upload).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.url === "/api/agent/tasks" && c.body)).toBe(false); // not the agent task
+  });
+
+  it("an unclear type is asked back, and no dialog opens", async () => {
+    replies["POST /api/commands"] = [ok({ status: "upload_clarification", options: ["retailer_invoice", "payment_invoice", "product_invoice"], transcript: "Invoice upload karo", reply: { text: "Aap kaunsa document upload karna chahte hain?", lang: "hinglish" } })];
+    const user = userEvent.setup();
+    render(<AgentPanel />);
+    await user.click(screen.getByRole("button", { name: "Process today's documents" }));
+    expect(await screen.findByText("Aap kaunsa document upload karna chahte hain?")).toBeTruthy();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+});

@@ -13,6 +13,7 @@ import { withDemoPass } from "./demo-pass";
 import { micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { documentHref } from "./opening";
 import { NarrationControl, serviceSpeaker, useNarration, type Speaker } from "./narrator";
+import { defaultVoiceUploadDeps, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
 
 /**
  * Minimal panel for the deterministic agent (D-034, Phase 1): start a task by typing or
@@ -49,12 +50,18 @@ export const DEFAULT_REQUEST = "Process today's distributor slips and prepare dr
 export function AgentPanel({
   onChanged,
   onNavigate,
+  onOpen = (href) => window.location.assign(href),
   startRecording = startMicRecording,
+  voiceUpload: voiceUploadDeps,
 }: {
   onChanged?: () => void;
   /** A spoken/typed "show documents that need review" etc. (D-046): the page navigates or filters. */
   onNavigate?: (to: NavigationTarget, retailer?: string) => void;
+  /** D-152: opens a page by its address (the uploaded document's Retailer page). */
+  onOpen?: (href: string) => void;
   startRecording?: StartRecording;
+  /** D-152: replaces the voice upload's requests (tests). */
+  voiceUpload?: VoiceUploadDeps;
 }) {
   const [task, setTask] = useState<AgentTaskView | null>(null);
   const [answer, setAnswer] = useState("");
@@ -70,6 +77,19 @@ export function AgentPanel({
   /** What the server understood when the request was not the agent task (navigation, "which document?", …). */
   const [notice, setNotice] = useState<string | null>(null);
   const recorder = useRef<Recorder | null>(null);
+  /** D-152: one conversation id for this panel, sent with each command; a spoken command's replies are spoken too. */
+  const [conversationId] = useState(() => newRequestId().replace(/-/g, ""));
+  const spokenTurn = useRef(false);
+  const [uploadSpeaker] = useState<Speaker | null>(() => (typeof window === "undefined" ? null : serviceSpeaker()));
+  const upload = useVoiceUpload(
+    voiceUploadDeps ??
+      defaultVoiceUploadDeps(onOpen, (text, lang) => {
+        if (spokenTurn.current && uploadSpeaker?.available) void uploadSpeaker.speak(text, lang).catch(() => undefined);
+      }),
+  );
+  useEffect(() => {
+    if (upload.state.phase === "ended") setNotice(upload.state.message);
+  }, [upload.state]);
 
   const show = useCallback((t: AgentTaskView) => {
     setTask(t);
@@ -129,9 +149,10 @@ export function AgentPanel({
     setBusy(true);
     setError(null);
     setNotice(null);
+    spokenTurn.current = Boolean(body.transcriptionId);
     let outcome: WorkspaceOutcome;
     try {
-      outcome = await postJson<WorkspaceOutcome>("/api/commands", { ...body, requestId: newRequestId() });
+      outcome = await postJson<WorkspaceOutcome>("/api/commands", { ...body, requestId: newRequestId(), context: { conversationId } });
     } catch (e) {
       setError(`${(e as ApiError).message} Nothing was started.`);
       setBusy(false);
@@ -139,6 +160,15 @@ export function AgentPanel({
     }
     setBusy(false);
     if (outcome.status === "agent_task") return send("/api/agent/tasks", body);
+    // D-152: the server issued an upload action: ask for the file (the person's click opens the picker).
+    if (outcome.status === "upload_requested") {
+      setNotice(outcome.reply.text);
+      return upload.begin(outcome);
+    }
+    if (outcome.status === "upload_clarification") {
+      if (spokenTurn.current && uploadSpeaker?.available) void uploadSpeaker.speak(outcome.reply.text, outcome.reply.lang).catch(() => undefined);
+      return setNotice(outcome.reply.text);
+    }
     if (outcome.status === "navigate") {
       if (outcome.retailer) onNavigate?.(outcome.to, outcome.retailer);
       else onNavigate?.(outcome.to);
@@ -198,6 +228,7 @@ export function AgentPanel({
   return (
     <section className="panel agent-task" aria-labelledby="agent-task-h">
       <h2 id="agent-task-h">Assistant: process documents</h2>
+      {upload.element}
       {error && (
         <div className="banner error" role="alert">
           {error}
