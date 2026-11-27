@@ -1717,9 +1717,10 @@ describe("one click, then a conversation (D-101)", () => {
   it("D-157: a voice upload stops the conversation's listening: nothing records (or is billed) while the file is found and confirmed", async () => {
     const action = { id: "ua-7", intent: "upload_document", documentType: "retailer_invoice", source: "local_computer", action: "request_file_selection", language: "hinglish", orgId: "o", userId: "u", conversationId: "c", requestId: "t1", criteria: { mode: "upload", date: null, discover: true }, uploadable: true, issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(), token: "tok" };
     const interpret = vi.fn(async () => ({ status: "upload_requested", action, reply: { text: "Main aaj ke retailer invoices search kar raha hoon.", lang: "hinglish" }, retailerHints: [], transcript: "x" }));
-    const p = start({ interpret: interpret as never, voiceUpload: { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn(), say: vi.fn() } });
+    const onOpenHref = vi.fn();
+    const p = start({ interpret: interpret as never, onOpenHref, voiceUpload: { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn(), say: vi.fn() } });
     await first();
-    await screen.findByTestId("voice-upload-step");
+    await waitFor(() => expect(onOpenHref).toHaveBeenCalledWith("/?upload=1&voice=ua-7"));
     await stays(p, 1);
     expect(document.querySelector(".vf-session")).toBeNull();
     expect(interpret).toHaveBeenCalledTimes(1);
@@ -2470,16 +2471,19 @@ describe("D-156: a voice upload said in the Voice Assistant runs inside it", () 
     orgId: "o", userId: "u", conversationId: "c", requestId: "t1", criteria: { mode: "upload" as const, date: null, discover: true }, uploadable: true,
     issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(), token: "tok",
   };
-  it("'Aaj ka Sharma General Store ka invoice upload karo': the search step appears in this panel; nothing navigates, nothing is uploaded", async () => {
+  it("'Aaj ka Sharma General Store ka invoice upload karo': the request moves to the Upload section (D-158), kept in this tab; nothing is uploaded", async () => {
     const voiceUpload = { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn(), say: vi.fn() };
+    const onOpenHref = vi.fn();
+    sessionStorage.clear();
     const p = setup({
+      onOpenHref,
       transcribe: vi.fn(async () => ({ id: "t1", transcript: "Aaj ka Sharma General Store ka invoice upload karo." }) as Transcription),
       interpret: vi.fn(async () => ({ status: "upload_requested", action, reply: { text: "Main Sharma General Store ka invoice (27 Nov) search kar raha hoon.", lang: "hinglish" }, retailerHints: ["Sharma General Store"], transcript: "Aaj ka Sharma General Store ka invoice upload karo." })) as never,
       voiceUpload,
     });
     await speakCommand();
-    const step = await screen.findByTestId("voice-upload-step");
-    expect(step.closest("section.vf")).toBeTruthy(); // inside the Voice Assistant's own section
+    await waitFor(() => expect(onOpenHref).toHaveBeenCalledWith("/?upload=1&voice=ua-9"));
+    expect(JSON.parse(sessionStorage.getItem("voice-upload:ua-9")!)).toMatchObject({ status: "upload_requested", action: { id: "ua-9", token: "tok" } });
     expect(screen.getByText("Main Sharma General Store ka invoice (27 Nov) search kar raha hoon.")).toBeTruthy();
     expect(p.onNavigate).not.toHaveBeenCalled();
     expect(voiceUpload.navigate).not.toHaveBeenCalled();

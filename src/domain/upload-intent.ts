@@ -78,8 +78,11 @@ const SLIP = /\b(?:slip|slips|parchi|parchiyan|parchee|purchi|order form)\b|स�
 const ORDER = /\b(?:order|orders|ordar|aadesh)\b|ऑर्डर|आर्डर|आदेश/u;
 // "retail": how Gnani writes "retailer" in Hinglish speech ("Retail invoice … upload kar do", 2026-11-27).
 const RETAILER = /\b(?:retailer|retailers|retailor|ritailer|retail|dukaan|dukan|dukandar|dukaandar|store|stores|kirana|shop|shopkeeper|traders|trader|general|provision|provisions|enterprises|agency|agencies|mart|bhandar)\b|रिटेलर|दुकान|दुकानदार|किराना|स्टोर|ट्रेडर्स|भंडार/u;
+/** A day said with the request ("aaj ka document", "today's document"). */
+const DAY_WORD = /\b(?:aaj|today|todays|kal|yesterday|parson)\b|आज|कल|परसों/u;
 const DOWNLOADS = /\b(?:downloads?|download folder)\b|डाउनलोड/u;
-const DOCUMENTS_FOLDER = /\b(?:documents?|my documents) (?:folder|mein|me|se)\b|डॉक्यूमेंट्स? फ़ोल्डर/u;
+// The Documents FOLDER only when named as one: "is document mein Maggi add karo" is an edit, not a folder (D-158).
+const DOCUMENTS_FOLDER = /\b(?:documents? folder|my documents|mere documents)\b|डॉक्यूमेंट्स? फ़ोल्डर/u;
 const PAYMENT = /\b(?:payment|payments|pement|bhugtan|bhugtaan|paisa|paise|receipt|rasid|raseed)\b|पेमेंट|भुगतान|रसीद/u;
 const PRODUCT = /\b(?:product|products|prodct|maal|saaman|saman|stock|purchase|supplier|company)\b|प्रोडक्ट|माल|सामान|स्टॉक/u;
 const GENERIC_DOC = /\b(?:document|documents|doc|docs|file|files|photo|scan|kagaz|kaagaz)\b|डॉक्यूमेंट|दस्तावेज़|दस्तावेज|फ़ाइल|फाइल|कागज़|कागज/u;
@@ -105,7 +108,7 @@ const NOT_NAME = new Set([
   "aaj", "aj", "kal", "parson", "today", "todays", "yesterday", "yesterdays", "mere", "mera", "meri", "my", "computer", "laptop", "pc", "system", "se", "mein", "me", "main", "ka", "ki", "ke",
   "download", "downloads", "folder", "documents", "document", "jo", "hai", "use", "usko", "ise", "the", "a", "an", "retailer", "retailers", "invoice", "invoices", "bill", "upload", "karo", "kar", "do",
   "dhoondo", "search", "find", "please", "from", "of", "for", "wala", "wali", "wale", "is", "this", "week", "hafte", "pichhle",
-  "koi", "bhi", "ek", "mujhe", "chahiye", "chahie", "options", "option", "aur", "sab", "sabhi", "saare", "sare", "dikhao", "dikha", "retail", "any", "all", "some", "one", "me", "show", "need", "want",
+  "and", "upload", "uploads", "find", "koi", "bhi", "ek", "mujhe", "chahiye", "chahie", "options", "option", "aur", "sab", "sabhi", "saare", "sare", "dikhao", "dikha", "retail", "any", "all", "some", "one", "me", "show", "need", "want",
   "मेरे", "मेरा", "कंप्यूटर", "कम्प्यूटर", "से", "में", "आज", "कल", "परसों", "रिटेलर", "इनवॉइस", "बिल", "का", "की", "के", "जो", "है",
 ]);
 /** A name made only of these is no name ("dukaan ka invoice", "store ka bill"). */
@@ -125,14 +128,14 @@ const cleanName = (words: string[]) => {
 export function retailerPhrase(text: string): string | null {
   const t = norm(text.replace(/(\w)['’]s\b/g, "$1 ka"));
   // Hinglish: the segment right before "ka/ki/ke … invoice"; "aaj ka", "kal ka" are skipped as dates.
-  const m = t.match(/^(.*?)\s(?:ka|ki|ke|का|की|के)\s(?:(?:aaj|kal|parson|today|yesterday|\d{1,2}[-/.]\d{1,2}(?:[-/.]\d{2,4})?|आज|कल)\s(?:wala|wali|wale|ka|ki|ke|वाला|वाली|का)\s)?(?:(?:retailer|retail|रिटेलर)\s)?(?:invoice|invoices|bill|इनवॉइस|बिल)(?=\s|$)/u);
+  const m = t.match(/^(.*?)\s(?:ka|ki|ke|का|की|के)\s(?:(?:aaj|kal|parson|today|yesterday|\d{1,2}[-/.]\d{1,2}(?:[-/.]\d{2,4})?|आज|कल)\s(?:wala|wali|wale|ka|ki|ke|वाला|वाली|का)\s)?(?:(?:retailer|retail|रिटेलर)\s)?(?:invoice|invoices|bill|document|documents|इनवॉइस|बिल|डॉक्यूमेंट)(?=\s|$)/u);
   if (m) {
     const segments = m[1].split(/\s(?:ka|ki|ke|का|की|के)\s/u);
     const name = cleanName(segments[segments.length - 1].split(" "));
     if (name) return name;
   }
   // English: "invoice of / for / from <name>" up to a date or the end.
-  const e = t.match(/\b(?:invoice|bill)s?\s(?:of|for|from)\s(.+?)(?:\s(?:from|of|today|yesterday|dated|on)\b|$)/);
+  const e = t.match(/\b(?:invoice|bill|document)s?\s(?:of|for|from)\s(.+?)(?:\s(?:from|of|today|yesterday|dated|on)\b|$)/);
   if (e) return cleanName(e[1].split(" "));
   return null;
 }
@@ -147,7 +150,11 @@ export function parseUploadIntent(text: string, opts: { strict?: boolean } = {})
   if (!uploading && !finding) return null;
   // Uploading wins when both are said ("dhoondh ke upload karo"): it still searches first, then asks.
   const mode: UploadMode = uploading ? "upload" : "find";
-  const docWord = INVOICE.test(t) || SLIP.test(t) || (ORDER.test(t) && RETAILER.test(t));
+  // D-158 (live Production, 2026-11-27): "retailer ka ek document upload kar do" — a retailer's (or today's) DOCUMENT
+  // is a retailer invoice to find; inside a document's assistant (strict) a document to upload is one too.
+  // Only with an upload verb in a document's assistant: "show documents that need review" is navigation (full suite).
+  const genericDoc = GENERIC_DOC.test(t) && (RETAILER.test(t) || DAY_WORD.test(t) || (opts.strict === true && uploading));
+  const docWord = INVOICE.test(t) || SLIP.test(t) || (ORDER.test(t) && RETAILER.test(t)) || genericDoc;
   const computer = COMPUTER.test(t) || DOWNLOADS.test(t) || DOCUMENTS_FOLDER.test(t);
   // Claimed only with a document-type word or the computer as source: "upload a document" stays navigation.
   if (!docWord && !computer) return null;
@@ -158,6 +165,8 @@ export function parseUploadIntent(text: string, opts: { strict?: boolean } = {})
   const types = typesNamed(t);
   // "Raju ka invoice": an invoice of a named party with no other kind said is that retailer's invoice.
   if (types.length === 0 && INVOICE.test(t) && retailerPhrase(text)) types.push("retailer_invoice");
+  // "Retailer ka document", "today's retailer document": the retailer invoice search (D-158).
+  if (types.length === 0 && genericDoc && !SLIP.test(t)) types.push("retailer_invoice");
   if (types.length === 1) {
     const folder: SourceFolder | null = DOWNLOADS.test(t) ? "downloads" : DOCUMENTS_FOLDER.test(t) ? "documents" : null;
     return { kind: "upload", documentType: types[0], source: "local_computer", mode, retailer: retailerPhrase(text), folder, showOptions: SHOW_OPTIONS.test(t) };

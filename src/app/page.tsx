@@ -12,5 +12,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
   const params = await searchParams;
   const doc = typeof params.doc === "string" && params.doc ? params.doc : null;
   if (params.upload === undefined && doc === null) redirect(DOCUMENTS_HREF);
-  return <UploadPage doc={doc} />;
+  // D-158: opened by a voice upload request from an assistant: the request (kept in this tab) continues here.
+  const voice = typeof params.voice === "string" && /^ua-[0-9a-f]{32}$/.test(params.voice) ? params.voice : null;
+  return <UploadPage doc={doc} voice={voice} />;
 }

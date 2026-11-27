@@ -333,12 +333,14 @@ describe("D-152: a spoken upload command on the Documents assistant", () => {
     ];
     const voiceUpload = { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn() };
     const user = userEvent.setup();
-    render(<AgentPanel startRecording={async () => recorder as never} voiceUpload={voiceUpload} />);
+    const onOpen = vi.fn();
+    sessionStorage.clear();
+    render(<AgentPanel startRecording={async () => recorder as never} voiceUpload={voiceUpload} onOpen={onOpen} />);
     await user.click(screen.getByRole("button", { name: "Speak" }));
     await user.click(screen.getByRole("button", { name: "Stop and send" }));
-    const dialog = await screen.findByTestId("voice-upload-step");
-    expect(dialog.textContent).toMatch(/folder share nahi kar sakta/); // no folder access in this test browser: the picker
-    expect(screen.getByRole("button", { name: "Choose file" })).toBeTruthy();
+    // D-158: the request moves to the Upload section (sidebar: Upload Doc), kept in this tab.
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith("/?upload=1&voice=ua-1"));
+    expect(JSON.parse(sessionStorage.getItem("voice-upload:ua-1")!)).toMatchObject({ action: { id: "ua-1", token: "tok" } });
     // Real-browser finding (2026-11-27): the browser's timezone goes with the command, so "aaj" is the person's day.
     expect(calls.find((c) => c.url === "/api/commands")?.body).toMatchObject({ transcriptionId: "tr-1", context: { conversationId: expect.stringMatching(/^[A-Za-z0-9_-]{8,64}$/), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } });
     expect(voiceUpload.upload).not.toHaveBeenCalled();

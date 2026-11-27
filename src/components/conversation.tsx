@@ -42,7 +42,7 @@ import { MAX_RECORDING_MS, startFailureMessage, startMicRecording, type Recorder
 import { browserMicrophone, micRefusal, useMicrophonePermission, type MicRefusal, type MicrophoneAccess } from "./microphone-permission";
 import { voiceLabel, voiceScene, type VoiceScene } from "./voice-scene";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
-import { defaultVoiceUploadDeps, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
+import { defaultVoiceUploadDeps, handOffVoiceUpload, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
 
 /**
  * The voice assistant over the retailer tables (D-075, D-078, D-090). There is no text box and no chat log: the employee
@@ -434,12 +434,21 @@ export function ConversationPanel({
   function respondUpload(o: VoiceUploadOutcome) {
     const language = o.reply.lang as ReplyLanguage;
     noteLanguage(language);
-    tell({ text: o.reply.text, language });
-    setPhase("notice");
     // D-157: the conversation stops listening while the person shares a folder, picks and confirms a file: no recording
     // (and no paid transcription) starts by itself in the middle of it; the Listening button resumes.
     if (sessionRef.current) stopSession();
-    if (o.status === "upload_requested") upload.begin(o);
+    setPhase("notice");
+    if (o.status === "upload_requested") {
+      // D-158: the request moves to the Upload section (the sidebar follows), which says and runs the search there.
+      const href = handOffVoiceUpload(o);
+      if (href) {
+        setReply({ text: o.reply.text, language });
+        return onOpenHref(href);
+      }
+      tell({ text: o.reply.text, language });
+      return upload.begin(o); // this tab cannot keep it: the search runs here instead
+    }
+    tell({ text: o.reply.text, language }); // a question about the type or the day: asked here
   }
 
   /** Turns one server answer into what the assistant says and shows, and what the tables mark. */

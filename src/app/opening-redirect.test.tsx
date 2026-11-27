@@ -36,3 +36,12 @@ describe("opening the app (D-145)", () => {
     expect(page.props.doc).toBe("b-123");
   });
 });
+
+describe("D-158: the Upload section opened by a voice request", () => {
+  it("passes a well-formed request id on, and ignores anything else", async () => {
+    const page = (await open({ upload: "1", voice: "ua-0123456789abcdef0123456789abcdef" })) as unknown as { props: { voice: string | null } };
+    expect(page.props.voice).toBe("ua-0123456789abcdef0123456789abcdef");
+    const bad = (await open({ upload: "1", voice: "<script>" })) as unknown as { props: { voice: string | null } };
+    expect(bad.props.voice).toBeNull();
+  });
+});

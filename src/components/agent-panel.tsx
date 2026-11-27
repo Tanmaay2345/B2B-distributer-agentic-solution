@@ -13,7 +13,7 @@ import { withDemoPass } from "./demo-pass";
 import { micLog, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { documentHref } from "./opening";
 import { NarrationControl, serviceSpeaker, useNarration, type Speaker } from "./narrator";
-import { defaultVoiceUploadDeps, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
+import { defaultVoiceUploadDeps, handOffVoiceUpload, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
 
 /**
  * Minimal panel for the deterministic agent (D-034, Phase 1): start a task by typing or
@@ -165,7 +165,10 @@ export function AgentPanel({
     // D-152: the server issued an upload action: ask for the file (the person's click opens the picker).
     if (outcome.status === "upload_requested") {
       setNotice(outcome.reply.text);
-      return upload.begin(outcome);
+      // D-158: the request moves to the Upload section (the sidebar follows), which says and runs the search there.
+      const href = handOffVoiceUpload(outcome);
+      if (href) return onOpen(href);
+      return upload.begin(outcome); // this tab cannot keep it: the search runs here instead
     }
     if (outcome.status === "upload_clarification") {
       if (spokenTurn.current && uploadSpeaker?.available) void uploadSpeaker.speak(outcome.reply.text, outcome.reply.lang).catch(() => undefined);

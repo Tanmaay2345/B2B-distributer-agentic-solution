@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { postForm, postJson, type ApiError } from "@/components/api";
 import { withDemoPass } from "@/components/demo-pass";
-import { integrateHref } from "@/components/opening";
+import { UPLOAD_HREF, integrateHref } from "@/components/opening";
 import { ACCEPT, checkFile } from "@/domain/upload";
 import { matchCandidates, pdfsWorthReading, type Candidate, type EvidenceLabel, type FileFacts, type PdfFacts } from "@/domain/file-match";
 import type { UploadDocumentType } from "@/domain/upload-intent";
@@ -93,6 +93,35 @@ export interface SearchSummary {
   candidates: number;
   decision: "one" | "several" | "none";
   truncated: boolean;
+}
+
+/**
+ * D-158: the hand-off from the assistant that heard the command to the Upload section. The server's signed request
+ * (type, retailer, date, folder, expiry, token) is kept in THIS tab only (sessionStorage) and the page moves to
+ * `/?upload=1&voice=<id>`: the sidebar shows Upload Doc, and the Upload section continues the same request. Null when
+ * the tab cannot keep it (storage blocked): the assistant then runs the discovery in its own panel instead.
+ */
+const HANDOFF_KEY = (id: string) => `voice-upload:${id}`;
+export function handOffVoiceUpload(outcome: Extract<WorkspaceOutcome, { status: "upload_requested" }>): string | null {
+  try {
+    window.sessionStorage.setItem(HANDOFF_KEY(outcome.action.id), JSON.stringify(outcome));
+    return `${UPLOAD_HREF}&voice=${encodeURIComponent(outcome.action.id)}`;
+  } catch {
+    return null;
+  }
+}
+/** The request an assistant handed over, if this tab still has it and it has not expired. Read once. */
+export function takeVoiceUpload(id: string, now = Date.now()): Extract<WorkspaceOutcome, { status: "upload_requested" }> | null {
+  try {
+    const raw = window.sessionStorage.getItem(HANDOFF_KEY(id));
+    window.sessionStorage.removeItem(HANDOFF_KEY(id));
+    if (!raw) return null;
+    const o = JSON.parse(raw) as Extract<WorkspaceOutcome, { status: "upload_requested" }>;
+    if (o?.status !== "upload_requested" || o.action?.id !== id || typeof o.action.token !== "string") return null;
+    return Date.parse(o.action.expiresAt) > now ? o : null;
+  } catch {
+    return null;
+  }
 }
 
 export const defaultVoiceUploadDeps = (navigate: (href: string) => void, say?: VoiceUploadDeps["say"]): VoiceUploadDeps => ({

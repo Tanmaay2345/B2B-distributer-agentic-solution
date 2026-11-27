@@ -129,5 +129,30 @@ describe("upload commands (D-152)", () => {
     }
     expect(parseUploadIntent("is invoice mein Maggi 10 add karo")).not.toBeNull(); // the Documents assistant keeps the broader words
   });
+
+  // D-158: the live Production transcripts ("nothing named Upload" before) and the commands of the brief.
+  it.each([
+    ["retailer ka ek document upload kar do.", null],
+    ["ek document upload kar do retailer ka.", null],
+    ["Upload today's retailer invoice.", null],
+    ["Aaj ka Sharma General Store ka invoice upload karo.", "sharma general store"],
+    ["Upload the invoice for Sharma General Store.", "sharma general store"],
+    ["Find and upload today's retailer document.", null],
+    ["Upload Sharma General Store's invoice from yesterday.", "sharma general store"],
+    ["Upload today's invoice", null],
+  ])("%s", (text, retailer) => {
+    for (const strict of [false, true]) expect(parseUploadIntent(text, { strict })).toMatchObject({ kind: "upload", documentType: "retailer_invoice", retailer });
+  });
+
+  it("not an upload: navigation, and an edit that says 'document mein'", () => {
+    for (const strict of [false, true]) {
+      expect(parseUploadIntent("Show pending orders for Raju General Store.", { strict })).toBeNull();
+      expect(parseUploadIntent("is document mein Maggi 10 add karo", { strict })).toBeNull();
+      expect(parseUploadIntent("show documents that need review", { strict })).toBeNull();
+      expect(parseUploadIntent("documents dikhao jinko review chahiye", { strict })).toBeNull();
+    }
+    expect(parseUploadIntent("upload a document")).toBeNull(); // the Documents assistant: still "go to Upload"
+    expect(parseUploadIntent("upload a document", { strict: true })).toMatchObject({ kind: "upload", documentType: "retailer_invoice" });
+  });
 });
 

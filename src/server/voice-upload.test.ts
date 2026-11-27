@@ -515,3 +515,19 @@ describe("D-157: misheard retailer names and Gnani vocabulary (from the live Pro
     expect((await command({ text: "Upload today's invoice" })).data).toMatchObject({ status: "upload_requested", action: { documentType: "retailer_invoice", criteria: { retailer: null, date: { from: "2026-11-27" } } } });
   });
 });
+
+describe("D-158: the live Listening-button transcripts reach the upload request (no more 'No product matching Upload')", () => {
+  it.each(["retailer ka ek document upload kar do.", "ek document upload kar do retailer ka."])("%s", async (words) => {
+    const up = await upload(PNG(60), null);
+    await runBackground();
+    const { POST } = await import("@/app/api/batches/[id]/commands/route");
+    const t = await core.forActor(ANITA).transcribe({ audio: textAsWav(words) });
+    const res = await POST(new Request(`http://localhost/api/batches/${up.data.batchId}/commands`, { method: "POST", headers: { "content-type": "application/json", ...headers(ANITA) }, body: JSON.stringify({ transcriptionId: t.id, directApply: true }) }), { params: Promise.resolve({ id: up.data.batchId }) });
+    const json = await res.json();
+    expect(json.data).toMatchObject({ status: "upload_requested", action: { documentType: "retailer_invoice", criteria: { discover: true } } });
+    // Nothing was applied to the open document.
+    const events = await core.forActor(ANITA).audit(up.data.batchId);
+    expect(events.some((e) => e.action === "command_rejected" || e.action === "set_row_field")).toBe(false);
+  });
+});
+
