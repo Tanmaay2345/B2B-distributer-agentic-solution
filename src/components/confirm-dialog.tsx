@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 /**
  * In-page confirmation for changes that remove or move order data (replaces the
@@ -70,7 +71,10 @@ export function ConfirmDialog({
     }
   }
 
-  return (
+  // 2026-11-28: rendered into <body>, not where the dialog is used. Inside `.main` the backdrop took the content width
+  // cap (`.main > * { max-width: 1165px }`), so it dimmed only the left 1165 px of the window and left the right side
+  // white. From <body> it covers the whole viewport whatever the page's layout (no inherited width, no containing block).
+  const dialog = (
     <div className="dialog-backdrop">
       <div ref={boxRef} className="dialog" role={focusField ? "dialog" : "alertdialog"} aria-modal="true" aria-labelledby={titleId} aria-describedby={question ? descId : undefined} onKeyDown={onKeyDown}>
         <h2 id={titleId}>{title}</h2>
@@ -97,4 +101,5 @@ export function ConfirmDialog({
       </div>
     </div>
   );
+  return typeof document === "undefined" ? dialog : createPortal(dialog, document.body);
 }

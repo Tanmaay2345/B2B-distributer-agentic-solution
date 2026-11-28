@@ -258,8 +258,10 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .doc-viewer iframe { height: 70vh; }
 
 /* In-page confirmation dialog (destructive changes). */
-.dialog-backdrop { position: fixed; inset: 0; background: rgba(20, 28, 40, 0.45); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
-.dialog { background: var(--surface); border-radius: var(--radius-card); border: 1px solid var(--border); max-width: 480px; width: 100%; padding: 20px 24px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.2); }
+/* The whole viewport, dimmed and slightly blurred; above every page layer (the session badge is 50). Rendered in <body>
+   (ConfirmDialog portal); `max-width: none` also guards against any content width rule such as `.main > *`. */
+.dialog-backdrop { position: fixed; inset: 0; width: auto; max-width: none; margin: 0; background: rgba(20, 28, 40, 0.45); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 60; overflow-y: auto; }
+.dialog { background: var(--surface); border-radius: var(--radius-card); border: 1px solid var(--border); max-width: 480px; width: 100%; max-height: calc(100vh - 32px); overflow-y: auto; padding: 20px 24px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.2); }
 .dialog h2 { margin: 0 0 8px; font-size: 18px; }
 .dialog-question { font-size: 16px; margin: 0 0 8px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }

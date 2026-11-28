@@ -102,3 +102,34 @@ describe("confirmation wording", () => {
     expect(c.confirmLabel).toBe("Restore value");
   });
 });
+
+describe("the backdrop covers the whole window (2026-11-28)", () => {
+  it("is rendered at the top of <body>, not inside the page's content container (which caps its width)", () => {
+    render(
+      <main className="main">
+        <section>
+          <ConfirmDialog question="Cancel this upload?" confirmLabel="Cancel upload" cancelLabel="Keep upload" busy={false} onConfirm={() => {}} onCancel={() => {}} />
+        </section>
+      </main>,
+    );
+    const backdrop = document.querySelector(".dialog-backdrop")!;
+    expect(backdrop.parentElement).toBe(document.body);
+    expect(backdrop.closest(".main")).toBeNull();
+    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Keep upload" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Cancel upload" })).toBeTruthy();
+  });
+
+  it("closing it removes it from <body>; its buttons still work", async () => {
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+    const { unmount } = render(<ConfirmDialog question="Cancel this upload?" confirmLabel="Cancel upload" cancelLabel="Keep upload" busy={false} onConfirm={onConfirm} onCancel={onCancel} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Keep upload" }));
+    await user.click(screen.getByRole("button", { name: "Cancel upload" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(document.querySelector(".dialog-backdrop")).toBeNull();
+  });
+});
