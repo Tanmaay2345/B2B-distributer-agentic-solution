@@ -759,21 +759,23 @@ table.grid td.num, table.grid th.num { text-align: right; }
 
 /* D-159, Figma 1116:1364 "Upload  Invoice Document": the title row (32 px icon, Lexend SemiBold 24 #757575), the card
    (1085 wide at 1440, #fafafa, 1px #d9d9d9, radius 24, 276 tall, content centred with 8 px gaps), the 90 px cloud. */
-.upload-title { font-size: 24px; font-weight: 600; color: #757575; gap: 8px; padding: 8px 16px; margin: 0 0 8px; }
-.upload-title img { width: 32px; height: 32px; }
+/* Updated Figma 1116:1364 (2026-11-28): 24 px icon, Lexend SemiBold 20. */
+.upload-title { font-size: 20px; font-weight: 600; color: #757575; gap: 8px; padding: 8px 16px; margin: 0 0 8px; }
+.upload-title img { width: 24px; height: 24px; }
 .upload-drop { box-sizing: border-box; min-height: 276px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 16px 24px; background: #fafafa; border: 1px solid #d9d9d9; border-radius: 24px; }
 .upload-drop.over { border-color: #71af3d; background: var(--ok-bg); }
-.upload-cloud { width: 90px; height: 90px; flex: none; }
-/* Choose File, 1117:2488: 261 × 56, white, 3 px #71af3d, radius 16, Lexend SemiBold 24 #71af3d. */
-.upload-choose { box-sizing: border-box; width: 261px; max-width: 100%; height: 56px; padding: 10px; background: #fff; border: 3px solid #71af3d; border-radius: 16px; color: #71af3d; font: inherit; font-size: 24px; font-weight: 600; line-height: normal; cursor: pointer; transition: transform 120ms ease-in-out; }
+.upload-cloud { width: 72px; height: 72px; flex: none; } /* updated 1116:1394: 72 px */
+/* Choose File, updated 1116:1395: 183 × 49, white, 3 px #71af3d, radius 16, Lexend SemiBold 20 #71af3d. */
+.upload-choose { box-sizing: border-box; width: 183px; max-width: 100%; height: 49px; padding: 10px; background: #fff; border: 3px solid #71af3d; border-radius: 16px; color: #71af3d; font: inherit; font-size: 20px; font-weight: 600; line-height: normal; cursor: pointer; transition: transform 120ms ease-in-out; }
 .upload-choose:hover:not(:disabled) { background: #f4faef; }
 .upload-choose:active:not(:disabled) { transform: scale(0.96); }
 .upload-choose:disabled { opacity: 0.55; cursor: not-allowed; }
 .upload-choose:focus-visible { outline: 3px solid #b2d9ae; outline-offset: 2px; }
 /* The button while the file is sent, 1116:1728: 261 × 66 (wider when the words need it), 4 px #71af3d, radius 16,
    padding 10, gap 10; the 19 × 55 strip is #71af3d with #afd7a8 filling it from the bottom. */
-.upload-progress { box-sizing: border-box; min-width: 261px; max-width: 100%; height: 66px; display: flex; align-items: center; gap: 10px; padding: 10px; background: #fff; border: 4px solid #71af3d; border-radius: 16px; color: #71af3d; font-size: 24px; font-weight: 600; line-height: normal; }
-.upload-progress-strip { position: relative; flex: none; width: 19px; height: 100%; max-height: 55px; background: #71af3d; overflow: hidden; }
+/* Sized to the updated Choose File (49 tall, 3 px, Lexend 20) so the button keeps its size while the file is sent. */
+.upload-progress { box-sizing: border-box; min-width: 183px; max-width: 100%; height: 49px; display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 6px; background: #fff; border: 3px solid #71af3d; border-radius: 16px; color: #71af3d; font-size: 20px; font-weight: 600; line-height: normal; }
+.upload-progress-strip { position: relative; flex: none; width: 14px; height: 100%; max-height: 37px; background: #71af3d; overflow: hidden; }
 .upload-progress-strip-fill { position: absolute; left: 0; right: 0; bottom: 0; background: #afd7a8; transition: height 300ms ease-out; }
 .upload-progress-text { flex: 1 1 auto; text-align: center; white-space: nowrap; padding: 0 6px; }
 .upload-progress.preparing .upload-progress-strip { animation: upload-strip-wait 1.2s ease-in-out infinite; }

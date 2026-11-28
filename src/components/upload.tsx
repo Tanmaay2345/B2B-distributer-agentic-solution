@@ -205,10 +205,10 @@ export function UploadPanel({
   const busy = state.step === "uploading";
   return (
     <section aria-labelledby="upload-h">
-      {/* Figma 1116:1364 "Container Page": the 32 px document icon and the title as drawn. */}
+      {/* Figma 1116:1364 "Container Page" (updated 2026-11-28): the 24 px document icon and the title as drawn. */}
       <h1 id="upload-h" className="page-title upload-title">
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/figma/document-title.png" alt="" width={32} height={32} />
+        <img src="/figma/document-title.png" alt="" width={24} height={24} />
         Upload Invoice Document
       </h1>
 
@@ -229,7 +229,7 @@ export function UploadPanel({
           aria-describedby="upload-rules"
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img className="upload-cloud" src="/figma/upload-to-the-cloud.png" alt="" width={90} height={90} />
+          <img className="upload-cloud" src="/figma/upload-to-the-cloud.png" alt="" width={72} height={72} />
           <input ref={input} id="file" type="file" accept={ACCEPT} className="visually-hidden" tabIndex={-1} onChange={(e) => choose(e.target.files?.[0])} disabled={busy} />
           {voice ? (
             voice.button
