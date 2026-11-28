@@ -2831,8 +2831,12 @@ export class BatchService {
     const words = text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
     if (!words) return false;
     if (danglingEnd(words)) return false;
-    const interpreter = this.deps.interpreter;
     const batch = await this.requireBatch(actor, batchId);
+    // D-161 (measured 2026-11-28: 8 of 10 upload commands waited the full 6 s end-of-sentence pause): an upload command
+    // is complete as said — the same parser routes it (D-152 … D-158), and a missing type or day is asked about after.
+    // The edit interpreter below does not know uploads, and called them incomplete.
+    if (parseUploadIntent(text, { strict: true })) return true;
+    const interpreter = this.deps.interpreter;
     if (!interpreter || !batch.review) return true;
     const review = batch.review;
     let r: Interpretation;

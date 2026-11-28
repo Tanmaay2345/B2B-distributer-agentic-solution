@@ -1,4 +1,4 @@
-import { parseUploadIntent } from "./upload-intent";
+import { UPLOADABLE_TYPES, parseUploadIntent } from "./upload-intent";
 
 /**
  * D-160 (2026-11-28): which workflow a spoken or typed command belongs to, so that one command starts one workflow and
@@ -39,3 +39,13 @@ export function classifyCommandIntent(text: string, opts: { strict?: boolean } =
 
 /** Whether the retailer table may show the agent working while this command is understood. */
 export const animatesTable = (intent: CommandIntent | null): boolean => intent === "PRODUCT_UPDATE" || intent === "OTHER_SUPPORTED_COMMAND";
+
+/**
+ * D-161: confident enough to start the Upload Doc hand-off before the server answers: an upload (not a search) of a
+ * document type this workflow takes, as the server's own parser reads it. A missing or conflicting type, another source,
+ * or a search waits for the server's answer (which asks).
+ */
+export function isClearUpload(text: string, opts: { strict?: boolean } = {}): boolean {
+  const u = parseUploadIntent(text, opts);
+  return u?.kind === "upload" && u.mode === "upload" && UPLOADABLE_TYPES.has(u.documentType);
+}

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { markVoice } from "./voice-timing";
 
 /**
  * D-159: the agent's pointer from the Figma voice-upload prototype (Page 12, frames 1 → 2 → 14 → 12; asset "Polygon 6"),
@@ -100,15 +101,41 @@ export function activeNavItem(): Element | null {
  * server has issued the upload request; the navigation it leads to is the existing hand-off (D-158).
  */
 export async function playVoiceHandOff(): Promise<void> {
+  markVoice("handoff_start");
   if (reducedMotion() || typeof document === "undefined") return;
-  // The assistant re-renders its pill as the reply arrives: fade the one on screen after that render, and keep any
-  // pill hidden (the root's flag, see globals.css) until the page has moved on.
-  await new Promise<void>((done) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => requestAnimationFrame(() => done())) : done()));
-  for (const pill of document.querySelectorAll<HTMLElement>(".vf-dock")) {
-    if (typeof pill.animate === "function") pill.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 400, easing: "ease-in-out", fill: "forwards" });
-  }
+  // The pill fades through the root's flag (globals.css: 400 ms, ease-in-out), so a pill the assistant re-renders while
+  // the reply arrives is faded too, and taking the flag away brings it back. D-161: no frames are waited for.
   const root = document.documentElement;
-  setTimeout(() => root.setAttribute("data-voice-handoff", ""), 400);
-  setTimeout(() => root.removeAttribute("data-voice-handoff"), 4000);
+  root.setAttribute("data-voice-handoff", "");
+  handOffTimers.push(setTimeout(() => root.removeAttribute("data-voice-handoff"), 6000));
   await playAgentCursor({ from: activeNavItem() ?? navItem("Voice Assistant"), to: navItem("Upload Doc"), delayMs: 50, moveMs: 750, pressMs: 250, fadeIn: true });
+}
+
+let handOff: Promise<void> | null = null;
+let handOffTimers: ReturnType<typeof setTimeout>[] = [];
+
+/**
+ * D-161: the hand-off started as soon as the words are known to be a clear upload (DOCUMENT_UPLOAD with a document
+ * type this workflow takes), while the server issues the signed request in parallel. Only the picture starts early:
+ * nothing is stored and the page does not move until the server's `upload_requested` arrives (`continueVoiceHandOff`).
+ * Any other answer, or a failure, rolls it back (`cancelVoiceHandOff`). Started at most once per command.
+ */
+export function beginVoiceHandOff(): void {
+  if (handOff) return;
+  handOff = playVoiceHandOff();
+}
+/** The server issued the upload request: the hand-off (already running, or started now) finishes, then the page moves. */
+export function continueVoiceHandOff(): Promise<void> {
+  const running = handOff ?? playVoiceHandOff();
+  handOff = null;
+  return running;
+}
+/** The server answered something else (a question, a refusal) or failed: the pill comes back and the pointer goes. */
+export function cancelVoiceHandOff(): void {
+  if (!handOff) return;
+  handOff = null;
+  for (const t of handOffTimers) clearTimeout(t);
+  handOffTimers = [];
+  if (typeof document !== "undefined") document.documentElement.removeAttribute("data-voice-handoff");
+  hideAgentCursor();
 }

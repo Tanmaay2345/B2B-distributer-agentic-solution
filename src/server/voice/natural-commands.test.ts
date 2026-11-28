@@ -661,6 +661,20 @@ describe("is the command complete yet? (D-081: send as soon as the person has fi
     ["Dettol hata do Raju General Store se", true],
     ["Raju General Store mein Colgate 30 kar do", true],
     ["Colgate 32 chahiye Raju General Store ko", true],
+    // D-161 (measured: these waited the full 6 s pause): an upload command is complete as said, Hinglish and English.
+    ["Ek document upload kar do", true],
+    ["Aaj Sharma General Store ka invoice upload karo", true],
+    ["Retailer ka document upload karna hai", true],
+    ["Kal Verma Kirana Store ka invoice upload karo", true],
+    ["Gupta Traders ka bill upload kar do", true],
+    ["Upload a document", true],
+    ["Upload today's invoice for Sharma General Store", true],
+    ["Upload the retailer invoice from my computer", true],
+    ["Upload yesterday's invoice for Verma Kirana Store", true],
+    ["Please upload the order slip", true],
+    // Cut before the request is said: still listening.
+    ["Aaj Sharma General Store ka", false],
+    ["Sharma General Store ka invoice", false],
   ])("%j → complete: %s", async (text, complete) => {
     const { a, id } = await setup();
     expect(await a.commandComplete(id, text)).toBe(complete);

@@ -41,10 +41,11 @@ import { ENDPOINT_DEFAULTS, Endpointer, type EndpointConfig, type EndpointStatus
 import { MAX_RECORDING_MS, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { browserMicrophone, micRefusal, useMicrophonePermission, type MicRefusal, type MicrophoneAccess } from "./microphone-permission";
 import { voiceLabel, voiceScene, type VoiceScene } from "./voice-scene";
-import { classifyCommandIntent, type CommandIntent } from "@/domain/command-intent";
+import { classifyCommandIntent, isClearUpload, type CommandIntent } from "@/domain/command-intent";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
 import { defaultVoiceUploadDeps, handOffVoiceUpload, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
-import { playVoiceHandOff } from "./agent-cursor-layer";
+import { beginVoiceHandOff, cancelVoiceHandOff, continueVoiceHandOff } from "./agent-cursor-layer";
+import { finishVoiceTiming, markVoice, startVoiceTiming, warmVoiceConnection } from "./voice-timing";
 
 /**
  * The voice assistant over the retailer tables (D-075, D-078, D-090). There is no text box and no chat log: the employee
@@ -447,9 +448,11 @@ export function ConversationPanel({
       const href = handOffVoiceUpload(o);
       if (href) {
         setReply({ text: o.reply.text, language });
-        // D-159: the Figma hand-off (pill out, pointer to Upload Doc) plays first; the request is already stored.
-        return void playVoiceHandOff().then(() => onOpenHref(href));
+        // D-159: the Figma hand-off (pill out, pointer to Upload Doc) plays first; the request is already stored. D-161: it
+        // may already be running since the words were known (`beginVoiceHandOff`); the page moves only now.
+        return void continueVoiceHandOff().then(() => onOpenHref(href));
       }
+      cancelVoiceHandOff();
       tell({ text: o.reply.text, language });
       return upload.begin(o); // this tab cannot keep it: the search runs here instead
     }
@@ -458,6 +461,12 @@ export function ConversationPanel({
 
   /** Turns one server answer into what the assistant says and shows, and what the tables mark. */
   function respond(answer: DocumentCommandOutcome) {
+    markVoice("command_response");
+    // D-161: the server decides. Only its upload request lets an early hand-off finish; anything else takes it back.
+    if (answer.status !== "upload_requested") {
+      cancelVoiceHandOff();
+      finishVoiceTiming(answer.status);
+    }
     if (answer.status === "upload_requested" || answer.status === "upload_clarification") return respondUpload(answer);
     const o: ActionOutcome = answer;
     onAttention([]);
@@ -581,6 +590,8 @@ export function ConversationPanel({
 
   /** An error is said and shown; Retry sends the same recording or command again when that can help. */
   function failed(e: unknown, again: () => void, saving = false) {
+    cancelVoiceHandOff(); // D-161: an early hand-off never outlives a failure
+    finishVoiceTiming("failed");
     if (quantityOpenRef.current) return backToChoices(say_.quantity.notHeard);
     const err = e as ApiError;
     tell(errorReply(err, saving));
@@ -600,6 +611,8 @@ export function ConversationPanel({
     if (doneTimer.current) clearTimeout(doneTimer.current);
     setTurnDone(false);
     setIntent(null); // D-160: a new command is not known until its words are
+    if (!answer) startVoiceTiming(); // D-161
+    warmVoiceConnection(5_000); // D-161: the connection is opened while the person speaks, not after
     if (!answer) {
       setAsked(null);
       setHeard(null);
@@ -632,6 +645,7 @@ export function ConversationPanel({
         },
         () => void interruptedRef.current(),
       );
+      markVoice("mic_started");
       setPhase("listening");
       if (!answer && !sessionRef.current) {
         sessionRef.current = true;
@@ -688,6 +702,21 @@ export function ConversationPanel({
    * The button before permission (D-094): the browser's own prompt, and on a yes recording starts with no second click.
    * "Listening..." still comes only from `startListening`, once a microphone stream is really open.
    */
+  // D-161: while this assistant is open and on screen, its connection to the app is kept warm (a cheap read, at most
+  // every 20 s), so a command is never the first request after a long idle (measured: 19.7 s to reconnect).
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const warm = () => {
+      if (document.visibilityState === "visible") warmVoiceConnection(20_000);
+    };
+    warm();
+    const t = setInterval(warm, 20_000);
+    document.addEventListener("visibilitychange", warm);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", warm);
+    };
+  }, []);
   const askingMic = useRef(false);
   const [askingNow, setAskingNow] = useState(false);
   const mounted = useRef(true);
@@ -728,8 +757,11 @@ export function ConversationPanel({
     const rec = recorder.current;
     const ep = endpointer.current;
     if (!rec?.snapshot || !ep || inflight.current) return;
+    const quiet = ep.current().pauseMs;
     const cut = ep.cutSegment();
     if (!cut) return;
+    markVoice("speech_end", performance.now() - quiet);
+    markVoice("part_sent");
     setChecking("checking");
     const gen = listenGen.current;
     const job = (async (): Promise<boolean> => {
@@ -742,7 +774,9 @@ export function ConversationPanel({
       const prefix = pieces.current.map((x) => x.text).join(" ");
       let t: Transcription & { complete?: boolean | null; heardLanguage?: HeardLanguage };
       try {
+        markVoice("stt_request_start");
         t = await transcribe(audio, newRequestId(), prefix || undefined);
+        markVoice("stt_response");
       } catch (e) {
         if (gen !== listenGen.current) return false;
         abandonListening();
@@ -765,7 +799,9 @@ export function ConversationPanel({
     void job.then((done) => {
       inflight.current = null;
       // Complete: finish now if the quiet after the last word is already long enough, else at the next reading that is.
-      if (done && ep.current().pauseMs >= ep.config.confirmQuietMs) void stopRef.current();
+      // D-161: a clear upload command ("… invoice upload karo") ends on its request: no extra quiet is waited for.
+      const clearUpload = done && isClearUpload(pieces.current.map((x) => x.text).join(" "), { strict: true });
+      if (done && (clearUpload || ep.current().pauseMs >= ep.config.confirmQuietMs)) void stopRef.current();
       else if (done) finishWhenQuiet.current = true;
       // The person went on while this part was checked and has paused again: check the next part now.
       else if (recorder.current === rec && endpointer.current === ep && ep.current().segmentReady) sendPartRef.current();
@@ -795,6 +831,7 @@ export function ConversationPanel({
     recorder.current = null;
     const ep = endpointer.current;
     endpointer.current = null;
+    if (ep) markVoice("speech_end", performance.now() - ep.current().pauseMs);
     setListen(null);
     setChecking(null);
     setPhase("transcribing");
@@ -827,9 +864,11 @@ export function ConversationPanel({
         await understandAll();
         return;
       }
+      markVoice("recording_final");
       await sendRecording(audio, newRequestId());
       return;
     }
+    markVoice("recording_final");
     rec.cancel(); // everything said was already sent
     await understandAll();
   }
@@ -854,7 +893,9 @@ export function ConversationPanel({
     setPhase("transcribing");
     let transcription: Transcription & { heardLanguage?: HeardLanguage };
     try {
+      markVoice("stt_request_start");
       transcription = await transcribe(audio, requestId, pieces.current.map((x) => x.text).join(" ") || undefined);
+      markVoice("stt_response");
     } catch (e) {
       failed(e, () => void sendRecording(audio, requestId));
       return;
@@ -878,7 +919,16 @@ export function ConversationPanel({
     }
     const said = all.map((x) => x.text).join(" ");
     setHeard(said);
-    setIntent(classifyCommandIntent(said, { strict: true }));
+    markVoice("transcript_available");
+    markVoice("intent_start");
+    const kind = classifyCommandIntent(said, { strict: true });
+    setIntent(kind);
+    // D-161: a clear upload (an upload verb and a document type this workflow takes) starts the hand-off now, while the
+    // server issues the signed request; an unclear one waits for the server, which asks.
+    if (kind === "DOCUMENT_UPLOAD" && isClearUpload(said, { strict: true }) && !isEndPhrase(said)) {
+      markVoice("intent_upload");
+      beginVoiceHandOff();
+    }
     // Said to end the conversation: it never reaches the interpreter, so it cannot change anything.
     if (isEndPhrase(said) && sessionRef.current) {
       if (quantityOpenRef.current) cancelQuantity();
@@ -893,6 +943,7 @@ export function ConversationPanel({
 
   async function understand(transcriptionId: string | string[], requestId: string) {
     setPhase("thinking");
+    markVoice("command_request_start");
     try {
       // An answer to the two choices says so, and the server can then only take one of them (D-096).
       const offered = quantityOpenRef.current ? asked?.options : undefined;

@@ -793,4 +793,5 @@ table.grid td.num, table.grid th.num { text-align: right; }
   .upload-progress.preparing .upload-progress-strip, .upload-progress-strip-fill, .upload-choose { animation: none; transition: none; }
 }
 /* D-159: during the voice hand-off (Figma frame 1) the Listening pill stays faded out until the page has moved on. */
+.vf-dock { transition: opacity 400ms ease-in-out; }
 html[data-voice-handoff] .vf-dock { opacity: 0; pointer-events: none; }

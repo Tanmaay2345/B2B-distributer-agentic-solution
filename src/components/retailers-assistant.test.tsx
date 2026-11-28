@@ -39,7 +39,8 @@ afterEach(() => {
 });
 const section = () => screen.getByRole("heading", { name: "Assistant" }).closest("section")!;
 const button = () => within(section()).getByRole("button", { name: "Assistant" });
-const voiceRequests = () => calls.filter((c) => c.includes("/api/voice/transcriptions"));
+// D-161: the connection warm-up (`?warm=1`) is not the voice status the panel loads.
+const voiceRequests = () => calls.filter((c) => c.includes("/api/voice/transcriptions") && !c.includes("warm=1"));
 /** A microphone the browser has not yet been asked about; the prompt stays open until the test answers it. */
 function promptMicrophone() {
   const getUserMedia = vi.fn(() => new Promise<MediaStream>(() => {}));

@@ -2528,6 +2528,60 @@ describe("D-156: a voice upload said in the Voice Assistant runs inside it", () 
     expect(sessionStorage.length).toBe(0);
   });
 
+  it("D-161: a clear upload starts the hand-off as soon as the words are known; the page moves only on the server's request", async () => {
+    let answer!: (o: never) => void;
+    const onOpenHref = vi.fn();
+    sessionStorage.clear();
+    (window as unknown as { __voiceTimings?: unknown[] }).__voiceTimings = [];
+    setup({
+      onOpenHref,
+      transcribe: vi.fn(async () => ({ id: "t1", transcript: "Ek document upload kar do." }) as Transcription),
+      interpret: vi.fn(() => new Promise((r) => (answer = r as never))) as never,
+      voiceUpload: { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn(), say: vi.fn() },
+    });
+    await speakCommand();
+    // Started while the server is still answering: the pill fades (the root's flag) …
+    await waitFor(() => expect(document.documentElement.hasAttribute("data-voice-handoff")).toBe(true));
+    // … but nothing is stored and the page has not moved.
+    expect(onOpenHref).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem("voice-upload:ua-9")).toBeNull();
+    await act(async () => answer({ status: "upload_requested", action, reply: { text: "Main invoice search kar raha hoon.", lang: "hinglish" }, retailerHints: [], transcript: "Ek document upload kar do." } as never));
+    await waitFor(() => expect(onOpenHref).toHaveBeenCalledWith("/?upload=1&voice=ua-9"));
+    expect(onOpenHref).toHaveBeenCalledTimes(1);
+    // Measured: from the transcript to the animation's start.
+    const run = (window as unknown as { __voiceTimings: { marks: Record<string, number> }[] }).__voiceTimings.at(-1)!;
+    expect(run.marks.intent_upload).toBeDefined();
+    expect(run.marks.handoff_start! - run.marks.transcript_available!).toBeLessThan(300);
+    expect(run.marks.handoff_start!).toBeLessThan(run.marks.command_response!); // before the server's answer
+    document.documentElement.removeAttribute("data-voice-handoff");
+  });
+
+  it("D-161: if the server answers anything but an upload request, the early hand-off is taken back", async () => {
+    const onOpenHref = vi.fn();
+    sessionStorage.clear();
+    setup({
+      onOpenHref,
+      transcribe: vi.fn(async () => ({ id: "t1", transcript: "Ek document upload kar do." }) as Transcription),
+      interpret: vi.fn(async () => ({ status: "upload_clarification", about: "date", options: [], reply: { text: "Kaunsi date ka invoice?", lang: "hinglish" }, transcript: "Ek document upload kar do." })) as never,
+    });
+    await speakCommand();
+    expect(await screen.findByText("Kaunsi date ka invoice?")).toBeTruthy();
+    expect(document.documentElement.hasAttribute("data-voice-handoff")).toBe(false);
+    expect(onOpenHref).not.toHaveBeenCalled();
+  });
+
+  it("D-161: a failed command takes the early hand-off back too", async () => {
+    const onOpenHref = vi.fn();
+    setup({
+      onOpenHref,
+      transcribe: vi.fn(async () => ({ id: "t1", transcript: "Aaj Sharma General Store ka invoice upload karo." }) as Transcription),
+      interpret: vi.fn(async () => Promise.reject(Object.assign(new Error("No connection"), { code: "NETWORK" }))) as never,
+    });
+    await speakCommand();
+    await waitFor(() => expect(document.documentElement.hasAttribute("data-voice-handoff")).toBe(false));
+    expect(onOpenHref).not.toHaveBeenCalled();
+  });
+
   it("an unclear upload is asked about in the conversation; no step opens", async () => {
     setup({
       transcribe: vi.fn(async () => ({ id: "t1", transcript: "computer se document upload karo" }) as Transcription),

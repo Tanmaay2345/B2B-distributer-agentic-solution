@@ -8,6 +8,7 @@ import { prepareDemoPass, withDemoPass } from "@/components/demo-pass";
 import { serviceSpeaker } from "@/components/narrator";
 import { UploadButton, UploadPanel, type DocumentStatus, type UploadDeps } from "@/components/upload";
 import { hideAgentCursor, navItem, playAgentCursor } from "@/components/agent-cursor-layer";
+import { finishVoiceTiming, markVoice } from "@/components/voice-timing";
 import { defaultVoiceUploadDeps, takeVoiceUpload, useVoiceUpload, type VoiceUploadDeps } from "@/components/voice-upload";
 
 /** Upload Doc [Figma 442:2 shell]. The tracked document id stays in ?doc= so a reload keeps showing its status. */
@@ -85,6 +86,10 @@ function useVoiceUploadHost(id: string | null, deps?: VoiceUploadDeps): { card: 
       return setMissing(true);
     }
     upload.begin(outcome);
+    // D-161: the voice command's timing ends here (the Upload Doc page has the request).
+    markVoice("upload_page_opened");
+    finishVoiceTiming("upload_page");
+    document.documentElement.removeAttribute("data-voice-handoff");
     // D-159, Figma frames 2 → 14: the pointer goes from Upload Doc to Choose File and stays there for the person's own
     // click (the browser opens the picker only on a real click), then fades.
     requestAnimationFrame(() => void playAgentCursor({ from: navItem("Upload Doc"), to: document.querySelector("[data-upload-choose]"), delayMs: 200, moveMs: 950, pressMs: 0, fadeOut: true }));
