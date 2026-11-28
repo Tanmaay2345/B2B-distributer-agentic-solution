@@ -43,7 +43,9 @@ describe("the Upload section continues a voice request (D-158)", () => {
     expect(step.textContent).toMatch(/folder share nahi kar sakta/);
     expect(sessionStorage.getItem(`voice-upload:${o.action.id}`)).toBeNull();
     expect(deps.upload).not.toHaveBeenCalled();
-    expect(step.querySelector("button.primary")?.textContent).toBe("Choose file");
+    // D-159: on the Figma card the card's own Choose File opens the picker; the step only asks.
+    expect(step.querySelector("button.primary")).toBeNull();
+    expect(screen.getByRole("button", { name: "Choose File" }).closest("[data-upload-card]")).toBeTruthy();
   });
 
   it("no request in this tab (another tab, reloaded after use): said plainly, nothing searched or uploaded; the ordinary upload stays", async () => {

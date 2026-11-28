@@ -3,6 +3,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { placedRetailers } from "@/domain/integration";
 import { timelineStage, type ProgressEvent } from "@/domain/progress-events";
+import { currentStage, documentStages, passedStages, STAGE_ORDER, type Stage } from "@/domain/document-stages";
+import { StageList } from "./document-stages";
 import type { Issue, ReadingStage, ReviewState } from "@/domain/types";
 import { agentRowStates, type IntegrationFlow } from "./integration-flow";
 import { COL_WIDTHS, ROW_COLUMNS, ReviewEditor } from "./review";
@@ -25,16 +27,8 @@ const ROWS = 13;
 /** Reading usually takes under a minute; past that the status says so. The server decides when it has failed. */
 const SLOW_MS = 60_000;
 
-/** The light fill's length in the design's frames, of the bar's 389px (D-109): act 1 then act 2. */
-const ACT1_FILL: Record<ReadingStage | "done", number> = { received: 29 / 389, reading: 206 / 389, read: 337 / 389, done: 1 };
+/** Act 2's fill in the design's frames, of the bar's 389px (D-109). Act 1's bar follows the stages (D-159). */
 const ACT2_FILL = [19 / 389, 206 / 389, 337 / 389, 1];
-/** What act 1's bar says above it, for each step the server records; the design's percentages, in words. */
-export const ACT1_STEP: Record<ReadingStage | "done", string> = {
-  received: "Upload received",
-  reading: "Reading the document",
-  read: "Information extracted",
-  done: "Document processed",
-};
 
 export function AgentCursor({ style }: { style?: React.CSSProperties }) {
   return (
@@ -55,18 +49,62 @@ export function AgentTitle({ retailers }: { retailers: string }) {
 }
 
 /**
- * The design's bar (D-109): 389 × 80, the darker gradient under a lighter fill that grows from the left, the act's name
- * on it, and above it the step in words. Only the step is announced; the bar itself is a picture of it.
+ * The design's bar (D-109; Figma 1116:1786 for D-159): 389 × 80, the darker gradient under a lighter fill that grows from
+ * the left, the act's name on it, and above it what the server is doing, in words. Only the words are announced; the
+ * bar is a picture of them. D-159: `active` is the running stage's share of the bar, where the design's moving fill
+ * (25 → 175 px and back, 2 s) runs — only while that stage really runs; it never moves the stage on.
  */
-export function ProgressBar({ act, step, fill, tone = "working" }: { act: "Processing Document" | "Review Document"; step: string; fill: number; tone?: "working" | "stopped" | "done" }) {
+export function ProgressBar({ act, step, fill, tone = "working", active = null }: { act: "Processing Document" | "Review Document"; step: string; fill: number; tone?: "working" | "stopped" | "done"; active?: { from: number; width: number } | null }) {
+  const pct = (n: number) => `${Math.round(Math.min(1, Math.max(0, n)) * 1000) / 10}%`;
   return (
     <div className={`agent-progress ${tone}`} data-act={act}>
       <p className="agent-progress-step">{step}</p>
       <div className="agent-progress-bar" aria-hidden="true">
-        <span className="agent-progress-fill" style={{ width: `${Math.round(Math.min(1, Math.max(0, fill)) * 1000) / 10}%` }} />
+        <span className="agent-progress-fill" style={{ width: pct(fill) }} />
+        {tone === "working" && active && (
+          <span className="agent-progress-active" data-active-stage style={{ left: pct(active.from), width: pct(active.width) }}>
+            <span className="agent-progress-active-fill" />
+          </span>
+        )}
         <span className="agent-progress-name">{act}</span>
       </div>
     </div>
+  );
+}
+
+/**
+ * D-159: the stages for the Retailer page. The server's progress events when it sends them; otherwise the stage the
+ * document's stored record names (`received`, `reading`, `read`), and `done` only for a document the server has saved.
+ */
+export function readingStages(given: ReadingStage | "done" | undefined, events: readonly ProgressEvent[] | undefined): Stage[] {
+  if (events?.length) return documentStages({ upload: { phase: "received" }, events });
+  const stages = documentStages({ upload: { phase: "received" } });
+  const set = (id: Stage["id"], state: Stage["state"], detail: string | null = null) => Object.assign(stages.find((s) => s.id === id)!, { state, detail, source: "record" });
+  if (given === "reading") set("reading", "active");
+  if (given === "read" || given === "done") set("reading", "done");
+  if (given === "read") {
+    set("identifying", "active", "Done inside the save step, in one transaction");
+    set("consolidating", "skipped", "Not a separate step for this reading");
+    set("validating", "active");
+    set("saving", "active");
+  }
+  if (given === "done") for (const id of STAGE_ORDER.slice(4)) set(id, id === "consolidating" ? "skipped" : "done", id === "consolidating" ? "Not recorded for this reading" : null);
+  return stages;
+}
+
+/** The bar for a set of stages: the current one named, the passed ones filled, the running one moving. */
+function StageBar({ stages, tone }: { stages: readonly Stage[]; tone: "working" | "stopped" | "done" }) {
+  const now = currentStage(stages);
+  const passed = passedStages(stages);
+  const running = stages.some((s) => s.state === "active");
+  return (
+    <ProgressBar
+      act="Processing Document"
+      step={now.state === "failed" ? `${now.label} — stopped` : now.state === "cancelled" ? `${now.label} — cancelled` : now.label}
+      fill={passed / stages.length}
+      tone={tone}
+      active={running && tone === "working" ? { from: passed / stages.length, width: 1 - passed / stages.length } : null}
+    />
   );
 }
 
@@ -114,6 +152,7 @@ function PlaceholderTable() {
 export function AgentReading({ fileName, startedAt, unreachable, stage: given = "received", events }: { fileName: string; startedAt: string; unreachable: boolean; stage?: ReadingStage | "done"; events?: readonly ProgressEvent[] }) {
   // D-124: the server's progress events, when it sends them, say where the reading is; the recorded stage otherwise.
   const stage = given === "done" ? "done" : events?.length ? timelineStage(events) : given;
+  const stages = readingStages(given === "done" ? "done" : given, events);
   const [opened] = useState(() => Date.now());
   const elapsed = Math.max(0, opened - Date.parse(startedAt) || 0);
   const [slow, setSlow] = useState(elapsed > SLOW_MS);
@@ -142,8 +181,9 @@ export function AgentReading({ fileName, startedAt, unreachable, stage: given = 
       <p className="agent-status" role="status">{status}</p>
       <div className="agent-stage processing">
         <PlaceholderTable />
-        <ProgressBar act="Processing Document" step={ACT1_STEP[stage]} fill={ACT1_FILL[stage]} tone={done ? "done" : "working"} />
+        <StageBar stages={stages} tone={done ? "done" : "working"} />
       </div>
+      <StageList stages={stages} />
     </section>
   );
 }
@@ -232,16 +272,17 @@ export function AgentStopped({ fileName, stage: given, events, reason, busy, onR
   onManual: () => void;
   onCancel: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }) {
-  const reached = events?.length ? timelineStage(events.filter((e) => e.kind !== "failed")) : given;
-  const last = (reached === "done" ? "read" : reached) ?? "received";
+  // D-159: where the server's events say it stopped. Without them (the record only), the running stage is the one stopped.
+  const stages = events?.some((e) => e.kind === "failed" || e.kind === "cancelled") ? readingStages(given, events) : stopAtRunning(readingStages(given, events), reason);
   return (
     <section aria-label="Processing stopped">
       <AgentTitle retailers="Not read" />
       <p className="agent-status stopped" role="alert">{`${fileName} could not be processed. ${reason}`}</p>
       <div className="agent-stage processing stopped">
         <PlaceholderTable />
-        <ProgressBar act="Processing Document" step="Processing stopped" fill={ACT1_FILL[last]} tone="stopped" />
+        <StageBar stages={stages} tone="stopped" />
       </div>
+      <StageList stages={stages} />
       <div className="agent actions agent-stopped-actions">
         <button className="btn primary" disabled={busy} onClick={onRetry}>Retry extraction</button>
         <button className="btn" disabled={busy} onClick={onManual}>Enter manually instead</button>
@@ -249,6 +290,12 @@ export function AgentStopped({ fileName, stage: given, events, reason, busy, onR
       </div>
     </section>
   );
+}
+
+/** The stage running (or next due) marked stopped, for a reading the server reports stopped without a `failed` event. */
+function stopAtRunning(stages: Stage[], reason: string): Stage[] {
+  const at = stages.find((s) => s.state === "active") ?? stages.find((s) => s.state === "waiting");
+  return stages.map((s) => (s === at ? { ...s, state: "failed", detail: reason } : s.state === "active" ? { ...s, state: "waiting", detail: null, source: null } : s));
 }
 
 /** The saved lines being applied to the retailer's table, then the moment they are done. Read-only: nothing is decided here. */

@@ -7,6 +7,7 @@ import { UPLOAD_HREF, integrateHref } from "@/components/opening";
 import { ACCEPT, checkFile } from "@/domain/upload";
 import { matchCandidates, pdfsWorthReading, type Candidate, type EvidenceLabel, type FileFacts, type PdfFacts } from "@/domain/file-match";
 import type { UploadDocumentType } from "@/domain/upload-intent";
+import type { UploadSide } from "@/domain/document-stages";
 import { evidenceLines, evidenceSummary, voiceUploadText, type VoiceUploadEvent, type VoiceUploadLang } from "@/domain/voice-upload-messages";
 import type { UploadActionEvent, WorkspaceOutcome } from "@/server/service";
 import { accountKey, browserFolderEnv, capability, renewAccess, revokeFolder, shareFolder, sharedFolders, type FolderEnv, type FolderState, type StartIn } from "./folder-access";
@@ -62,10 +63,15 @@ type Action = Outcome["action"];
 
 export interface VoiceUploadDeps {
   /** The ordinary upload route, with the action's token and (for a found file) why it was offered. */
-  upload: (file: File, token: string, evidence?: EvidenceLabel[], selected?: SelectedFile) => Promise<{ batchId: string; status: string; jobId?: string; readRefused?: { code?: string; message: string } }>;
+  upload: (file: File, token: string, evidence?: EvidenceLabel[], selected?: SelectedFile, onProgress?: (fraction: number) => void) => Promise<{ batchId: string; status: string; jobId?: string; readRefused?: { code?: string; message: string } }>;
   /** Tells the server what happened to the action (best effort; counts only for a search). */
   acknowledge: (token: string, event: UploadActionEvent, summary?: SearchSummary) => Promise<unknown>;
   navigate: (href: string) => void;
+  /**
+   * D-159: the way on after a successful upload (the Figma "received" hand-off to the Retailer page). The upload has
+   * already succeeded when it is called; without it, `navigate`.
+   */
+  arrive?: (href: string) => void;
   /** Says a line in the conversation's language (the page's speaker); optional. */
   say?: (text: string, lang: VoiceUploadLang) => void;
   now?: () => number;
@@ -125,13 +131,13 @@ export function takeVoiceUpload(id: string, now = Date.now()): Extract<Workspace
 }
 
 export const defaultVoiceUploadDeps = (navigate: (href: string) => void, say?: VoiceUploadDeps["say"]): VoiceUploadDeps => ({
-  upload: (file, token, evidence, selected) => {
+  upload: (file, token, evidence, selected, onProgress) => {
     const form = new FormData();
     form.append("file", file);
     form.append("voiceAction", token);
     if (evidence?.length) form.append("discovery", evidence.join(","));
     if (selected) form.append("selected", JSON.stringify(selected));
-    return withDemoPass(() => postForm("/api/batches", form));
+    return withDemoPass(() => postForm("/api/batches", form, onProgress));
   },
   acknowledge: (token, event, summary) => postJson("/api/voice/upload-actions", { token, event, ...(summary ? { summary } : {}) }),
   navigate,
@@ -148,12 +154,18 @@ export type VoiceUploadState =
   | { phase: "found_only"; action: Action; lang: VoiceUploadLang; prompt: string; candidates: Candidate[] }
   | { phase: "asking"; action: Action; lang: VoiceUploadLang; prompt: string }
   | { phase: "picking"; action: Action; lang: VoiceUploadLang }
-  | { phase: "uploading"; action: Action; lang: VoiceUploadLang }
+  /** D-159: `side` is this browser's real upload state (preparing the file, then the bytes sent). */
+  | { phase: "uploading"; action: Action; lang: VoiceUploadLang; side: UploadSide }
   | { phase: "ended"; outcome: "uploaded" | "duplicate" | "cancelled" | "timed_out" | "invalid_file" | "failed" | "read_not_started" | "found_only"; message: string };
 
-export function useVoiceUpload(deps: VoiceUploadDeps): {
+export function useVoiceUpload(deps: VoiceUploadDeps, opts: { embedded?: boolean } = {}): {
   state: VoiceUploadState;
   begin: (outcome: Outcome) => void;
+  /**
+   * D-159: the Upload card's own "Choose File" (the person's click): the ordinary picker, in this same click. Anything
+   * found is set aside first ("choose the file myself"). Nothing when no request is running or a file is being sent.
+   */
+  choose: () => void;
   element: ReactNode;
   /** D-153: the shared folders of the current action's account, and "Stop sharing". */
   shared: FolderState[];
@@ -373,6 +385,7 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
     const c = current.current;
     if (!c || sending.current) return; // one file per action: a second choice while one is being sent is ignored
     if (!file) return stop("cancelled");
+    setState({ phase: "uploading", action: c.action, lang: c.lang, side: { phase: "preparing" } });
     const check = checkFile(file);
     if (!check.ok) return end("invalid_file", tell({ kind: "invalid_file", message: check.message }, c.lang));
     // Chosen in time: the expiry no longer applies here (the server checks the token's own expiry on arrival).
@@ -380,17 +393,18 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
     timer.current = null;
     sending.current = true;
     ack(c.action.token, evidence ? "candidate_confirmed" : "file_selected");
-    setState({ phase: "uploading", action: c.action, lang: c.lang });
+    setState({ phase: "uploading", action: c.action, lang: c.lang, side: { phase: "uploading", fraction: null } });
+    const sent = (fraction: number) => setState((st) => (st.phase === "uploading" && st.action.id === c.action.id ? { ...st, side: { phase: "uploading", fraction } } : st));
     try {
       const selected: SelectedFile = { how: evidence ? "found" : "picked", folderKind: folder ?? null, size: file.size, type: file.type, lastModified: file.lastModified };
-      const data = await depsRef.current.upload(file, c.action.token, evidence, selected);
+      const data = await depsRef.current.upload(file, c.action.token, evidence, selected, sent);
       if (data.readRefused) {
         end("read_not_started", tell({ kind: "read_not_started", message: data.readRefused.message }, c.lang));
         depsRef.current.navigate(integrateHref(data.batchId));
         return;
       }
       end("uploaded", tell({ kind: "uploaded", documentType: c.action.documentType as UploadDocumentType, reading: data.status === "extracting" }, c.lang));
-      depsRef.current.navigate(integrateHref(data.batchId, data.jobId ?? null));
+      (depsRef.current.arrive ?? depsRef.current.navigate)(integrateHref(data.batchId, data.jobId ?? null));
     } catch (e) {
       const err = e as ApiError;
       const existing = err.code === "DUPLICATE_DOCUMENT" ? (err.details?.batchId as string | undefined) : undefined;
@@ -413,6 +427,7 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
     const cand = state.candidates.find((x) => x.file.id === picked);
     const handle = cand && c.files?.handles.get(cand.file.id);
     if (!cand || !handle) return;
+    setState({ phase: "uploading", action: c.action, lang: c.lang, side: { phase: "preparing" } });
     const file = await handle.getFile().catch(() => null);
     if (!file) return end("failed", tell({ kind: "upload_failed", message: "The file could not be read from its folder (moved or locked)." }, c.lang));
     // Shown while the upload starts; the spoken line is the upload's own result (one paid line instead of two).
@@ -557,6 +572,11 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
         {folderList}
       </Step>
     );
+  } else if (opts.embedded && state.phase === "asking") {
+    // D-159: on the Upload card the card's own Choose File opens the picker; only the question is shown here.
+    dialog = <Step title="Upload a document" question={state.prompt} cancelLabel="Cancel" footnote={null} onCancel={() => stop("cancelled")} />;
+  } else if (opts.embedded && (state.phase === "picking" || state.phase === "uploading")) {
+    dialog = null; // the card's button shows the file being prepared and sent
   } else if (state.phase === "asking" || state.phase === "picking" || state.phase === "uploading") {
     dialog = (
       <Step
@@ -588,5 +608,11 @@ export function useVoiceUpload(deps: VoiceUploadDeps): {
     return () => el.removeEventListener("cancel", onCancel);
   }, [stop]);
 
-  return { state, begin, element, shared, stopSharing };
+  const choose = () => {
+    if (!current.current || sending.current || state.phase === "uploading") return;
+    if (state.phase === "confirm" || state.phase === "access" || state.phase === "searching") rejectCandidates();
+    choosePicker();
+  };
+
+  return { state, begin, choose, element, shared, stopSharing };
 }

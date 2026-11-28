@@ -3,6 +3,7 @@ import { Lexend } from "next/font/google";
 import { Sidebar } from "@/components/sidebar";
 import { Suspense } from "react";
 import { SessionBadge } from "@/components/session-badge";
+import { AgentCursorLayer } from "@/components/agent-cursor-layer";
 import "./globals.css";
 
 /** [Figma] Lexend Regular/Medium/SemiBold; self-hosted by next/font at build time. */
@@ -21,6 +22,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <Sidebar />
           <main className="main">{children}</main>
         </div>
+        <AgentCursorLayer />
         <Suspense fallback={null}>
           <SessionBadge />
         </Suspense>

@@ -43,6 +43,7 @@ import { browserMicrophone, micRefusal, useMicrophonePermission, type MicRefusal
 import { voiceLabel, voiceScene, type VoiceScene } from "./voice-scene";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
 import { defaultVoiceUploadDeps, handOffVoiceUpload, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
+import { playVoiceHandOff } from "./agent-cursor-layer";
 
 /**
  * The voice assistant over the retailer tables (D-075, D-078, D-090). There is no text box and no chat log: the employee
@@ -443,7 +444,8 @@ export function ConversationPanel({
       const href = handOffVoiceUpload(o);
       if (href) {
         setReply({ text: o.reply.text, language });
-        return onOpenHref(href);
+        // D-159: the Figma hand-off (pill out, pointer to Upload Doc) plays first; the request is already stored.
+        return void playVoiceHandOff().then(() => onOpenHref(href));
       }
       tell({ text: o.reply.text, language });
       return upload.begin(o); // this tab cannot keep it: the search runs here instead

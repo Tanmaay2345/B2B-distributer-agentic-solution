@@ -53,14 +53,14 @@ describe("while the server reads", () => {
     expect(screen.getByRole("status").textContent).toBe("Still reading slip.jpg. This one is taking longer than usual.");
   });
 
-  // D-109: the design's 10% / 40% / 80% are the server's steps, in words, and the fill is only as long as the step.
+  // D-159: no percentages; the bar names the document's current stage, and the fill covers only the stages passed.
   const bar = (c: HTMLElement) => ({ step: c.querySelector(".agent-progress-step")?.textContent, act: c.querySelector(".agent-progress-name")?.textContent, fill: Number.parseFloat((c.querySelector<HTMLElement>(".agent-progress-fill")!).style.width) });
   it.each([
-    [undefined, "Upload received", 7.5],
-    ["received", "Upload received", 7.5],
-    ["reading", "Reading the document", 53],
-    ["read", "Information extracted", 86.6],
-  ] as const)("the server's step %s: the bar says %s, filled as in the design's frame", (stage, step, fill) => {
+    [undefined, "Document received", 33.3],
+    ["received", "Document received", 33.3],
+    ["reading", "Reading document", 33.3],
+    ["read", "Identifying retailer and products", 44.4],
+  ] as const)("the server's step %s: the bar says %s, filled by the stages passed", (stage, step, fill) => {
     const { container } = render(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage={stage} />);
     expect(bar(container)).toEqual({ step, act: "Processing Document", fill });
     expect(container.querySelector(".agent-progress")?.className).toContain("working");
@@ -69,7 +69,8 @@ describe("while the server reads", () => {
 
   it("the bar is complete only when told the lines are saved", () => {
     const { container } = render(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage="done" />);
-    expect(bar(container)).toEqual({ step: "Document processed", act: "Processing Document", fill: 100 });
+    expect(bar(container)).toEqual({ step: "Processing complete", act: "Processing Document", fill: 100 });
+    expect(container.querySelector("[data-active-stage]")).toBeNull();
     expect(screen.getByRole("status").textContent).toBe("slip.jpg is processed and saved. Checking what I found.");
     expect(container.querySelector("section")?.getAttribute("aria-busy")).toBe("false");
   });
@@ -133,8 +134,9 @@ describe("a stopped reading (D-109)", () => {
 
   it("stops the bar where the server's last step left it, says why, and is never a completion", () => {
     const { container } = render(<AgentStopped {...props} stage="reading" />);
-    expect(container.querySelector(".agent-progress-step")?.textContent).toBe("Processing stopped");
-    expect(Number.parseFloat(container.querySelector<HTMLElement>(".agent-progress-fill")!.style.width)).toBe(53);
+    expect(container.querySelector(".agent-progress-step")?.textContent).toBe("Reading document — stopped");
+    expect(Number.parseFloat(container.querySelector<HTMLElement>(".agent-progress-fill")!.style.width)).toBe(33.3);
+    expect(container.querySelector('[data-stage="reading"]')?.getAttribute("data-state")).toBe("failed");
     expect(container.querySelector(".agent-progress")?.className).toContain("stopped");
     expect(screen.getByRole("alert").textContent).toBe("slip.jpg could not be processed. The document could not be read.");
     expect(container.textContent).not.toMatch(/Its Done|processed and saved|Saved to/);
@@ -176,9 +178,13 @@ describe("the timeline follows the server's progress events (D-124)", () => {
 
   it("the bar's step comes from the events, not from a timer", () => {
     const { container, rerender } = render(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage="received" events={[e("received"), e("reading_started", { reader: "primary", retry: false })]} />);
-    expect(container.querySelector(".agent-progress-step")!.textContent).toBe("Reading the document");
+    expect(container.querySelector(".agent-progress-step")!.textContent).toBe("Reading document");
+    expect(container.querySelector('[data-stage="reading"]')?.getAttribute("data-state")).toBe("active");
     rerender(<AgentReading fileName="slip.jpg" startedAt={started()} unreachable={false} stage="received" events={[e("received"), e("reading_started", { reader: "primary", retry: false }), e("document_read", { reader: "primary", sections: 2, lines: 3 }), e("saving", { combined: true })]} />);
-    expect(container.querySelector(".agent-progress-step")!.textContent).toBe("Information extracted");
+    expect(container.querySelector(".agent-progress-step")!.textContent).toBe("Identifying retailer and products");
+    expect(container.querySelector('[data-stage="reading"]')?.getAttribute("data-state")).toBe("done");
+    expect(container.querySelector('[data-stage="saving"]')?.getAttribute("data-state")).toBe("active");
+    expect(container.querySelector('[data-stage="complete"]')?.getAttribute("data-state")).toBe("waiting");
     // Gemini's path keeps its one combined sentence for placing, checking and saving.
     expect(screen.getByRole("status").textContent).toBe("Information extracted from slip.jpg. Placing it under each retailer and saving it.");
   });
@@ -194,6 +200,10 @@ describe("the timeline follows the server's progress events (D-124)", () => {
 
   it("a stopped reading's bar stops where the events say it got to", () => {
     const { container } = render(<AgentStopped fileName="slip.jpg" stage={undefined} events={[e("received"), e("reading_started", { reader: "primary", retry: false }), e("failed", { reason: "not_readable", canRetry: true })]} reason="Could not read." busy={false} onRetry={() => {}} onManual={() => {}} onCancel={() => {}} />);
-    expect((container.querySelector(".agent-progress-fill") as HTMLElement).style.width).toBe(`${Math.round((206 / 389) * 1000) / 10}%`);
+    expect((container.querySelector(".agent-progress-fill") as HTMLElement).style.width).toBe("33.3%");
+    expect(container.querySelector(".agent-progress-step")!.textContent).toBe("Reading document — stopped");
+    expect(container.querySelector('[data-stage="reading"]')?.getAttribute("data-state")).toBe("failed");
+    expect(container.querySelector('[data-stage="identifying"]')?.getAttribute("data-state")).toBe("waiting");
+    expect(container.querySelector("[data-active-stage]")).toBeNull();
   });
 });

@@ -97,7 +97,7 @@ describe("voice upload on the page (D-152)", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "Choose file" }));
     const f = file("invoice.png", "image/png");
     await act(async () => choose(f));
-    expect(deps.upload).toHaveBeenCalledWith(f, "tok-1", undefined, { how: "picked", folderKind: null, size: f.size, type: "image/png", lastModified: f.lastModified });
+    expect(deps.upload).toHaveBeenCalledWith(f, "tok-1", undefined, { how: "picked", folderKind: null, size: f.size, type: "image/png", lastModified: f.lastModified }, expect.any(Function));
     expect(deps.acknowledge).toHaveBeenCalledWith("tok-1", "file_selected");
     expect(deps.navigate).toHaveBeenCalledWith("/retailers/documents/b-9?integrate=1&job=job-9");
     expect(screen.getByTestId("message").textContent).toMatch(/upload ho gaya/);

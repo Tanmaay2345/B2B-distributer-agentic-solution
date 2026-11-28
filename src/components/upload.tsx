@@ -10,6 +10,7 @@ import { ConfirmDialog } from "./confirm-dialog";
 import { StatusStepper } from "./status";
 import { recoveryHint } from "./workflow";
 import { conversationHref, documentHref } from "./opening";
+import { STAGE_LABEL, type UploadSide } from "@/domain/document-stages";
 
 /** What the upload screen needs from the backend (the page passes the real API calls). */
 export interface UploadDeps {
@@ -68,6 +69,7 @@ export function UploadPanel({
   onReadDone,
   onReadingStarted,
   onExisting,
+  voice = null,
 }: {
   deps: UploadDeps;
   /** Reading finished while this card watched it (→ in review): the page moves on to the retailer tables (D-083). */
@@ -84,6 +86,11 @@ export function UploadPanel({
    * again and no job is created. Without it, the card tracks the document here as before.
    */
   onExisting?: (batchId: string, reason: "duplicate" | "lost_answer") => void;
+  /**
+   * D-159: a voice request running on this card (the Upload page's host): its button (Choose File, or the file being
+   * prepared and sent) replaces the card's own, and its steps (the search, the confirmation) show inside the card.
+   */
+  voice?: { button: React.ReactNode; panel: React.ReactNode } | null;
 }) {
   const [state, setState] = useState<State>(initialBatchId ? { step: "tracking", batchId: initialBatchId, doc: null, pollError: null } : { step: "empty" });
   const [over, setOver] = useState(false);
@@ -198,38 +205,48 @@ export function UploadPanel({
   const busy = state.step === "uploading";
   return (
     <section aria-labelledby="upload-h">
-      <h1 id="upload-h" className="page-title">
+      {/* Figma 1116:1364 "Container Page": the 32 px document icon and the title as drawn. */}
+      <h1 id="upload-h" className="page-title upload-title">
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/figma/document.png" alt="" width={24} height={24} />
-        Upload document
+        <img src="/figma/document-title.png" alt="" width={32} height={32} />
+        Upload Invoice Document
       </h1>
 
       {state.step !== "tracking" && (
         <div
-          className={`dropzone${over ? " over" : ""}`}
+          className={`upload-drop${over ? " over" : ""}`}
+          data-upload-card
           onDragOver={(e) => {
             e.preventDefault();
-            if (!busy) setOver(true);
+            if (!busy && !voice) setOver(true);
           }}
           onDragLeave={() => setOver(false)}
           onDrop={(e) => {
             e.preventDefault();
             setOver(false);
-            if (!busy) choose(e.dataTransfer.files?.[0]);
+            if (!busy && !voice) choose(e.dataTransfer.files?.[0]);
           }}
           aria-describedby="upload-rules"
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/figma/document.png" alt="" width={24} height={24} />
-          <p className="lead">Drag a salesperson&apos;s order slip here, or</p>
+          <img className="upload-cloud" src="/figma/upload-to-the-cloud.png" alt="" width={90} height={90} />
           <input ref={input} id="file" type="file" accept={ACCEPT} className="visually-hidden" tabIndex={-1} onChange={(e) => choose(e.target.files?.[0])} disabled={busy} />
-          <button type="button" className="btn primary" onClick={() => input.current?.click()} disabled={busy}>
-            Choose file
-          </button>
-          <p id="upload-rules" className="small muted" style={{ margin: 0 }}>
-            JPEG, PNG or WEBP photo, or PDF scan, up to 4 MB · one file per salesperson-day · uploading sends it to the reading service, which organises it for you · nothing is approved or sent to Diamond
-          </p>
+          {voice ? (
+            voice.button
+          ) : state.step === "uploading" ? (
+            <UploadButton side={{ phase: "uploading", fraction: state.progress }} />
+          ) : state.step === "upload_failed" ? (
+            <UploadButton side={{ phase: "failed", at: "uploading", message: state.error.message }} />
+          ) : (
+            <UploadButton onChoose={() => input.current?.click()} disabled={busy} />
+          )}
+          {voice?.panel && <div className="upload-drop-panel">{voice.panel}</div>}
         </div>
+      )}
+      {state.step !== "tracking" && (
+        <p id="upload-rules" className="small muted upload-rules">
+          Drag a file onto the card, or choose it. JPEG, PNG or WEBP photo, or PDF scan, up to 4 MB · uploading sends it to the reading service, which organises it for you · nothing is approved or sent to Diamond
+        </p>
       )}
 
       {state.step === "empty" && state.problem && (
@@ -455,6 +472,39 @@ function Tracking({
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * D-159, Figma 1116:1364 → 1117:2457 → 1116:1450…1116:1742: the card's button. "Choose File" (the person's click opens
+ * the browser's picker), then — in its place — the file's real upload stage: preparing, the bytes sent (the strip fills
+ * bottom-up with the fraction the browser reports), received only once the server has answered. A failed upload says
+ * so on the stage it stopped at. Nothing here moves on a timer.
+ */
+export function UploadButton({ side = null, onChoose, disabled = false }: { side?: UploadSide | null; onChoose?: () => void; disabled?: boolean }) {
+  if (!side) {
+    return (
+      <button type="button" className="upload-choose" data-upload-choose onClick={onChoose} disabled={disabled}>
+        Choose File
+      </button>
+    );
+  }
+  const filled = side.phase === "received" ? 1 : side.phase === "uploading" ? Math.min(1, Math.max(0, side.fraction ?? 0)) : 0;
+  const text =
+    side.phase === "preparing"
+      ? STAGE_LABEL.preparing
+      : side.phase === "uploading"
+        ? `${STAGE_LABEL.uploading}${side.fraction === null ? "" : ` ${Math.round(Math.min(1, Math.max(0, side.fraction)) * 100)}%`}`
+        : side.phase === "received"
+          ? STAGE_LABEL.received
+          : `${STAGE_LABEL[side.at]} — stopped`;
+  return (
+    <div className={`upload-progress ${side.phase}`} data-upload-choose data-upload-stage={side.phase} role="status" aria-live="polite">
+      <span className="upload-progress-strip" aria-hidden="true">
+        <span className="upload-progress-strip-fill" style={{ height: `${Math.round(filled * 1000) / 10}%` }} />
+      </span>
+      <span className="upload-progress-text">{text}</span>
     </div>
   );
 }

@@ -103,7 +103,7 @@ describe("finding the document in shared folders (D-153)", () => {
     expect(dialog.textContent).not.toContain("aadhaar"); // sensitive files are never offered
     expect(deps.upload).not.toHaveBeenCalled();
     await userEvent.setup().click(screen.getByRole("button", { name: "Upload this file" }));
-    expect(deps.upload).toHaveBeenCalledWith(invoiceToday.f, "tok-1", expect.arrayContaining(["type_words", "filename_date", "retailer_name"]), expect.objectContaining({ how: "found" }));
+    expect(deps.upload).toHaveBeenCalledWith(invoiceToday.f, "tok-1", expect.arrayContaining(["type_words", "filename_date", "retailer_name"]), expect.objectContaining({ how: "found" }), expect.any(Function));
     expect(deps.navigate).toHaveBeenCalledWith("/retailers/documents/b-9?integrate=1&job=job-9");
     expect(await store.list(accountKey("org-a", "anita"))).toHaveLength(1); // remembered for this account
   });
@@ -135,7 +135,7 @@ describe("finding the document in shared folders (D-153)", () => {
     expect(screen.getByTestId("voice-upload-step").textContent).toMatch(/Aapne “Invoice_Verma_27-11-2026\.pdf” chuni.*Kya main ise upload kar doon\?/);
     expect(deps.upload).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Upload this file" }));
-    expect(deps.upload).toHaveBeenCalledWith(invoiceToday.f, "tok-1", expect.any(Array), expect.any(Object));
+    expect(deps.upload).toHaveBeenCalledWith(invoiceToday.f, "tok-1", expect.any(Array), expect.any(Object), expect.any(Function));
     expect(deps.upload).toHaveBeenCalledTimes(1);
   });
 
@@ -310,7 +310,7 @@ describe("finding the document in shared folders (D-153)", () => {
     act(() => api.begin(outcome()));
     await waitFor(() => expect(phase()).toBe("confirm"));
     await userEvent.setup().click(screen.getByRole("button", { name: "Upload this file" }));
-    expect(deps.upload).toHaveBeenCalledWith(invoiceToday.f, "tok-1", expect.any(Array), { how: "found", folderKind: "downloads", size: 500, type: "application/pdf", lastModified: invoiceToday.f.lastModified });
+    expect(deps.upload).toHaveBeenCalledWith(invoiceToday.f, "tok-1", expect.any(Array), { how: "found", folderKind: "downloads", size: 500, type: "application/pdf", lastModified: invoiceToday.f.lastModified }, expect.any(Function));
   });
 
   it("the file moved or its access expired between finding and confirming: explained, nothing uploaded", async () => {

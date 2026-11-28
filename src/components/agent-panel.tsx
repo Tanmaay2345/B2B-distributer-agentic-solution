@@ -14,6 +14,7 @@ import { micLog, startFailureMessage, startMicRecording, type Recorder, type Sta
 import { documentHref } from "./opening";
 import { NarrationControl, serviceSpeaker, useNarration, type Speaker } from "./narrator";
 import { defaultVoiceUploadDeps, handOffVoiceUpload, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
+import { playVoiceHandOff } from "./agent-cursor-layer";
 
 /**
  * Minimal panel for the deterministic agent (D-034, Phase 1): start a task by typing or
@@ -167,7 +168,7 @@ export function AgentPanel({
       setNotice(outcome.reply.text);
       // D-158: the request moves to the Upload section (the sidebar follows), which says and runs the search there.
       const href = handOffVoiceUpload(outcome);
-      if (href) return onOpen(href);
+      if (href) return void playVoiceHandOff().then(() => onOpen(href)); // D-159: the Figma hand-off first
       return upload.begin(outcome); // this tab cannot keep it: the search runs here instead
     }
     if (outcome.status === "upload_clarification") {

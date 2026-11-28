@@ -52,6 +52,22 @@ h1, h2, h3 { font-weight: 500; color: var(--text); }
 .nav-item { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-radius: var(--radius); color: var(--text); text-decoration: none; font-size: 16px; line-height: 20px; min-height: 40px; }
 /* [Figma 442:9] the 2px stroke is OUTSIDE the 40px item (visible box 44px); the drop shadow follows the stroked shape. */
 .nav-item[aria-current="page"] { box-shadow: 0 0 0 2px var(--border-strong), var(--shadow-nav); }
+/* D-159, Figma 1116:1713 "Ellipse 1024": the active item's green 5 × 41 bar at its left edge, breathing (scaleY 1 → 1.135
+   → 1 over 2 s, ease-in-out between the design's eight keys). It follows the route, never a timer. */
+.nav-item { position: relative; }
+.nav-item[aria-current="page"]::before { content: ""; position: absolute; left: 0; top: 0; width: 5px; height: 41px; background: url("/figma/nav-active-indicator.svg") no-repeat center / 100% 100%; transform-origin: 50% 50%; animation: nav-active-breathe 2s ease-in-out infinite; pointer-events: none; }
+@keyframes nav-active-breathe {
+  0% { transform: scaleY(1); }
+  12.5% { transform: scaleY(1.00643); }
+  25% { transform: scaleY(1.048587); }
+  37.5% { transform: scaleY(1.101775); }
+  50% { transform: scaleY(1.134838); }
+  62.5% { transform: scaleY(1.128408); }
+  75% { transform: scaleY(1.086251); }
+  87.5% { transform: scaleY(1.033063); }
+  100% { transform: scaleY(1); }
+}
+@media (prefers-reduced-motion: reduce) { .nav-item[aria-current="page"]::before { animation: none; } }
 a.nav-item:hover { background: #efefef; }
 .nav-item[aria-disabled="true"] { cursor: not-allowed; opacity: 0.55; } /* not in Figma: features without a backend yet */
 .nav-item img, .brand img, .page-title img { width: 24px; height: 24px; flex: none; }
@@ -527,6 +543,32 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .agent-progress.working .agent-progress-fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent); transform: translateX(-100%); animation: agent-sheen 1600ms ease-in-out infinite; }
 @keyframes agent-sheen { to { transform: translateX(100%); } }
 .agent-progress.stopped .agent-progress-bar { filter: grayscale(1); opacity: 0.75; }
+/* D-159, Figma 1116:1786: the moving fill (node 1117:2453: 25 → 175 px → 25 px over 2 s) starts where the stages passed
+   end and runs only while a stage is really running (the class is only rendered then). It never moves the stage on. */
+.agent-progress-active { position: absolute; top: 0; bottom: 0; overflow: hidden; pointer-events: none; }
+.agent-progress-active-fill { position: absolute; top: 0; bottom: 0; left: 0; width: 25px; background: #c4f998; opacity: 0.85; animation: agent-active-fill 2s infinite; }
+@keyframes agent-active-fill {
+  0% { width: 25px; animation-timing-function: ease-in-out; }
+  40% { width: 175px; animation-timing-function: cubic-bezier(0.5, 0, 0.5, 1); }
+  57.5% { width: 175px; animation-timing-function: ease-in-out; }
+  92.5% { width: 25px; animation-timing-function: cubic-bezier(0.5, 0, 0.5, 1); }
+  100% { width: 25px; }
+}
+/* D-159: the stages under the bar; the design's type and greens (not drawn in Figma). */
+.doc-stages { list-style: none; margin: 16px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 6px 24px; counter-reset: none; }
+.doc-stages li { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; line-height: 1.35; color: var(--text); }
+.doc-stages li[data-state="waiting"] { opacity: 0.55; }
+.doc-stages li[data-state="skipped"] { opacity: 0.7; }
+.doc-stage-mark { flex: none; width: 16px; text-align: center; color: #71af3d; }
+.doc-stages li[data-state="active"] .doc-stage-mark { animation: doc-stage-pulse 2s ease-in-out infinite; }
+.doc-stages li[data-state="failed"] .doc-stage-mark, .doc-stages li[data-state="cancelled"] .doc-stage-mark, .doc-stages li[data-state="failed"] .doc-stage-label { color: var(--danger); }
+@keyframes doc-stage-pulse { 50% { opacity: 0.35; } }
+.doc-stage-text { display: flex; flex-direction: column; }
+.doc-stages li[data-state="active"] .doc-stage-label { font-weight: 600; }
+.doc-stage-detail { font-size: 13px; color: var(--text-cell); }
+@media (prefers-reduced-motion: reduce) {
+  .agent-progress-active-fill, .doc-stages li[data-state="active"] .doc-stage-mark { animation: none; }
+}
 .agent-progress.stopped .agent-progress-step { color: var(--danger); }
 .agent-status.stopped { color: var(--danger); }
 .agent-stopped-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
@@ -711,3 +753,42 @@ table.grid td.num, table.grid th.num { text-align: right; }
 .voice-done tr[data-agent="done"]:nth-child(11) .cell { animation-delay: 400ms; }
 .voice-done tr[data-agent="done"]:nth-child(12) .cell { animation-delay: 440ms; }
 .voice-done tr[data-agent="done"]:nth-child(13) .cell { animation-delay: 480ms; }
+
+/* D-159: the agent's pointer (Figma "Polygon 6"), above everything; only ever moved by playAgentCursor. */
+.agent-pointer { position: fixed; left: 0; top: 0; z-index: 70; width: 72.85px; height: 77.1px; opacity: 0; pointer-events: none; will-change: transform, opacity; }
+
+/* D-159, Figma 1116:1364 "Upload  Invoice Document": the title row (32 px icon, Lexend SemiBold 24 #757575), the card
+   (1085 wide at 1440, #fafafa, 1px #d9d9d9, radius 24, 276 tall, content centred with 8 px gaps), the 90 px cloud. */
+.upload-title { font-size: 24px; font-weight: 600; color: #757575; gap: 8px; padding: 8px 16px; margin: 0 0 8px; }
+.upload-title img { width: 32px; height: 32px; }
+.upload-drop { box-sizing: border-box; min-height: 276px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 16px 24px; background: #fafafa; border: 1px solid #d9d9d9; border-radius: 24px; }
+.upload-drop.over { border-color: #71af3d; background: var(--ok-bg); }
+.upload-cloud { width: 90px; height: 90px; flex: none; }
+/* Choose File, 1117:2488: 261 × 56, white, 3 px #71af3d, radius 16, Lexend SemiBold 24 #71af3d. */
+.upload-choose { box-sizing: border-box; width: 261px; max-width: 100%; height: 56px; padding: 10px; background: #fff; border: 3px solid #71af3d; border-radius: 16px; color: #71af3d; font: inherit; font-size: 24px; font-weight: 600; line-height: normal; cursor: pointer; transition: transform 120ms ease-in-out; }
+.upload-choose:hover:not(:disabled) { background: #f4faef; }
+.upload-choose:active:not(:disabled) { transform: scale(0.96); }
+.upload-choose:disabled { opacity: 0.55; cursor: not-allowed; }
+.upload-choose:focus-visible { outline: 3px solid #b2d9ae; outline-offset: 2px; }
+/* The button while the file is sent, 1116:1728: 261 × 66 (wider when the words need it), 4 px #71af3d, radius 16,
+   padding 10, gap 10; the 19 × 55 strip is #71af3d with #afd7a8 filling it from the bottom. */
+.upload-progress { box-sizing: border-box; min-width: 261px; max-width: 100%; height: 66px; display: flex; align-items: center; gap: 10px; padding: 10px; background: #fff; border: 4px solid #71af3d; border-radius: 16px; color: #71af3d; font-size: 24px; font-weight: 600; line-height: normal; }
+.upload-progress-strip { position: relative; flex: none; width: 19px; height: 100%; max-height: 55px; background: #71af3d; overflow: hidden; }
+.upload-progress-strip-fill { position: absolute; left: 0; right: 0; bottom: 0; background: #afd7a8; transition: height 300ms ease-out; }
+.upload-progress-text { flex: 1 1 auto; text-align: center; white-space: nowrap; padding: 0 6px; }
+.upload-progress.preparing .upload-progress-strip { animation: upload-strip-wait 1.2s ease-in-out infinite; }
+.upload-progress.failed { border-color: var(--danger); color: var(--danger); }
+.upload-progress.failed .upload-progress-strip { background: var(--danger); opacity: 0.6; }
+@keyframes upload-strip-wait { 50% { opacity: 0.45; } }
+.upload-drop-panel { width: 100%; max-width: 760px; margin-top: 8px; }
+.upload-drop-panel .voice-upload-step { background: #fff; border-radius: 16px; }
+.upload-rules { margin: 8px 16px 0; }
+@media (max-width: 600px) {
+  .upload-progress, .upload-progress-text { font-size: 18px; }
+  .upload-progress { min-width: 0; width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .upload-progress.preparing .upload-progress-strip, .upload-progress-strip-fill, .upload-choose { animation: none; transition: none; }
+}
+/* D-159: during the voice hand-off (Figma frame 1) the Listening pill stays faded out until the page has moved on. */
+html[data-voice-handoff] .vf-dock { opacity: 0; pointer-events: none; }

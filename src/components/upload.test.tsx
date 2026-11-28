@@ -64,8 +64,8 @@ describe("client-side file check (mirrors the backend limits)", () => {
 describe("upload screen", () => {
   it("starts empty with a drop area and a file button", () => {
     setup(fakeDeps());
-    expect(screen.getByRole("heading", { name: "Upload document" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Choose file" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Upload Invoice Document" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Choose File" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
   });
 
@@ -114,7 +114,7 @@ describe("upload screen", () => {
   it("accepts a dropped file", async () => {
     const deps = fakeDeps();
     setup(deps);
-    const zone = screen.getByText(/Drag a salesperson/).closest(".dropzone")!;
+    const zone = document.querySelector("[data-upload-card]")!;
     fireEvent.drop(zone, { dataTransfer: { files: [file("slip.png", "image/png")] } });
     expect(await screen.findByRole("button", { name: "Upload" })).toBeTruthy();
     expect(screen.getByText("slip.png")).toBeTruthy();
@@ -371,7 +371,7 @@ describe("upload screen", () => {
     await screen.findByText(/Ready for review/);
     rerender(<UploadPanel deps={deps} pollMs={15} initialBatchId={null} />);
     expect(screen.queryByText(/Ready for review/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Choose file" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Choose File" })).toBeTruthy();
   });
 });
 

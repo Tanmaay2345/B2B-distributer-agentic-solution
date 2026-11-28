@@ -714,7 +714,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
         </>
       ) : flow.phase === "processed" ? (
         <>
-          <AgentReading fileName={batch.document.originalName} startedAt={batch.updatedAt} unreachable={false} stage="done" />
+          <AgentReading fileName={batch.document.originalName} startedAt={batch.updatedAt} unreachable={false} stage="done" events={view?.progress} />
           {/* A reading done within seconds still shows what each agent did (2026-11-15). */}
           <AgentActivity events={view?.progress ?? NO_EVENTS} jobId={jobId} />
         </>
