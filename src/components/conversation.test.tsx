@@ -1126,7 +1126,8 @@ describe("language of the conversation (D-082)", () => {
 });
 
 describe("the tables follow the real state (D-090)", () => {
-  const stages = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(([x]) => (x as VoiceScene).stage + (x.task ? `:${x.task}` : ""));
+  // D-160: ":table" marks a working stage that animates the table (only once the command is known to be a table command).
+  const stages = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(([x]) => (x as VoiceScene).stage + (x.task ? `:${x.task}` : "") + ((x.stage === "hearing" || x.stage === "understanding") && x.table ? ":table" : ""));
 
   it("a clear command: nothing task-specific until the server answers, and done only then", async () => {
     let answer!: (o: Outcome) => void;
@@ -1134,7 +1135,8 @@ describe("the tables follow the real state (D-090)", () => {
     setup({ onScene, initialLang: "english", interpret: vi.fn(() => new Promise<Outcome>((r) => (answer = r))) });
     await speakCommand();
     await waitFor(() => expect(title()).toBe("Working out what you asked…"));
-    await waitFor(() => expect(stages(onScene)).toEqual(["idle", "listening", "hearing", "understanding"])); // the tables follow one tick later
+    // D-160: the table rests while the words are transcribed; once they are known to be a change, its animation starts.
+    await waitFor(() => expect(stages(onScene)).toEqual(["idle", "listening", "hearing", "hearing:table"])); // the tables follow one tick later
     await act(async () => answer({ status: "applied", proposal: { ...colgate30(), status: "applied" } as Proposal, view: {} as never, transcript: "x" }));
     await waitFor(() => expect(stages(onScene).at(-1)).toBe("done:update"));
     expect(stages(onScene)).not.toContain("applying:update");
@@ -2488,6 +2490,42 @@ describe("D-156: a voice upload said in the Voice Assistant runs inside it", () 
     expect(p.onNavigate).not.toHaveBeenCalled();
     expect(voiceUpload.navigate).not.toHaveBeenCalled();
     expect(voiceUpload.upload).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "Ek document upload kar do.",
+    "Aaj Sharma General Store ka invoice upload karo.",
+    "Retailer ka document upload kar do.",
+    "Invoice upload karna hai.",
+    "Document upload kar do.",
+  ])("D-160: '%s' never animates the retailer table, from Listening to the hand-off", async (said) => {
+    const onScene = vi.fn();
+    const onOpenHref = vi.fn();
+    sessionStorage.clear();
+    setup({
+      onScene,
+      onOpenHref,
+      transcribe: vi.fn(async () => ({ id: "t1", transcript: said }) as Transcription),
+      interpret: vi.fn(async () => ({ status: "upload_requested", action, reply: { text: "Main invoice search kar raha hoon.", lang: "hinglish" }, retailerHints: [], transcript: said })) as never,
+      voiceUpload: { upload: vi.fn(), acknowledge: vi.fn(async () => ({})), navigate: vi.fn(), say: vi.fn() },
+    });
+    await speakCommand();
+    await waitFor(() => expect(onOpenHref).toHaveBeenCalledWith("/?upload=1&voice=ua-9"));
+    const scenes = onScene.mock.calls.map(([x]) => x as VoiceScene);
+    expect(scenes.some((x) => x.table)).toBe(false);
+    expect(scenes.some((x) => x.task !== null || x.cells.length > 0 || x.rowId !== null)).toBe(false);
+    expect(onOpenHref).toHaveBeenCalledTimes(1); // one command, one workflow
+  });
+
+  it("D-160: a product change still animates the table and never opens the upload hand-off", async () => {
+    const onScene = vi.fn();
+    const onOpenHref = vi.fn();
+    sessionStorage.clear();
+    setup({ onScene, onOpenHref, transcribe: vi.fn(async () => ({ id: "t1", transcript: "Maggi ki quantity 6 box kar do." }) as Transcription), interpret: vi.fn(() => new Promise<never>(() => undefined)) as never });
+    await speakCommand();
+    await waitFor(() => expect(onScene.mock.calls.some(([x]) => (x as VoiceScene).table && (x as VoiceScene).stage === "hearing")).toBe(true));
+    expect(onOpenHref).not.toHaveBeenCalled();
+    expect(sessionStorage.length).toBe(0);
   });
 
   it("an unclear upload is asked about in the conversation; no step opens", async () => {

@@ -41,6 +41,7 @@ import { ENDPOINT_DEFAULTS, Endpointer, type EndpointConfig, type EndpointStatus
 import { MAX_RECORDING_MS, startFailureMessage, startMicRecording, type Recorder, type StartRecording } from "./voice-assistant";
 import { browserMicrophone, micRefusal, useMicrophonePermission, type MicRefusal, type MicrophoneAccess } from "./microphone-permission";
 import { voiceLabel, voiceScene, type VoiceScene } from "./voice-scene";
+import { classifyCommandIntent, type CommandIntent } from "@/domain/command-intent";
 import { RELOAD_CODES, recoveryHint } from "./workflow";
 import { defaultVoiceUploadDeps, handOffVoiceUpload, useVoiceUpload, type VoiceUploadDeps } from "./voice-upload";
 import { playVoiceHandOff } from "./agent-cursor-layer";
@@ -244,6 +245,8 @@ export function ConversationPanel({
   }, [mic.state]);
   const [reply, setReply] = useState<Reply | null>(null);
   const [heard, setHeard] = useState<string | null>(null);
+  /** D-160: the workflow the current command belongs to, once its words are known (null while they are not). */
+  const [intent, setIntent] = useState<CommandIntent | null>(null);
   const [waiting, setWaitingState] = useState<Waiting | null>(null);
   /** The change being worked on, kept after it is saved so the done screen can name it. */
   const [current, setCurrent] = useState<Proposal | null>(null);
@@ -596,6 +599,7 @@ export function ConversationPanel({
     stopSpeaking(); // the employee may speak over a reply
     if (doneTimer.current) clearTimeout(doneTimer.current);
     setTurnDone(false);
+    setIntent(null); // D-160: a new command is not known until its words are
     if (!answer) {
       setAsked(null);
       setHeard(null);
@@ -874,6 +878,7 @@ export function ConversationPanel({
     }
     const said = all.map((x) => x.text).join(" ");
     setHeard(said);
+    setIntent(classifyCommandIntent(said, { strict: true }));
     // Said to end the conversation: it never reaches the interpreter, so it cannot change anything.
     if (isEndPhrase(said) && sessionRef.current) {
       if (quantityOpenRef.current) cancelQuantity();
@@ -940,6 +945,7 @@ export function ConversationPanel({
   /** A command without a recording: a number chosen on screen, or "undo" (D-079). */
   async function sendCommand(text: string, extra?: { carry?: Carry; chosenValue?: string }, refused?: (e: ApiError) => boolean) {
     if (!command) return;
+    setIntent(classifyCommandIntent(text, { strict: true }));
     stopSpeaking();
     setTurnDone(false);
     setAsked(null);
@@ -1103,7 +1109,7 @@ export function ConversationPanel({
   // On Retailers the agent goes back to work behind a dialog while an answer is checked (D-098), and waits while it is open.
   const answerInWork = chosenAnswer !== null || phase === "transcribing" || phase === "thinking";
   const scenePhase: VoiceState = !dialogOpen ? phase : inline && answerInWork ? "thinking" : "asking";
-  const scene = voiceScene({ phase: scenePhase, proposal: current, review: currentReview.current ?? review, found, direct, failed: reply?.tone === "error" });
+  const scene = voiceScene({ phase: scenePhase, proposal: current, review: currentReview.current ?? review, found, direct, failed: reply?.tone === "error", intent });
   const sceneKey = JSON.stringify(scene);
   useEffect(() => {
     onScene?.(scene);

@@ -23,7 +23,7 @@ describe("the tables as the agent's stage", () => {
   });
 
   it("understanding: the agent is at work and claims nothing", () => {
-    const c = show({ stage: "understanding" });
+    const c = show({ stage: "understanding", table: true });
     expect(states(c)).toEqual(["pending", "pending"]);
     expect(c.querySelector(".agent-cursor")).toBeTruthy();
     expect(c.querySelector(".agent-stage")!.getAttribute("aria-busy")).toBe("true");
@@ -90,7 +90,19 @@ describe("embedded in another page (D-097)", () => {
     Element.prototype.scrollIntoView = scrolled;
     const { rerender } = render(stage({ stage: "listening" }));
     expect(scrolled).not.toHaveBeenCalled();
-    rerender(stage({ stage: "hearing" }));
+    rerender(stage({ stage: "hearing" })); // D-160: not yet known to be a table command
+    expect(scrolled).not.toHaveBeenCalled();
+    rerender(stage({ stage: "hearing", table: true }));
     expect(scrolled).toHaveBeenCalledTimes(1);
+  });
+
+  it("D-160: while a command is unknown or is an upload, the table rests: no line at work, no cursor, no intro", () => {
+    for (const s of [{ stage: "hearing" as const }, { stage: "understanding" as const }]) {
+      const c = show(s);
+      expect(states(c).every((x) => x === null)).toBe(true);
+      expect(c.querySelector(".agent-cursor")).toBeNull();
+      expect(c.querySelector(".agent-stage.intro")).toBeNull();
+      expect(c.querySelector(".agent-stage")!.getAttribute("data-voice-stage")).toBe("idle");
+    }
   });
 });

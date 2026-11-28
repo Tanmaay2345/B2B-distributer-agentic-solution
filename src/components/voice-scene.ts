@@ -3,6 +3,7 @@ import type { ReviewState } from "@/domain/types";
 import type { FocusTarget, VoiceState } from "./conversation-text";
 import { proposalFocus, shown } from "./conversation-text";
 import type { MicPermission } from "./microphone-permission";
+import { animatesTable, type CommandIntent } from "@/domain/command-intent";
 import { fieldAnchor, type AgentCellMark, type AgentRowState } from "./review";
 
 /**
@@ -39,9 +40,14 @@ export interface VoiceScene {
   rowIds: string[];
   /** The tables were blurred while the command was understood (D-079), so they sharpen when it is saved. */
   blurred: boolean;
+  /**
+   * D-160: whether the retailer table shows the agent at work. Never while the words are still being transcribed (the
+   * command is not known yet), and never for a document upload or search: those have their own hand-off (D-159).
+   */
+  table: boolean;
 }
 
-export const IDLE_SCENE: VoiceScene = { stage: "idle", task: null, rowId: null, cells: [], toGroupId: null, rowIds: [], blurred: false };
+export const IDLE_SCENE: VoiceScene = { stage: "idle", task: null, rowId: null, cells: [], toGroupId: null, rowIds: [], blurred: false, table: false };
 
 const WORKING: Record<VoiceTask, string> = { update: "Updating...", move: "Moving...", remove: "Removing...", add: "Adding...", undo: "Undoing...", filter: "Checking..." };
 
@@ -140,18 +146,20 @@ export function changedCells(proposal: Proposal): VoiceCell[] {
   });
 }
 
-export function voiceScene(input: { phase: VoiceState; proposal: Proposal | null; review: ReviewState | null; found: FocusTarget[] | null; direct?: boolean; failed?: boolean }): VoiceScene {
-  const { phase, proposal, review, found, direct = false, failed = false } = input;
+export function voiceScene(input: { phase: VoiceState; proposal: Proposal | null; review: ReviewState | null; found: FocusTarget[] | null; direct?: boolean; failed?: boolean; intent?: CommandIntent | null }): VoiceScene {
+  const { phase, proposal, review, found, direct = false, failed = false, intent = null } = input;
   // A save that failed leaves the card open to try again. The table goes back to the original value, without the animation.
   if (phase === "confirming" && failed) return IDLE_SCENE;
   if (phase === "listening") return { ...IDLE_SCENE, stage: "listening" };
+  // D-160: while the words are transcribed nobody knows the command yet, so the table stays still. Once they are known,
+  // a table command starts the table's own opening animation (the former "hearing" frames); an upload never does.
   if (phase === "transcribing") return { ...IDLE_SCENE, stage: "hearing" };
-  if (phase === "thinking") return { ...IDLE_SCENE, stage: "understanding" };
-  if (phase === "info" && found) return { ...IDLE_SCENE, stage: "filter", task: "filter", rowIds: found.flatMap((f) => (f.rowId ? [f.rowId] : [])) };
+  if (phase === "thinking") return animatesTable(intent) ? { ...IDLE_SCENE, stage: "hearing", table: true } : { ...IDLE_SCENE, stage: "understanding" };
+  if (phase === "info" && found) return { ...IDLE_SCENE, stage: "filter", task: "filter", rowIds: found.flatMap((f) => (f.rowId ? [f.rowId] : [])), table: true };
   if (proposal && (phase === "confirming" || phase === "applying" || phase === "done")) {
     const focus = proposalFocus(proposal, review);
     const stage = phase === "confirming" ? "confirm" : phase;
-    return { ...IDLE_SCENE, stage, task: taskOf(proposal), rowId: focus.rowId ?? null, cells: changedCells(proposal), toGroupId: destination(proposal), blurred: stage === "done" && direct };
+    return { ...IDLE_SCENE, stage, task: taskOf(proposal), rowId: focus.rowId ?? null, cells: changedCells(proposal), toGroupId: destination(proposal), blurred: stage === "done" && direct, table: true };
   }
   return IDLE_SCENE;
 }
@@ -162,7 +170,7 @@ export function agentRowsFor(scene: VoiceScene, review: ReviewState): ReadonlyMa
   switch (scene.stage) {
     case "hearing":
     case "understanding":
-      return all("pending");
+      return scene.table ? all("pending") : new Map();
     case "confirm":
     case "applying":
       return scene.task === "remove" && scene.rowId ? new Map([[scene.rowId, "removing"]]) : new Map();

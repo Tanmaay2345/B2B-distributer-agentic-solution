@@ -49,8 +49,15 @@ describe("the task shown is the task the server named", () => {
 });
 
 describe("what each line shows", () => {
-  it("every line is at work while hearing and understanding", () => {
-    expect([...agentRowsFor(scene("thinking"), review).values()]).toEqual(["pending", "pending", "pending"]);
+  it("D-160: every line is at work once the words are known to be a table command; never before, never for an upload", () => {
+    const at = (phase: "transcribing" | "thinking", intent: Parameters<typeof voiceScene>[0]["intent"]) => voiceScene({ phase, proposal: null, review, found: null, intent });
+    expect([...agentRowsFor(at("thinking", "PRODUCT_UPDATE"), review).values()]).toEqual(["pending", "pending", "pending"]);
+    expect(agentRowsFor(at("transcribing", null), review).size).toBe(0); // the command is not known yet
+    expect(agentRowsFor(at("thinking", null), review).size).toBe(0);
+    for (const intent of ["DOCUMENT_UPLOAD", "DOCUMENT_SEARCH"] as const) {
+      expect(at("thinking", intent).table).toBe(false);
+      expect(agentRowsFor(at("thinking", intent), review).size).toBe(0);
+    }
   });
 
   it("while waiting, a change marks its cell and no line; a removal marks only its line", () => {

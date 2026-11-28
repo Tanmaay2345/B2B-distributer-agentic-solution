@@ -20,7 +20,8 @@ export function VoiceStage({ scene, review, embedded = false, ...editor }: { sce
   const root = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState<{ x: number; y: number; toX: number; toY: number } | null>(null);
   const { stage, task, rowId, cells, toGroupId } = scene;
-  const working = stage === "hearing" || stage === "understanding";
+  // D-160: the agent works on the table only for a table command; while a command is unknown or is an upload, it rests.
+  const working = (stage === "hearing" || stage === "understanding") && scene.table;
   const finished = stage === "done";
   const targetId = cells[0]?.id ?? null;
 
@@ -59,14 +60,15 @@ export function VoiceStage({ scene, review, embedded = false, ...editor }: { sce
 
   // Embedded, the button is below the tables: once a command is sent the agent's work is what there is to see (D-097).
   useEffect(() => {
-    if (embedded && stage === "hearing") root.current?.scrollIntoView?.({ block: "start", behavior: "smooth" });
-  }, [embedded, stage]);
+    if (embedded && stage === "hearing" && scene.table) root.current?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+  }, [embedded, stage, scene.table]);
 
   const onTarget = stage === "confirm" || stage === "applying";
-  const classes = ["agent-stage", "voice", embedded ? "embedded" : "", `voice-${stage}`, task ? `task-${task}` : "", working ? "" : "applying", stage === "hearing" ? "intro" : ""];
+  const shown = (stage === "hearing" || stage === "understanding") && !scene.table ? "idle" : stage;
+  const classes = ["agent-stage", "voice", embedded ? "embedded" : "", `voice-${shown}`, task ? `task-${task}` : "", working ? "" : "applying", shown === "hearing" ? "intro" : ""];
   const cursor = at && { "--agent-x": `${at.x}px`, "--agent-y": `${at.y}px`, "--agent-to-x": `${at.toX}px`, "--agent-to-y": `${at.toY}px` } as React.CSSProperties;
   return (
-    <div ref={root} className={classes.filter(Boolean).join(" ")} data-single={!embedded && review.groups.length === 1 ? "" : undefined} data-voice-stage={stage} data-voice-task={task ?? undefined} aria-busy={working || stage === "applying"}>
+    <div ref={root} className={classes.filter(Boolean).join(" ")} data-single={!embedded && review.groups.length === 1 ? "" : undefined} data-voice-stage={shown} data-voice-task={task ?? undefined} aria-busy={working || stage === "applying"}>
       <AgentCells.Provider value={agentCellsFor(scene)}>
         <ReviewEditor review={review} agentRows={agentRowsFor(scene, review)} {...editor} />
       </AgentCells.Provider>
