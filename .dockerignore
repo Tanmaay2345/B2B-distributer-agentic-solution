@@ -1,0 +1,16 @@
+# Never sent to the Docker build: secrets, local data, build output, dependencies (installed in the image).
+.env
+.env.*
+!.env.example
+.data
+.next
+node_modules
+.git
+.vercel
+.claude
+*.log
+tsconfig.tsbuildinfo
+coverage
+# Large local-only test material not needed to run the app.
+eval/synthetic/images/s02-three-stores.jpg
+eval/synthetic/images/s07-three-stores-full.png

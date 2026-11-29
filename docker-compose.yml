@@ -1,0 +1,45 @@
+# Run the whole app with one command:   docker compose up --build   →   http://localhost:3000
+#
+# One service: the Next.js server serves the pages AND the API routes (the backend lives in src/app/api and
+# src/server), so the browser talks to the backend on the same address. Data is kept in a local Docker volume.
+#
+# It starts with NO external accounts or keys: a local demo user (no sign-in), local storage, and the clearly
+# labelled demo reader (the uploaded file is not sent anywhere; sample values are shown for review). Voice is off.
+# To use real services, put the keys in your shell or a `.env` file next to this one (never commit it), e.g.:
+#   EXTRACTION_PROVIDER=gemini GEMINI_API_KEY=...            (paid: the document is sent to Google)
+#   SPEECH_PROVIDER=gnani GNANI_API_KEY=... TTS_PROVIDER=gnani  (paid: audio is sent to Gnani)
+
+services:
+  app:
+    build: .
+    image: distributor-ai:local
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      # A local single-user demo: no sign-in and no database server. Not for a public deployment.
+      AUTH_MODE: dev
+      PERSISTENCE: local
+      DATA_DIR: /app/.data
+      # Readings run as agent jobs (reader → retailer and product checks side by side → consolidation → save).
+      DOCUMENT_JOBS: "on"
+      JOB_SECTION_CHECKS: all
+      EXTRACTION_PROVIDER: ${EXTRACTION_PROVIDER:-fixture}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      COMMAND_INTERPRETER: rules
+      SPEECH_PROVIDER: ${SPEECH_PROVIDER:-disabled}
+      GNANI_API_KEY: ${GNANI_API_KEY:-}
+      TTS_PROVIDER: ${TTS_PROVIDER:-disabled}
+    volumes:
+      - app-data:/app/.data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  app-data:
