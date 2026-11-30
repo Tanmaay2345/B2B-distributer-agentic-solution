@@ -23,6 +23,9 @@ const WHY: Record<FailureReason, string> = {
   other: "stopped",
 };
 const CHECKED: Record<CheckOutcome, string> = { known: "on record", look_alike: "looks like one on record — you'll be asked", new: "new retailer", unclear: "name unclear — you'll be asked", skipped: "not checked" };
+/** The primary reader's name as the user should see it (D-163): which reader really ran, never assumed. */
+const READERS: Record<string, string> = { gemini: "Gemini", "pdf-text": "PDF text reader (fixed rules, no AI)", fixture: "Demo sample (not read from the file)", synthetic: "Synthetic test reader" };
+const readerName = (provider: string | undefined) => (provider ? (READERS[provider] ?? provider) : "Gemini");
 const list = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 
 export function agentActivity(events: readonly ProgressEvent[]): AgentRow[] {
@@ -42,7 +45,7 @@ export function agentActivity(events: readonly ProgressEvent[]): AgentRow[] {
 
   // The reader: Gemini, or Cloud Vision when Gemini failed in a way that allows the fallback (D-137).
   if (read) {
-    const via = read.reader === "fallback" ? "Cloud Vision (fallback)" : "Gemini";
+    const via = read.reader === "fallback" ? "Cloud Vision (fallback)" : readerName(read.provider);
     const counts = read.sections === null || read.lines === null ? "read the document" : `read ${read.sections} retailer section${read.sections === 1 ? "" : "s"}, ${read.lines} line${read.lines === 1 ? "" : "s"}`;
     rows.push({ agent: "reader", label: "Document reader", state: "done", detail: `${via}: ${counts}${fallback ? ` — Gemini ${WHY[fallback.reason]}` : ""}` });
   } else if (fallback) {
@@ -51,7 +54,7 @@ export function agentActivity(events: readonly ProgressEvent[]): AgentRow[] {
     const w = of("reading_waiting").at(-1)!;
     rows.push({ agent: "reader", label: "Document reader", state: failed ? "failed" : "working", detail: failed ? `Stopped: ${WHY[failed.reason]}${failed.canRetry ? " — you can retry" : ""}` : `Gemini ${WHY[w.reason]} — trying again shortly` });
   } else if (started.length) {
-    rows.push({ agent: "reader", label: "Document reader", state: failed ? "failed" : "working", detail: failed ? `Stopped: ${WHY[failed.reason]}${failed.canRetry ? " — you can retry" : ""}` : "Gemini is reading the document" });
+    rows.push({ agent: "reader", label: "Document reader", state: failed ? "failed" : "working", detail: failed ? `Stopped: ${WHY[failed.reason]}${failed.canRetry ? " — you can retry" : ""}` : `${readerName(started.at(-1)?.provider)} is reading the document` });
   } else if (has("reading_queued")) {
     rows.push({ agent: "reader", label: "Document reader", state: failed ? "failed" : "waiting", detail: failed ? `Stopped: ${WHY[failed.reason]}` : "Waiting for a free reader" });
   }

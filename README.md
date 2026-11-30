@@ -28,16 +28,20 @@ Your uploads are kept in a Docker volume; `docker compose down -v` deletes them 
 ### What runs, and what does not need an account
 
 One container runs the whole app (the Next.js pages and its API on the same server). It starts with no accounts or
-keys: a local demo user (no sign-in), local storage, and a clearly labelled **demo reader** — an uploaded document is not
-sent anywhere, and sample values are shown so the agent workflow, review and approval can be tried end to end. Voice is
-off.
+keys: a local demo user (no sign-in) and local storage.
+
+**Reading invoices without any key:** a **digital PDF** invoice (one whose text can be selected) is read from its own
+text by fixed rules — the retailer from "Bill to:", and each line's item, quantity, unit and rate from the invoice
+table. No AI is used and nothing leaves your computer; every value still goes to review before anything is approved.
+**Photos and scanned PDFs** have no text to read: the app says so and offers manual entry, or use an AI reader below.
+Voice is off.
 
 Optional, with your own keys (paid services; put them in your shell or in a `.env` file next to `docker-compose.yml`,
 and never commit it):
 
 | To use | Set |
 |---|---|
-| Real document reading (Google Gemini) | `EXTRACTION_PROVIDER=gemini` and `GEMINI_API_KEY=…` |
+| AI reading of photos, scans and handwriting (Google Gemini) | `EXTRACTION_PROVIDER=gemini` and `GEMINI_API_KEY=…` |
 | Voice commands (Gnani speech) | `SPEECH_PROVIDER=gnani`, `GNANI_API_KEY=…` and `TTS_PROVIDER=gnani` |
 
 This setup is a local demo for one person. It is not meant to be deployed on a public server.

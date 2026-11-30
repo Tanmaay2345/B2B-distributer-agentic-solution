@@ -14,6 +14,7 @@ import { orgList, readerTestFaultOrgs, readerTestFaults } from "./extractors/tes
 import { SyntheticExtractor } from "./extractors/synthetic";
 import { CloudVisionOcr } from "./ocr/cloud-vision";
 import { ocrDocumentReader } from "./ocr/ocr-reader";
+import { PDF_TEXT_PROVIDER, PdfTextExtractor } from "./extractors/pdf-text";
 import { GeminiCommandInterpreter, misconfiguredInterpreter } from "./voice/gemini-interpreter";
 import { GnaniSpeechToText, type GnaniFormat, type GnaniModel } from "./voice/gnani";
 import { GnaniTextToSpeech, type GnaniTtsModel } from "./voice/gnani-tts";
@@ -34,6 +35,8 @@ export const DOCUMENTS_BUCKET = "documents";
 export function createExtractor(provider = process.env.EXTRACTION_PROVIDER || "disabled"): Extractor {
   if (provider === "disabled") return new DisabledExtractor();
   if (provider === "fixture") return new FixtureExtractor();
+  // D-163: digital PDFs read from their own text by fixed rules — no AI, no network, no key (the Docker demo default).
+  if (provider === PDF_TEXT_PROVIDER) return new PdfTextExtractor();
   // TEST ONLY: another folder of synthetic documents and answer keys (local browser tests); default eval/synthetic.
   if (provider === "synthetic") return new SyntheticExtractor(process.env.SYNTHETIC_DIR?.trim() || undefined);
   if (provider === "claude") return new ClaudeExtractor();
@@ -45,7 +48,7 @@ export function createExtractor(provider = process.env.EXTRACTION_PROVIDER || "d
       return new MisconfiguredExtractor("gemini", (e as Error).message); // e.g. a display name in GEMINI_MODEL: readings fail clearly, the app still runs
     }
   }
-  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "disabled", "fixture", "synthetic", "gemini" or "claude")`);
+  throw new Error(`Unknown EXTRACTION_PROVIDER "${provider}" (expected "disabled", "fixture", "pdf-text", "synthetic", "gemini" or "claude")`);
 }
 
 /** Speech-to-text provider. Default "disabled"; Gnani requires explicit opt-in (paid, external). */

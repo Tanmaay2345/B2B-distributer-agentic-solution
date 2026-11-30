@@ -24,10 +24,10 @@ export const PROGRESS_EVENTS_VERSION = 1;
 export type ProgressEvent =
   | Base<"received">
   | (Base<"reading_queued"> & { since: string })
-  | (Base<"reading_started"> & { reader: Reader; retry: boolean })
+  | (Base<"reading_started"> & { reader: Reader; retry: boolean; provider?: string })
   | (Base<"reading_waiting"> & { retryAt: string; reason: FailureReason })
   | (Base<"fallback_started"> & { reason: FailureReason })
-  | (Base<"document_read"> & { reader: Reader; sections: number | null; lines: number | null; found?: ReadFound })
+  | (Base<"document_read"> & { reader: Reader; sections: number | null; lines: number | null; found?: ReadFound; provider?: string })
   | (Base<"checks_started"> & { sections: number })
   | (Base<"retailer_checked"> & { section: number; name: string | null; outcome: CheckOutcome })
   | (Base<"products_checked"> & { section: number | "unassigned"; lines: number; matched: number; lookAlike: number; outcome: "done" | "skipped" })
@@ -102,8 +102,12 @@ export function progressEvents(input: ProgressInput): ProgressEvent[] {
   const reading = extraction?.claimId ?? `since:${extraction?.progress?.since ?? batch.createdAt}`;
   const id = (...parts: (string | number)[]) => [batch.id, reading, ...parts].join(":");
   const events: ProgressEvent[] = [];
+  // D-163: the primary reader is named by the provider this reading was claimed with (Gemini, or the offline PDF reader),
+  // never assumed to be Gemini.
+  const primary = extraction?.fallbackFrom ? extraction.fallbackFrom.provider : extraction?.provider;
   const add = (e: ProgressEvent) => {
-    if (!events.some((x) => x.id === e.id)) events.push(e);
+    if (events.some((x) => x.id === e.id)) return;
+    events.push((e.kind === "reading_started" || e.kind === "document_read") && e.reader === "primary" && primary ? { ...e, provider: primary } : e);
   };
   const job = input.job && input.job.job.batchClaimId === extraction?.claimId ? input.job : null;
 

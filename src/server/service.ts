@@ -3244,7 +3244,8 @@ export class BatchService {
     const provider = this.deps.extractor.provider;
     // Only known offline extractors count as free; anything else is treated as external and paid. A paid backup reader
     // makes reading paid too (D-119): it may be called for the same document.
-    const paid = (p: string) => !["disabled", "fixture", "synthetic"].includes(p);
+    // D-163: "pdf-text" reads a PDF's own text on this server (no network, no cost) — free like the test readers.
+    const paid = (p: string) => !["disabled", "fixture", "synthetic", "pdf-text"].includes(p);
     const backup = this.deps.fallbackExtractor?.provider ?? this.deps.fallbackDocumentReader?.provider;
     return { provider, enabled: provider !== "disabled", external: paid(provider) || (backup !== undefined && paid(backup)) };
   }

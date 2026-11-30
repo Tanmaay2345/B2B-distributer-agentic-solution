@@ -76,7 +76,12 @@ const PHONE = /(?:\+?91[\s-]*)?(?:\d[\s-]*){10,}/u;
  * A form's label in front of the store's name ("Retailer: Sharma General Store", "Shop name - …", "Dukaan: …"):
  * dropped from the name (the text as read stays in `raw`). Found in the Production fallback test, 2026-11-15.
  */
-const NAME_LABEL = /^(?:retailer|shop|store|party|customer|outlet|dukaan|dukan|shop\s*name|store\s*name|retailer\s*name|party\s*name|customer\s*name)\s*(?:name)?\s*[:\-–]\s*/iu;
+const NAME_LABEL = /^(?:retailer|shop|store|party|customer|outlet|dukaan|dukan|shop\s*name|store\s*name|retailer\s*name|party\s*name|customer\s*name|bill(?:ed)?\s*to|sold\s*to|ship(?:ped)?\s*to|buyer)\s*(?:name)?\s*[:\-–]\s*/iu;
+/** D-163: a printed invoice's own summary lines are never products ("Total 1,250", "GST 18%", "Round off"). */
+const SUMMARY = /^(?:sub\s*-?\s*total|grand\s*total|total|net\s*(?:amount|total)|amount\s*(?:due|payable)?|balance|tax|gst|cgst|sgst|igst|vat|round(?:ing)?\s*off|discount\s*total)\b/iu;
+/** "Date:", "Dated", "Invoice Date", "Bill Dt." just before a written date (D-163). */
+const DATE_LABEL = /(?:^|\s)(?:date[d]?|dt\.?)\s*[:\-]?$/iu;
+const DATE_VALUE = /^\d{1,2}[/.-]\d{1,2}[/.-](?:\d{2}|\d{4})[,.;]?$/u;
 const TITLE = /^(?:order(?:s|\s+list|\s+form)?|list|invoice|bill|estimate|challan|date|dated|page\s*\d*)\b/iu;
 
 export function structureOcr(pages: readonly OcrPage[], opts: StructureOptions = { minConfidence: DEFAULT_OCR_MIN_CONFIDENCE }): StructureOutcome {
@@ -103,8 +108,30 @@ export function structureOcr(pages: readonly OcrPage[], opts: StructureOptions =
   };
   const missing: Field = { status: "missing", value: null, raw: null };
 
+  // D-163: a printed invoice's table (a header "Item … Qty … Unit … Rate") is read by its columns, so a rate printed
+  // after the quantity is never taken for the quantity. The table ends at the first line that is not a row.
+  let table: TableColumns | null = null;
+  let documentDate: Field | null = null;
   for (const line of lines) {
-    const product = parseProductLine(line.words);
+    // D-163: the document's own date, only where a label says so ("Invoice Date: 30/11/2026"), as written.
+    if (!documentDate) {
+      const at = line.words.findIndex((w, i) => i > 0 && DATE_VALUE.test(w.text) && DATE_LABEL.test(join(line.words.slice(Math.max(0, i - 3), i))));
+      if (at > 0) documentDate = field([line.words[at]], line.page, "/document_date", line.words[at].text.replace(/[^\d/.-]+$/, ""));
+    }
+    const header = tableHeader(line.words);
+    if (header) {
+      table = header;
+      continue;
+    }
+    const lineText = join(line.words);
+    if (SUMMARY.test(stripMarker(lineText))) {
+      table = null;
+      notes.push(`Text not placed: ${lineText}`.slice(0, 300));
+      continue;
+    }
+    let product = table ? tableRow(line.words, table) : null;
+    if (table && !product) table = null;
+    product ??= table ? null : parseProductLine(line.words);
     const current = groups.at(-1);
     if (product) {
       productLines++;
@@ -128,11 +155,13 @@ export function structureOcr(pages: readonly OcrPage[], opts: StructureOptions =
       current.retailer_phone = field(line.words, line.page, `/retailer_groups/${groups.length - 1}/retailer_phone`);
       continue;
     }
-    if (!/\p{L}/u.test(text) || TITLE.test(stripMarker(text))) {
+    // "Bill to: Sharma General Store" names the store, though "Bill" alone is a document title (D-163).
+    if (!/\p{L}/u.test(text) || (TITLE.test(stripMarker(text)) && !NAME_LABEL.test(stripMarker(text)))) {
       notes.push(`Text not placed: ${text}`.slice(0, 300));
       continue;
     }
-    if (current && current.rows.length === 0) {
+    const named = NAME_LABEL.test(stripMarker(text));
+    if (current && current.rows.length === 0 && !named) {
       const g = groups.length - 1;
       if (DELIVERY.test(text) && current.delivery_date_or_instructions.status === "missing") {
         current.delivery_date_or_instructions = field(line.words, line.page, `/retailer_groups/${g}/delivery_date_or_instructions`);
@@ -166,7 +195,7 @@ export function structureOcr(pages: readonly OcrPage[], opts: StructureOptions =
   });
   return {
     ok: true,
-    output: { is_sales_document: true, document_type: "order", retailer_groups: kept, unassigned_rows: unassigned, document_notes: ["Read by the fallback reader (OCR and fixed rules): check every value.", ...notes].slice(0, 50) },
+    output: { is_sales_document: true, document_type: "order", ...(documentDate ? { document_date: documentDate } : {}), retailer_groups: kept, unassigned_rows: unassigned, document_notes: ["Read by the fallback reader (OCR and fixed rules): check every value.", ...notes].slice(0, 50) },
     evidence: fixed,
     stats: { lines: lines.length, productLines, sections: kept.length, unclearFields },
   };
@@ -258,6 +287,76 @@ export function parseProductLine(words: OcrWord[]): ProductParts | null {
       return v === null ? null : String(v);
     })() : null,
     scheme,
+  };
+}
+
+/** D-163: where a printed invoice's columns start (left edges of the header words), left to right. */
+interface TableColumns {
+  name: number;
+  qty: number;
+  unit: number | null;
+  rate: number | null;
+  /** Every column's start, sorted, to tell which column a word sits in. */
+  starts: { key: "name" | "qty" | "unit" | "rate" | "other"; x: number }[];
+}
+const HEADER_WORDS: Record<string, "name" | "qty" | "unit" | "rate" | "other"> = {
+  item: "name", items: "name", product: "name", products: "name", description: "name", particulars: "name", goods: "name",
+  qty: "qty", quantity: "qty", qnty: "qty", "qty.": "qty", nos: "qty",
+  unit: "unit", units: "unit", uom: "unit", pack: "unit",
+  rate: "rate", price: "rate", "unit price": "rate",
+  amount: "other", amt: "other", total: "other", value: "other", mrp: "other", hsn: "other", gst: "other", "s.no": "other", sno: "other", no: "other", sr: "other",
+};
+
+/** A table's header line: an item column and a quantity column, every word a column label. Null otherwise. */
+export function tableHeader(words: OcrWord[]): TableColumns | null {
+  if (words.length < 2 || words.length > 12) return null;
+  const starts: TableColumns["starts"] = [];
+  for (const w of words) {
+    const key = HEADER_WORDS[w.text.toLowerCase().replace(/[:.]$/u, "")] ?? HEADER_WORDS[w.text.toLowerCase()];
+    if (!key) {
+      // A second word of a label ("Item Name", "Unit Price") belongs to the column before it.
+      if (starts.length && /^(?:name|names|price|no\.?|details)$/iu.test(w.text)) continue;
+      return null;
+    }
+    if (!starts.some((s) => s.key === key && key !== "other")) starts.push({ key, x: w.box[0] });
+  }
+  const at = (k: "name" | "qty" | "unit" | "rate") => starts.find((s) => s.key === k)?.x ?? null;
+  const name = at("name");
+  const qty = at("qty");
+  if (name === null || qty === null || qty <= name) return null;
+  return { name, qty, unit: at("unit"), rate: at("rate"), starts: [...starts].sort((a, b) => a.x - b.x) };
+}
+
+/** A row of the table, read by column. Null when the line has no item text or no number in the quantity column. */
+export function tableRow(words: OcrWord[], cols: TableColumns): ProductParts | null {
+  // A word belongs to the last column that starts at or before its middle (a hair of slack for right-aligned numbers).
+  const slack = 0.02;
+  const cell = (key: TableColumns["starts"][number]["key"]) =>
+    words.filter((w) => {
+      const m = (w.box[0] + w.box[2]) / 2;
+      const col = [...cols.starts].reverse().find((s) => s.x - slack <= m) ?? cols.starts[0];
+      return col.key === key;
+    });
+  const name = cell("name");
+  const qtyWords = cell("qty");
+  const qtyText = join(qtyWords);
+  if (!name.length || !/\p{L}/u.test(join(name)) || !isNumber(qtyText)) return null;
+  const unitWords = cols.unit === null ? [] : cell("unit");
+  const unitText = join(unitWords);
+  const unitValue = unitText ? (normaliseUnit(unitText) ?? unitText) : null;
+  const rateWords = cols.rate === null ? [] : cell("rate");
+  const rateNumber = rateWords.length ? new RegExp(NUMBER, "u").exec(join(rateWords)) : null;
+  const qty = parsePlainNumber(qtyText);
+  return {
+    name,
+    quantity: qtyWords,
+    quantityValue: qty === null ? null : String(qty),
+    quantityUnclear: qty === null || qty <= 0,
+    unit: unitWords,
+    unitValue,
+    rate: rateWords,
+    rateValue: rateNumber ? String(parsePlainNumber(rateNumber[0]) ?? "") || null : null,
+    scheme: [],
   };
 }
 

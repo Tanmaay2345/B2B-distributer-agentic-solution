@@ -119,6 +119,13 @@ describe("Read document (explicit, after upload)", () => {
     expect(background).toHaveLength(0);
   });
 
+  it("D-163: the offline PDF reader is free — no paid confirmation is asked, and the reading starts", async () => {
+    const core = useService("pdf-text");
+    expect(core.extractionInfo()).toMatchObject({ provider: "pdf-text", external: false });
+    const doc = await core.forActor(ANITA).upload({ bytes: PNG, originalName: "slip.png" });
+    expect(await read(doc.id)).toMatchObject({ status: 200, data: { started: true } });
+  });
+
   it("refuses a paid reader without confirmation (nothing changes), and reads after an explicit confirmation", async () => {
     const core = useService("gemini");
     const doc = await core.forActor(ANITA).upload({ bytes: PNG, originalName: "slip.png" });

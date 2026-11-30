@@ -165,3 +165,71 @@ describe("OCR structuring rules (D-122)", () => {
     expect(structureOcr([page(["Happy Diwali", "From all of us"])])).toEqual({ ok: false, reason: "no_product_lines" });
   });
 });
+
+/**
+ * D-163 (QA audit 2026-11-30): a printed invoice's table. Before, its rate was read as the quantity ("Parle-G 70g 10 cs 50"
+ * → quantity 50, marked present) and "Bill to: …" was set aside as a title, so the store was a banner line.
+ */
+describe("printed invoice tables (D-163)", () => {
+  // Words at fixed column positions, as a printed table puts them: item at 0.08, qty 0.50, unit 0.60, rate 0.72.
+  const at = (cells: [string, number][], y: number): OcrWord[] =>
+    cells.flatMap(([text, x0]) => {
+      let x = x0;
+      return text.split(" ").map((t) => {
+        const w = { text: t, box: [x, y, x + 0.012 * t.length + 0.01, y + 0.02] as [number, number, number, number], confidence: 1 };
+        x += 0.012 * t.length + 0.025;
+        return w;
+      });
+    });
+  const invoice = (extra: OcrWord[] = []): OcrPage => ({
+    page: 1,
+    words: [
+      ...at([["SYNTHETIC TEST DOCUMENT - not a real invoice", 0.08]], 0.03),
+      ...at([["TAX INVOICE", 0.08]], 0.08),
+      ...at([["Bill to: Sharma General Store", 0.08]], 0.13),
+      ...at([["Invoice No: SYN-1201", 0.08], ["Invoice Date: 30/11/2026", 0.55]], 0.17),
+      ...at([["Item", 0.08], ["Qty", 0.5], ["Unit", 0.6], ["Rate", 0.72]], 0.23),
+      ...at([["Parle-G 70g", 0.08], ["10", 0.5], ["cs", 0.6], ["50", 0.72]], 0.27),
+      ...at([["Tata Salt 1kg", 0.08], ["20", 0.5], ["pkt", 0.6], ["25", 0.72]], 0.31),
+      ...at([["Maggi Masala 70g", 0.08], ["6", 0.5], ["box", 0.6], ["120", 0.72]], 0.35),
+      ...extra,
+    ],
+  });
+  const full = (f: { status: string; value: string | null }) => (f.status === "present" ? f.value : `<${f.status}>`);
+
+  it("reads each row by its columns: the rate is never the quantity, and the units are the invoice's", () => {
+    const r = ok(structureOcr([invoice()]));
+    expect(r.output.retailer_groups).toHaveLength(1);
+    expect(r.output.retailer_groups[0].rows.map((x) => [full(x.product_name), full(x.quantity), full(x.unit), full(x.selling_rate)])).toEqual([
+      ["Parle-G 70g", "10", "case", "50"],
+      ["Tata Salt 1kg", "20", "packet", "25"],
+      ["Maggi Masala 70g", "6", "box", "120"],
+    ]);
+  });
+
+  it("'Bill to:' names the store; the banner, title and invoice number are kept as notes, never as a store", () => {
+    const r = ok(structureOcr([invoice()]));
+    expect(full(r.output.retailer_groups[0].retailer_name)).toBe("Sharma General Store");
+    expect(r.output.retailer_groups[0].retailer_name.raw).toBe("Bill to: Sharma General Store");
+    expect(r.output.document_notes.join(" | ")).toMatch(/SYNTHETIC TEST DOCUMENT/);
+  });
+
+  it("the invoice's own labelled date is read as written; an unlabelled number is never taken for it", () => {
+    const r = ok(structureOcr([invoice()]));
+    expect(r.output.document_date).toMatchObject({ status: "present", value: "30/11/2026" });
+    expect(r.evidence.some((e) => e.path === "/document_date")).toBe(true);
+    const slip: OcrPage = { page: 1, words: [...at([["Sharma Store", 0.08]], 0.1), ...at([["Tata Salt 1kg 12/11/26 20 pkt", 0.08]], 0.2)] };
+    expect(ok(structureOcr([slip])).output.document_date).toBeUndefined();
+  });
+
+  it("totals and tax lines after the table are never products", () => {
+    const r = ok(structureOcr([invoice([...at([["Total", 0.08], ["1440", 0.72]], 0.4), ...at([["GST 5%", 0.08], ["72", 0.72]], 0.44)])]));
+    expect(r.output.retailer_groups[0].rows).toHaveLength(3);
+    expect(r.output.unassigned_rows).toHaveLength(0);
+  });
+
+  it("a row with no number in the quantity column ends the table instead of guessing", () => {
+    const r = ok(structureOcr([invoice(at([["Thank you for your business", 0.08]], 0.4))]));
+    expect(r.output.retailer_groups[0].rows).toHaveLength(3);
+  });
+});

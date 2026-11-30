@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { signingSecret } from "./signing-secret";
 import type { DateRange } from "@/domain/document-date";
 import type { SourceFolder, UploadDocumentType, UploadMode, UploadSource } from "@/domain/upload-intent";
 import type { VoiceUploadLang } from "@/domain/voice-upload-messages";
@@ -59,7 +60,7 @@ export interface UploadActionClaims {
 }
 
 const key = (env: NodeJS.ProcessEnv) => {
-  const secret = env.SUPABASE_SECRET_KEY || (env.NODE_ENV === "production" ? "" : "local-only");
+  const secret = signingSecret(env); // D-162: Supabase secret; dev key outside production; per-process key for the local demo
   if (!secret) throw new Error("no signing key"); // fail closed: never sign with an empty key
   return createHmac("sha256", secret).update("voice-upload:action").digest();
 };

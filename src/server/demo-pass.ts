@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { signingSecret } from "./signing-secret";
 
 /**
  * Demo visitor pass (D-085). Before a demo visitor can use paid reading, their browser solves a small proof-of-work
@@ -11,7 +12,7 @@ export const DEMO_PASS_TTL_MS = 24 * 60 * 60 * 1000;
 const CHALLENGE_TTL_MS = 2 * 60 * 1000;
 
 const key = (env: NodeJS.ProcessEnv, purpose: string) => {
-  const secret = env.SUPABASE_SECRET_KEY || (env.NODE_ENV === "production" ? "" : "local-only");
+  const secret = signingSecret(env); // D-162: Supabase secret; dev key outside production; per-process key for the local demo
   if (!secret) throw new Error("no signing key"); // fail closed: never sign with an empty key
   return createHmac("sha256", secret).update(`demo-pass:${purpose}`).digest();
 };

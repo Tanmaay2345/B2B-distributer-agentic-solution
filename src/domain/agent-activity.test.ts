@@ -71,4 +71,13 @@ describe("agent activity on the Retailer page", () => {
     expect(agentActivity([])).toEqual([]);
     expect(agentActivity([received])).toEqual([]);
   });
+
+  it("D-163: names the reader that really ran — the offline PDF reader is never shown as Gemini", () => {
+    const received = ev("received");
+    const reading = byAgent([received, ev("reading_started", { reader: "primary", retry: false, provider: "pdf-text" })]);
+    expect(reading.reader).toBe("working: PDF text reader (fixed rules, no AI) is reading the document");
+    const done = byAgent([received, ev("document_read", { reader: "primary", sections: 1, lines: 3, provider: "pdf-text" })]);
+    expect(done.reader).toBe("done: PDF text reader (fixed rules, no AI): read 1 retailer section, 3 lines");
+    expect(byAgent([received, ev("document_read", { reader: "primary", sections: 1, lines: 3, provider: "gemini" })]).reader).toMatch(/^done: Gemini:/);
+  });
 });

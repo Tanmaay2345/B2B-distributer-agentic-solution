@@ -3,8 +3,9 @@
 # One service: the Next.js server serves the pages AND the API routes (the backend lives in src/app/api and
 # src/server), so the browser talks to the backend on the same address. Data is kept in a local Docker volume.
 #
-# It starts with NO external accounts or keys: a local demo user (no sign-in), local storage, and the clearly
-# labelled demo reader (the uploaded file is not sent anywhere; sample values are shown for review). Voice is off.
+# It starts with NO external accounts or keys: a local demo user (no sign-in), local storage, and the offline PDF reader
+# (D-163): a digital PDF invoice is read from its own text by fixed rules, with no AI and nothing sent anywhere. Photos
+# and scanned PDFs need an AI reader (below) or manual entry. Voice is off.
 # To use real services, put the keys in your shell or a `.env` file next to this one (never commit it), e.g.:
 #   EXTRACTION_PROVIDER=gemini GEMINI_API_KEY=...            (paid: the document is sent to Google)
 #   SPEECH_PROVIDER=gnani GNANI_API_KEY=... TTS_PROVIDER=gnani  (paid: audio is sent to Gnani)
@@ -24,7 +25,7 @@ services:
       # Readings run as agent jobs (reader → retailer and product checks side by side → consolidation → save).
       DOCUMENT_JOBS: "on"
       JOB_SECTION_CHECKS: all
-      EXTRACTION_PROVIDER: ${EXTRACTION_PROVIDER:-fixture}
+      EXTRACTION_PROVIDER: ${EXTRACTION_PROVIDER:-pdf-text}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-}
       COMMAND_INTERPRETER: rules
