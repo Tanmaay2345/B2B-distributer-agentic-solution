@@ -13,6 +13,7 @@ const ITEMS: { label: string; icon: string; href?: string; match?: (path: string
   { label: "Voice Assistant", icon: "/figma/micro.png", href: "/assistant", match: (p) => p.startsWith("/assistant") },
   { label: "Documents", icon: "/figma/folder.png", href: DOCUMENTS_HREF, match: (p) => p.startsWith(DOCUMENTS_HREF) || p === "/records" },
   { label: "Order", icon: "/figma/purchase-order.png", href: "/orders", match: (p) => p.startsWith("/orders") },
+  { label: "Connect Claude", icon: "/figma/document.png", href: "/connect", match: (p) => p.startsWith("/connect") },
 ];
 
 /** Shows on the link itself the moment it is clicked, for as long as the screen is really on its way (D-087). */
