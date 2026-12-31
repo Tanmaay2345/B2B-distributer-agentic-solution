@@ -30,6 +30,7 @@ describe("sidebar", () => {
     ["/orders/o1", "Order"],
     ["/assistant", "Voice Assistant"],
     ["/assistant/documents/b1", "Voice Assistant"],
+    ["/connect", "Connect Claude"],
   ])("%s highlights %s, and only it", async (path, active) => {
     pathname = path;
     const { Sidebar } = await import("./sidebar");
@@ -39,7 +40,7 @@ describe("sidebar", () => {
     expect(current.map((a) => a.textContent)).toEqual([active]);
   });
 
-  it("lists Retailers, Upload Doc, Voice Assistant, Documents, Order — in that order, nothing else", async () => {
+  it("lists Retailers, Upload Doc, Voice Assistant, Documents, Order, Connect Claude — in that order, nothing else", async () => {
     pathname = "/";
     const { Sidebar } = await import("./sidebar");
     render(<Sidebar />);
@@ -51,6 +52,7 @@ describe("sidebar", () => {
       ["Voice Assistant", "/assistant"],
       ["Documents", DOCUMENTS_HREF],
       ["Order", "/orders"],
+      ["Connect Claude", "/connect"],
     ]);
   });
 });

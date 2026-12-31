@@ -875,6 +875,7 @@ export class BatchService {
         return this.runner.recover({ batchId });
       },
       startManualEntry: (batchId: string) => this.startManualEntry(actor, batchId),
+      setDocumentNotes: (batchId: string, notes: string[]) => this.setDocumentNotes(actor, batchId, notes),
       answerPlacement: (batchId: string, input: { target: string | null; choice: PlacementChoice; expectedRevision: number }) => this.answerPlacement(actor, batchId, input),
       edit: (batchId: string, op: ReviewOp, expectedRevision: number, requestId?: string) => this.edit(actor, batchId, op, expectedRevision, requestId),
       submitEdit: (batchId: string, op: ReviewOp, expectedRevision: number, requestId?: string) => this.submitEdit(actor, batchId, op, expectedRevision, requestId),
@@ -1732,6 +1733,34 @@ export class BatchService {
 
   startManualEntry(actor: Actor, batchId: string) {
     return this.mutate(actor, batchId, (b) => startManualReview(b, this.now()), { userId: actor.userId, via: "manual" });
+  }
+
+  /**
+   * Notes shown on the document review screen. Used when Claude has already read the invoice
+   * and the confirmed fields are stored here; the notes keep the invoice number, date and totals
+   * that the retailer table itself does not have a column for.
+   */
+  async setDocumentNotes(actor: Actor, batchId: string, notes: string[]): Promise<Batch> {
+    const cleaned = notes.map((n) => n.trim()).filter(Boolean).slice(0, 20).map((n) => n.slice(0, 300));
+    return this.mutate(
+      actor,
+      batchId,
+      (batch) => {
+        if (batch.status !== "in_review" || !batch.review) {
+          throw new BatchError("INVALID_STATE", `Cannot record document notes while the batch is "${batch.status}".`);
+        }
+        const at = this.now().toISOString();
+        const revision = batch.revision + 1;
+        return {
+          ...batch,
+          review: { ...batch.review, documentNotes: cleaned },
+          revision,
+          updatedAt: at,
+          edits: [...batch.edits, { at, revision, kind: "system", action: "document_notes", summary: "Recorded invoice notes" }],
+        };
+      },
+      { userId: actor.userId, via: "system" },
+    );
   }
 
   /**

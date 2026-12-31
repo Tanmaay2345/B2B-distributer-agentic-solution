@@ -45,3 +45,14 @@ and never commit it):
 | Voice commands (Gnani speech) | `SPEECH_PROVIDER=gnani`, `GNANI_API_KEY=…` and `TTS_PROVIDER=gnani` |
 
 This setup is a local demo for one person. It is not meant to be deployed on a public server.
+
+## Add a confirmed invoice from Claude
+
+Claude reads the retailer bill. Kairo does not call an AI service for this path.
+
+1. Run the app and open **Connect Claude** (`/connect`).
+2. In Claude, add a custom connector with the MCP address `http://localhost:3000/api/mcp` (on the deployed app, that host plus `/api/mcp`).
+3. Confirm the extracted values in Claude. `add_invoice` stores the retailer, invoice number, date, lines, discount and total.
+4. The document appears on **Documents** and **Retailers** in review. Approve it there to create the draft order on **Order**.
+
+Optional: set `MCP_TOKEN` and pass it as `?token=` or a Bearer token. No Gemini, Anthropic or other AI key is required for this connector.
