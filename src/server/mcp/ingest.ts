@@ -94,6 +94,7 @@ export async function ingestConfirmedInvoice(actor: Actor, input: InvoiceInput):
     }
 
     batch = await service.setDocumentNotes(batch.id, invoiceNotes(invoice));
+    batch = await service.placeConfirmedInvoice(batch.id, invoice.invoiceDate);
     return {
       batchId: batch.id,
       status: batch.status,
