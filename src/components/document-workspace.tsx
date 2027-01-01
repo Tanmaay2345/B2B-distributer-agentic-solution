@@ -37,6 +37,22 @@ import { existingDocumentNotice } from "@/domain/narration";
 import { invoiceDateCheck } from "@/domain/file-match";
 
 const NO_EVENTS: never[] = [];
+
+/** Invoice number, date and total for a bill Claude added. Normal slips keep these in the notes only when the reader found them. */
+function InvoiceSummary({ notes, date }: { notes: string[]; date: string | null }) {
+  const value = (prefix: string) => notes.find((note) => note.startsWith(prefix))?.slice(prefix.length).trim() || null;
+  const number = value("Invoice number: ");
+  const invoiceDate = date ?? value("Invoice date: ");
+  const total = value("Total: ");
+  if (!number && !invoiceDate && !total) return null;
+  return (
+    <p className="small" data-invoice-summary>
+      {number && <>Invoice {number}</>}
+      {invoiceDate && <> · Date {invoiceDate}</>}
+      {total && <> · Total {total}</>}
+    </p>
+  );
+}
 /** Refresh while the document is being read. An "uploaded" document is not being read (uploads do not start reading). */
 const POLL_STATUSES = new Set(["extracting"]);
 /** When the reading on screen was claimed (D-109): steps move `updatedAt` on, so a slow reading is measured from here. */
@@ -789,6 +805,7 @@ export function DocumentWorkspace({ id, mode = "review", integrating = false, jo
           {/* [Figma 442:2] The review screen starts with the retailer title and its item table (D-041). */}
           <section aria-labelledby="review-h" onFocusCapture={trackFocus} onClickCapture={trackFocus}>
             <h2 id="review-h" tabIndex={-1} className="visually-hidden">Review extracted information</h2>
+            <InvoiceSummary notes={batch.review.documentNotes} date={batch.review.understanding?.documentDate ?? null} />
             {assistantOpen ? voiceTables(false) : <ReviewEditor review={batch.review} issues={issues} disabled={busy} run={runOp} feedback={feedback} itemMarker={false} />}
             <p className="small muted">
               Click a value to correct it. Values without a tag were read from the document; <span className="tag manual">EDITED</span> = set

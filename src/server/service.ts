@@ -47,6 +47,7 @@ import { issueUploadAction, verifyUploadAction, type UploadActionClaims } from "
 import { answerText, appliedText, approvalText, askText, clarifyText, completionSpoken, confirmText, declinedText, factsOf, navigateText, notOfferedText, refusalText, readySpoken, reply as replyIn, whichQuantitySpoken, workingText, type Reply } from "./voice/replies";
 import type { ProposedAction } from "@/domain/orders";
 import { retailerKey, summariseRetailers, unplacedGroupIds, type RetailerSummary } from "@/domain/retailers";
+import { canonicalRetailerName, isMcpReview, keepConfirmedRetailers, mcpExtractionOutput, mcpInvoiceDate } from "@/server/mcp/place";
 import { validateReview } from "@/domain/validation";
 import { DESTRUCTIVE_OPS, ReviewOpError, applyReviewOp, describeConfirmation, type AnyOp, type ReviewOp } from "@/domain/review";
 import type { Actor, AllowedMimeType, AuditEvent, Batch, ChangeVia, EditLogEntry, FieldSnapshot, Issue, OrderDraft, ProductRow, ReadingStage, ReviewState } from "@/domain/types";
@@ -876,6 +877,7 @@ export class BatchService {
       },
       startManualEntry: (batchId: string) => this.startManualEntry(actor, batchId),
       setDocumentNotes: (batchId: string, notes: string[]) => this.setDocumentNotes(actor, batchId, notes),
+      placeConfirmedInvoice: (batchId: string, invoiceDate: string | null) => this.placeConfirmedInvoice(actor, batchId, invoiceDate),
       answerPlacement: (batchId: string, input: { target: string | null; choice: PlacementChoice; expectedRevision: number }) => this.answerPlacement(actor, batchId, input),
       edit: (batchId: string, op: ReviewOp, expectedRevision: number, requestId?: string) => this.edit(actor, batchId, op, expectedRevision, requestId),
       submitEdit: (batchId: string, op: ReviewOp, expectedRevision: number, requestId?: string) => this.submitEdit(actor, batchId, op, expectedRevision, requestId),
@@ -1740,6 +1742,61 @@ export class BatchService {
    * and the confirmed fields are stored here; the notes keep the invoice number, date and totals
    * that the retailer table itself does not have a column for.
    */
+  /**
+   * Places a Claude invoice the same way a normal reading does: match the retailer to one already
+   * on record, or keep it as a new retailer, and record the invoice date. No reader is called.
+   */
+  async placeConfirmedInvoice(actor: Actor, batchId: string, invoiceDate: string | null): Promise<Batch> {
+    const current = await this.requireBatch(actor, batchId);
+    if (current.status !== "in_review" || !current.review) {
+      throw new ServiceError("INVALID_STATE", "Cannot link the retailer until the invoice is in review.");
+    }
+    if (current.review.understanding) return current;
+    const context = await this.integrationContextFor(current);
+    return this.mutate(
+      actor,
+      batchId,
+      (batch) => {
+        if (batch.status !== "in_review" || !batch.review) {
+          throw new BatchError("INVALID_STATE", "Cannot link the retailer until the invoice is in review.");
+        }
+        if (batch.review.understanding) return batch;
+        const groups = batch.review.groups.map((group) => {
+          const name = group.retailerName.value?.trim();
+          if (!name) return group;
+          const canonical = canonicalRetailerName(name, context.knownRetailers);
+          if (canonical === name) return group;
+          return { ...group, retailerName: { ...group.retailerName, value: canonical, raw: canonical, status: "present" as const } };
+        });
+        const understood = understandDocument({ ...batch.review, groups }, mcpExtractionOutput(batch.review, invoiceDate), context);
+        const settled = keepConfirmedRetailers(understood);
+        let review = settled.review;
+        for (const groupId of settled.groupIds) review = compareAfterAnswer(review, groupId, context);
+        const at = this.now().toISOString();
+        const revision = batch.revision + 1;
+        return {
+          ...batch,
+          review,
+          revision,
+          updatedAt: at,
+          edits: [...batch.edits, { at, revision, kind: "system", action: "retailer_placed", summary: "Linked the invoice to its retailer" }],
+        };
+      },
+      { userId: actor.userId, via: "system" },
+    );
+  }
+
+  /** Documents Claude added before placement was saved are linked the first time they are opened. */
+  private async ensureMcpPlacement(actor: Actor, batch: Batch): Promise<Batch> {
+    if (batch.status !== "in_review" || !batch.review || batch.review.understanding || !isMcpReview(batch.review)) return batch;
+    try {
+      return await this.placeConfirmedInvoice(actor, batch.id, mcpInvoiceDate(batch.review));
+    } catch (error) {
+      if (error instanceof ServiceError && error.code === "CONFLICT") return this.requireBatch(actor, batch.id);
+      throw error;
+    }
+  }
+
   async setDocumentNotes(actor: Actor, batchId: string, notes: string[]): Promise<Batch> {
     const cleaned = notes.map((n) => n.trim()).filter(Boolean).slice(0, 20).map((n) => n.slice(0, 300));
     return this.mutate(
@@ -3055,7 +3112,7 @@ export class BatchService {
   }
 
   async view(actor: Actor, batchId: string): Promise<BatchView> {
-    return this.viewOf(await this.requireBatch(actor, batchId));
+    return this.viewOf(await this.ensureMcpPlacement(actor, await this.requireBatch(actor, batchId)));
   }
 
   /** The view of a batch this operation has already loaded or just saved (no second load, OPEN-Q54). */
@@ -3315,7 +3372,7 @@ export class BatchService {
    * the other, now together. Access is checked once, on the document, exactly as each of them did.
    */
   async workspace(actor: Actor, batchId: string): Promise<WorkspaceData> {
-    const batch = await this.requireBatch(actor, batchId);
+    const batch = await this.ensureMcpPlacement(actor, await this.requireBatch(actor, batchId));
     const [view, open, events] = await Promise.all([this.viewOf(batch), this.openProposals(actor, batchId, batch), this.deps.repo.listAuditEvents({ batchId })]);
     return { view, ...open, events };
   }
@@ -3378,7 +3435,9 @@ export class BatchService {
   }
 
   async retailers(actor: Actor): Promise<RetailerSummary[]> {
-    const batches = await this.deps.repo.listBatches(actor.orgId, { edits: false });
+    const listed = await this.deps.repo.listBatches(actor.orgId, { edits: false });
+    const batches = [];
+    for (const batch of listed) batches.push(await this.ensureMcpPlacement(actor, batch));
     return summariseRetailers(await this.orgOrders(actor, batches), batches);
   }
 

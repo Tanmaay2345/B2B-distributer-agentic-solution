@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -54,7 +54,19 @@ describe("Claude invoice ingest", () => {
       rate: { value: 28 },
     });
     expect(view.batch.review?.documentNotes).toContain("Invoice number: KS-0187");
+    expect(view.batch.review?.understanding?.documentDate).toBe("2026-10-17");
+    expect(view.batch.review?.understanding?.placements[0]?.decision).toBe("new");
     expect(view.batch.extraction).toBeNull();
+
+    const retailers = await getService().forActor(DEV_ACTOR).retailers();
+    const verma = retailers.find((retailer) => retailer.name === "Verma Kirana Store");
+    expect(verma?.pending.some((document) => document.batchId === saved.batchId)).toBe(true);
+    expect(verma?.products.some((product) => product.name === "Tata Salt 1 kg" && product.quantity === 20)).toBe(true);
+
+    const approved = await getService().forActor(DEV_ACTOR).confirm(saved.batchId, view.batch.revision);
+    expect(approved.batch.status).toBe("populated");
+    expect(approved.orders[0]?.header.partyName).toBe("Verma Kirana Store");
+    expect(approved.orders[0]?.lines[0]).toMatchObject({ itemName: "Tata Salt 1 kg", qnty: 20, rate: 28 });
 
     const again = await ingestConfirmedInvoice(DEV_ACTOR, kirana);
     expect(again.duplicate).toBe(true);
@@ -63,5 +75,40 @@ describe("Claude invoice ingest", () => {
     const listed = await listInvoices(DEV_ACTOR, { retailer: "Verma" });
     expect(listed).toHaveLength(1);
     expect(listed[0]?.invoiceNumber).toBe("KS-0187");
+  });
+
+  it("links a Claude invoice to a retailer already on record", async () => {
+    const first = await ingestConfirmedInvoice(DEV_ACTOR, { ...kirana, invoice_number: "KS-0188" });
+    const second = await ingestConfirmedInvoice(DEV_ACTOR, { ...kirana, invoice_number: "KS-0189", vendor_name: "verma kirana store" });
+    const view = await getService().forActor(DEV_ACTOR).view(second.batchId);
+    expect(view.batch.review?.groups[0]?.retailerName.value).toBe("Verma Kirana Store");
+    expect(view.batch.review?.understanding?.placements[0]?.decision).toBe("known");
+    const retailers = await getService().forActor(DEV_ACTOR).retailers();
+    const matches = retailers.filter((retailer) => retailer.key === "verma kirana store");
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.pending.map((document) => document.batchId).sort()).toEqual([first.batchId, second.batchId].sort());
+
+    const sharma = await ingestConfirmedInvoice(DEV_ACTOR, { ...kirana, invoice_number: "SYN-0857", vendor_name: "Sharma Kirana Store" });
+    const sharmaView = await getService().forActor(DEV_ACTOR).view(sharma.batchId);
+    expect(sharmaView.batch.review?.understanding?.placements[0]?.decision).toBe("new");
+    const listed = await getService().forActor(DEV_ACTOR).retailers();
+    expect(listed.some((retailer) => retailer.name === "Sharma Kirana Store" && retailer.pending.some((document) => document.batchId === sharma.batchId))).toBe(true);
+  });
+
+  it("links an invoice that was stored before retailer placement ran", async () => {
+    const saved = await ingestConfirmedInvoice(DEV_ACTOR, kirana);
+    const file = path.join(dir, "db.json");
+    const db = JSON.parse(await readFile(file, "utf8")) as { batches: Record<string, { review: { understanding?: unknown } }> };
+    delete db.batches[saved.batchId]!.review.understanding;
+    await writeFile(file, JSON.stringify(db));
+    delete globals.batchService;
+    delete globals.repo;
+    delete globals.agentService;
+
+    const retailers = await getService().forActor(DEV_ACTOR).retailers();
+    expect(retailers.some((retailer) => retailer.name === "Verma Kirana Store" && retailer.pending.some((document) => document.batchId === saved.batchId))).toBe(true);
+    const repaired = await getService().forActor(DEV_ACTOR).view(saved.batchId);
+    expect(repaired.batch.review?.understanding?.documentDate).toBe("2026-10-17");
+    expect(repaired.batch.review?.understanding?.placements[0]?.decision).toBe("new");
   });
 });
